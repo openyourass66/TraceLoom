@@ -7,12 +7,19 @@ const props = defineProps<{ entries: EntrySummary[]; disabled?: boolean; single?
 const emit = defineEmits<{ openSource: [id: string] }>()
 
 const dialog = ref<HTMLDialogElement | null>(null)
+const addButton = ref<HTMLButtonElement | null>(null)
 const filter = ref('')
 const selected = ref<Entry | null>(null)
 const sourceText = ref<HTMLElement | null>(null)
 const loading = ref(false)
 const error = ref('')
 let request = 0
+
+function focusAdd(): void {
+  addButton.value?.focus()
+}
+
+defineExpose({ focusAdd })
 
 const options = computed(() => {
   const term = filter.value.normalize('NFKC').toLowerCase().trim()
@@ -107,13 +114,17 @@ function filterSources(): void {
 </script>
 
 <template>
-  <section class="memory-sources" :aria-label="single ? '关系来源' : '记忆来源'">
+  <section
+    class="memory-sources"
+    :class="{ 'memory-sources--document': !single }"
+    :aria-label="single ? '关系来源' : '记忆来源'"
+  >
     <div class="memory-source-heading">
       <strong>来源</strong>
-      <button type="button" class="button" :disabled="disabled" @click="openChooser()">{{ single && sources.length ? '更换来源' : '添加来源' }}</button>
+      <button ref="addButton" type="button" class="button" :disabled="disabled" @click="openChooser()">{{ single && sources.length ? '更换来源' : '添加来源' }}</button>
     </div>
     <p v-if="!sources.length && !single" class="memory-source-hint">保存前请添加至少一条来源。</p>
-    <ul v-else class="memory-source-list">
+    <ul v-else class="memory-source-list" :tabindex="!single && sources.length > 1 ? 0 : undefined">
       <li v-for="source in sources" :key="source.entry_id">
         <strong>{{ source.title }}</strong>
         <span class="memory-source-hint">来源版本 {{ source.version }}</span>
@@ -166,6 +177,11 @@ function filterSources(): void {
 .memory-source-heading, .memory-source-actions { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
 .memory-source-heading { justify-content: space-between; }
 .memory-source-list { list-style: none; margin: .5rem 0 0; padding: 0; }
+.memory-sources--document .memory-source-list {
+  max-height: min(12rem, 32dvh);
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
 .memory-source-list li { padding: .55rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .memory-source-hint { display: block; color: var(--muted); font-size: .82rem; }
 .memory-source-warning { color: var(--error); margin: .3rem 0; }

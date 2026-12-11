@@ -202,6 +202,7 @@ const libraryWriteBusy = computed(() =>
 const feedback = ref<Feedback | null>(null)
 const titleInput = ref<HTMLInputElement | null>(null)
 const bodyEditor = ref<InstanceType<typeof MarkdownEditor> | null>(null)
+const memorySourcesEditor = ref<InstanceType<typeof MemorySources> | null>(null)
 const compactQuery = window.matchMedia('(max-width: 700px)')
 const compact = ref(compactQuery.matches)
 const navigationOpen = ref(false)
@@ -1038,7 +1039,8 @@ async function saveDraft(): Promise<void> {
   }
   if (target.kind === 'memory' && !target.sources.length) {
     setFeedback('请为记忆添加至少一条来源。', 'error')
-    openProperties()
+    if (compact.value && propertiesOpen.value) closeProperties()
+    void nextTick(() => memorySourcesEditor.value?.focusAdd())
     return
   }
 
@@ -2247,7 +2249,6 @@ onBeforeUnmount(() => {
                 <button v-if="draft.id" type="button" class="button" :disabled="!isReady || saving || memoryBusy" @click="toggleMemoryLock">
                   {{ draft.locked ? '解除锁定' : '锁定记忆' }}
                 </button>
-                <MemorySources v-model="draft.sources" :entries="activeEntries" :disabled="saving || memoryBusy" @open-source="openMemorySource" />
               </template>
             </aside>
 
@@ -2269,9 +2270,6 @@ onBeforeUnmount(() => {
                   <span>{{ entryKindLabels[draft.kind] }}</span>
                   <span v-if="draft.kind === 'memory' && draft.nature">{{ memoryNatureLabels[draft.nature] }}</span>
                   <span v-if="draft.kind === 'memory' && draft.locked">已锁定</span>
-                  <button v-if="draft.kind === 'memory'" type="button" class="document-date" @click="openProperties()">
-                    来源（{{ draft.sources.length }}）
-                  </button>
                   <button v-if="draft.eventDate" type="button" class="document-date" aria-label="更改事件日期" @click="openProperties(true)">
                     {{ draft.eventDate }}
                   </button>
@@ -2280,6 +2278,15 @@ onBeforeUnmount(() => {
                     <span class="symbol" aria-hidden="true">&#xE72E;</span>私密
                   </span>
                 </div>
+                <MemorySources
+                  v-if="draft.kind === 'memory'"
+                  :key="editorDocumentKey"
+                  ref="memorySourcesEditor"
+                  v-model="draft.sources"
+                  :entries="activeEntries"
+                  :disabled="saving || memoryBusy"
+                  @open-source="openMemorySource"
+                />
                 <MarkdownEditor
                   :key="editorDocumentKey"
                   ref="bodyEditor"
