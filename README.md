@@ -2,6 +2,26 @@
 
 知迹是面向单人、单机使用的 Windows 离线资料和日记应用。开发范围见 [开发执行方案](知迹-开发执行方案.md)，组件与打包取舍见 [阶段 0 选型记录](docs/阶段-0-开源调研与选型记录.md)。
 
+## 桌面启动与打包
+
+Windows x64 构建环境需要 Node.js 22.12 或更新版本、64 位 Python 3.12、Rust 的 `x86_64-pc-windows-msvc` 工具链、MSVC C++ Build Tools 和 Windows SDK。开发机运行桌面窗口还需要 WebView2。
+
+```powershell
+Set-Location apps/desktop
+npm ci
+npm run tauri dev
+```
+
+安装包与 Rust 自检从同一目录执行。
+
+```powershell
+npm run tauri build -- --target x86_64-pc-windows-msvc
+cargo test --manifest-path src-tauri/Cargo.toml --locked
+pwsh -File scripts/smoke-desktop.ps1 -DesktopExe src-tauri/target/x86_64-pc-windows-msvc/release/zhiji.exe
+```
+
+NSIS 安装包位于 `apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`。构建命令会封装本地 API 并构建前端。安装包嵌入 WebView2 离线安装程序，安装机无需单独安装 Python。启动时可在知迹窗口查看本地服务状态，关闭窗口会回收后端。
+
 ## 本地 API 启动切片
 
 在 Windows x64 上使用 Python 3.12，从项目根目录运行以下命令构建 sidecar。
