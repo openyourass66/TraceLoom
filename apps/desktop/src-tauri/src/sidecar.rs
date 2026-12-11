@@ -172,6 +172,12 @@ impl Sidecar {
         session.request(Method::POST, "/search/rebuild", None)
     }
 
+    pub fn relationship(&self, action: &str, data: &Value) -> Result<Value, String> {
+        let (method, path, body) = relationship_target(action, Some(data))?;
+        let session = self.session()?;
+        session.request(method, &path, Some(body))
+    }
+
     pub fn memory(
         &self,
         action: &str,
@@ -315,6 +321,21 @@ fn memory_path(id: Option<&str>, suffix: &str) -> Result<String, String> {
 fn memory_body(data: Option<&Value>) -> Result<&Value, String> {
     data.filter(|value| value.is_object())
         .ok_or_else(|| VALIDATION_FAILED.to_string())
+}
+
+fn relationship_target<'a>(
+    action: &str,
+    data: Option<&'a Value>,
+) -> Result<(Method, String, &'a Value), String> {
+    let data = data
+        .filter(|value| value.is_object())
+        .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+    let path = match action {
+        "entity-list" | "entity-create" | "entity-update" | "entity-archive" | "entity-restore"
+        | "list" | "create" | "update" | "remove" => format!("/relationships/{action}"),
+        _ => return Err(VALIDATION_FAILED.to_string()),
+    };
+    Ok((Method::POST, path, data))
 }
 
 fn validated_path(path: PathBuf) -> Result<String, String> {
@@ -467,7 +488,8 @@ fn verify_health(client: &reqwest::blocking::Client, port: u16, token: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        is_entry_id, is_stable_error_code, memory_target, read_ready, VALIDATION_FAILED,
+        is_entry_id, is_stable_error_code, memory_target, read_ready, relationship_target,
+        VALIDATION_FAILED,
     };
 
     const MEMORY_ID: &str = "123e4567-e89b-12d3-a456-426614174000";
@@ -567,5 +589,60 @@ mod tests {
             memory_target("create", None, Some(&serde_json::json!([]))).err(),
             validation_error
         );
+    }
+
+    #[test]
+    fn maps_relationship_actions_to_fixed_paths_and_methods() {
+        let data = serde_json::json!({ "id": MEMORY_ID });
+
+        for action in [
+            "entity-list",
+            "entity-create",
+            "entity-update",
+            "entity-archive",
+            "entity-restore",
+            "list",
+            "create",
+            "update",
+            "remove",
+        ] {
+            let (method, path, body) = relationship_target(action, Some(&data)).unwrap();
+            assert_eq!(method.as_str(), "POST");
+            assert_eq!(path, format!("/relationships/{action}"));
+            assert_eq!(body, &data);
+        }
+    }
+
+    #[test]
+    fn rejects_unexpected_relationship_arguments() {
+        let data = serde_json::json!({});
+        let validation_error = Some(VALIDATION_FAILED.to_string());
+
+        for action in [
+            "unknown",
+            "../entities",
+            "entity-list/../remove",
+            "entity-list/",
+            "entity-list?x=1",
+            "ENTITY-LIST",
+            "",
+        ] {
+            assert_eq!(
+                relationship_target(action, Some(&data)).err(),
+                validation_error
+            );
+        }
+
+        for value in [
+            serde_json::json!([]),
+            serde_json::json!("id"),
+            serde_json::json!(null),
+        ] {
+            assert_eq!(
+                relationship_target("create", Some(&value)).err(),
+                validation_error
+            );
+        }
+        assert_eq!(relationship_target("create", None).err(), validation_error);
     }
 }

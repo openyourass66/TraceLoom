@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from search import rebuild_search_index, sync_search_entry
 
-DATA_VERSION = 3
+DATA_VERSION = 4
 DATABASE_FILENAME = "zhiji.sqlite3"
 ORIGINALS_DIRNAME = "originals"
 STAGING_DIRNAME = "staging"
@@ -185,7 +185,7 @@ def _initialize_database(workspace: Workspace) -> None:
     if version < DATA_VERSION:
         # Replacing the parent table requires foreign keys to be disabled on
         # this connection before BEGIN. Check all references before COMMIT.
-        with write_transaction(workspace, foreign_keys=False) as connection:
+        with write_transaction(workspace, foreign_keys=version >= 3) as connection:
             if version == 0:
                 for statement in SCHEMA_V1:
                     connection.execute(statement)
@@ -193,6 +193,10 @@ def _initialize_database(workspace: Workspace) -> None:
                 rebuild_search_index(connection)
             if version < 3:
                 _migrate_memory_schema(connection)
+            if version < 4:
+                from relationships import create_relationship_schema
+
+                create_relationship_schema(connection)
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise WorkspaceError("E_DB_UNREADABLE")
             connection.execute(f"PRAGMA user_version = {DATA_VERSION}")
@@ -298,6 +302,8 @@ def _verify_schema(workspace: Workspace, version: int) -> None:
     required = {"entries", "entry_originals"}
     if version >= 3:
         required.update(("memory_state", "memory_revisions", "memory_source_history"))
+    if version >= 4:
+        required.update(("entities", "relations"))
     if not required <= names:
         raise WorkspaceError("E_DB_UNREADABLE")
 

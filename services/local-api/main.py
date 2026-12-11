@@ -23,6 +23,7 @@ from starlette.responses import JSONResponse
 
 from entries import Workspace, WorkspaceError, create_entry_router, open_workspace
 from memories import create_memory_router
+from relationships import create_relationship_router
 from search import create_search_router
 from workspace_files import create_workspace_files_router
 
@@ -138,6 +139,7 @@ def create_app(token: bytes, workspace: Workspace) -> FastAPI:
 
     app.include_router(create_entry_router(workspace))
     app.include_router(create_memory_router(workspace))
+    app.include_router(create_relationship_router(workspace))
     app.include_router(create_workspace_files_router(workspace))
     app.include_router(create_search_router(workspace))
     return app

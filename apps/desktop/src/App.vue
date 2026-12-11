@@ -11,7 +11,9 @@ import {
 import MarkdownEditor from './MarkdownEditor.vue'
 import MemoryHistory from './MemoryHistory.vue'
 import MemorySources from './MemorySources.vue'
+import RelationshipsWorkspace from './RelationshipsWorkspace.vue'
 import WorkspaceMenu from './WorkspaceMenu.vue'
+import type { NamedEndpoint } from './relationships'
 import { useEntrySearch } from './useEntrySearch'
 import {
   createEntry,
@@ -160,6 +162,7 @@ const conflictMessage = ref('')
 const saving = ref(false)
 const memoryBusy = ref(false)
 const historyTarget = ref<{ id: string; version: number } | null>(null)
+const relationshipTarget = ref<{ entry: NamedEndpoint | null } | null>(null)
 const trashing = ref(false)
 const restoringId = ref<string | null>(null)
 const importBusy = ref(false)
@@ -462,7 +465,7 @@ function describeError(error: unknown): string {
     return '条目已在别处更新。'
   }
   if (text.includes('PRIVATE_CONFIRMATION_REQUIRED')) {
-    return '需要确认是否包含私密条目。'
+    return '需要确认是否导出私密内容。'
   }
   return text
 }
@@ -482,7 +485,11 @@ function describeImportDetail(result: ImportOutcome): string {
 
 function describeExport(result: ExportOutcome): string {
   const suffix = result.path ? `：${result.path}` : ''
-  return `已导出 ${result.entries} 条条目、${result.originals} 个原件${suffix}`
+  const counts = [`${result.entries} 条条目`, `${result.originals} 个原件`]
+  if (result.entities || result.relations) {
+    counts.push(`${result.entities} 个实体`, `${result.relations} 条关系`)
+  }
+  return `已导出 ${counts.join('、')}${suffix}`
 }
 
 function askConfirmation(title: string, text: string, action: string): Promise<boolean> {
@@ -1089,6 +1096,24 @@ function openMemorySource(id: string): void {
   }
 }
 
+function showEntryRelationships(id: string): void {
+  const entry = activeEntries.value.find((item) => item.id === id)
+  if (entry) {
+    relationshipTarget.value = { entry: { kind: 'entry', id, label: entry.title, item_kind: entry.kind } }
+  }
+}
+
+async function openRelatedEntry(id: string): Promise<void> {
+  relationshipTarget.value = null
+  const entry = activeEntries.value.find((item) => item.id === id)
+  if (!entry) {
+    setFeedback('关联条目已不可用，请刷新后重试。', 'error')
+    return
+  }
+  if (view.value === 'trash') await switchView('active')
+  await selectEntry(entry)
+}
+
 async function trashCurrent(): Promise<void> {
   const target = draft.value
   if (!target || target.id === null || target.version === null || trashing.value) {
@@ -1395,9 +1420,9 @@ function isImportRestored(result: ImportOutcome): boolean {
 }
 
 function confirmPrivateExport(privateCount?: number): Promise<boolean> {
-  const count = privateCount === undefined ? '存在私密条目' : `有 ${privateCount} 条私密条目`
+  const count = privateCount === undefined ? '存在私密条目、实体或关系' : `有 ${privateCount} 条私密条目，且可能包含私密实体或关系`
   return askConfirmation(
-    '导出私密条目',
+    '确认导出私密内容',
     `资料库中${count}。导出的 ZIP 文件未经加密，请确认保存位置。`,
     '继续导出',
   )
@@ -1421,7 +1446,7 @@ async function handleExport(): Promise<void> {
   }
 
   exportBusy.value = true
-  setFeedback(includePrivate ? '正在导出（含私密条目）…' : '正在导出非私密条目…')
+  setFeedback(includePrivate ? '正在导出（含私密内容）…' : '正在导出资料库…')
 
   try {
     const result = await exportEntries(includePrivate)
@@ -1546,6 +1571,10 @@ onBeforeUnmount(() => {
           >
             <span class="symbol" aria-hidden="true">&#xE710;</span>
           </button>
+        </div>
+
+        <div v-if="view === 'active'" class="library-entities">
+          <button type="button" class="command-button" :disabled="!isReady" @click="relationshipTarget = { entry: null }">实体</button>
         </div>
 
         <div v-if="view === 'active'" class="library-search">
@@ -1697,6 +1726,7 @@ onBeforeUnmount(() => {
               <button type="button" :aria-pressed="editorMode === 'preview'" @click="editorMode = 'preview'">预览</button>
             </div>
             <div class="document-actions">
+              <button v-if="draft.id" type="button" class="command-button" :disabled="!isReady || saving" @click="showEntryRelationships(draft.id)">关系</button>
               <button v-if="draft.kind === 'memory' && draft.id" type="button" class="command-button" @click="showMemoryHistory(draft)">历史</button>
               <button
                 ref="propertiesButton"
@@ -1874,6 +1904,14 @@ onBeforeUnmount(() => {
       :can-restore="view === 'active' && !isDirty && !saving && !hasConflict && isReady"
       @close="historyTarget = null"
       @restored="applyRestoredMemory"
+    />
+
+    <RelationshipsWorkspace
+      v-if="relationshipTarget"
+      :entry="relationshipTarget.entry"
+      :entries="activeEntries"
+      @close="relationshipTarget = null"
+      @open-entry="openRelatedEntry"
     />
 
     <footer class="statusbar" aria-label="工作区状态">

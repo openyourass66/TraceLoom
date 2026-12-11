@@ -22,6 +22,7 @@ from entries import (
     BODY_MAX_LENGTH,
     ENTRY_COLUMNS,
     TITLE_MAX_LENGTH,
+    VISIBLE_ENTRY,
     Workspace,
     read_connection,
     row_to_entry,
@@ -29,6 +30,7 @@ from entries import (
     write_transaction,
 )
 from memories import export_memory_details
+from relationships import export_relationship_data
 
 SUPPORTED_EXTENSIONS = frozenset({".md", ".markdown", ".txt"})
 MAX_IMPORT_FILES = 100
@@ -322,6 +324,7 @@ def _write_export_archive(
     connection: sqlite3.Connection,
     rows: Iterable[sqlite3.Row],
     temp_path: Path,
+    relationship_data: dict[str, list[dict[str, Any]]],
 ) -> tuple[int, int]:
     manifest_entries: list[dict[str, Any]] = []
     manifest_originals: list[dict[str, Any]] = []
@@ -387,8 +390,7 @@ def _write_export_archive(
             "exported_at": utc_now(),
             "entries": manifest_entries,
             "originals": manifest_originals,
-            "relations": [],
-            "sources": [],
+            **relationship_data,
         }
         archive.writestr(
             "manifest.json",
@@ -449,26 +451,31 @@ def create_workspace_files_router(workspace: Workspace) -> APIRouter:
         temp_path = output_path.parent / f".zhiji-export-{uuid.uuid4().hex}.tmp"
         entry_count = 0
         original_count = 0
+        visible = f"deleted_at IS NULL AND {VISIBLE_ENTRY}"
         try:
             with workspace.lock:
                 with read_connection(workspace) as connection:
+                    relationship_data = export_relationship_data(connection)
                     if not payload.include_private:
                         private_row = connection.execute(
-                            "SELECT COUNT(*) FROM entries "
-                            "WHERE deleted_at IS NULL AND is_private = 1"
+                            f"SELECT COUNT(*) FROM entries WHERE {visible} AND is_private = 1"
                         ).fetchone()
-                        if private_row is not None and int(private_row[0]) > 0:
+                        if private_row[0] or any(
+                            item["private"]
+                            for key in ("entities", "relations")
+                            for item in relationship_data[key]
+                        ):
                             raise HTTPException(
                                 status_code=409,
                                 detail="PRIVATE_CONFIRMATION_REQUIRED",
                             )
                     rows = connection.execute(
                         f"SELECT {ENTRY_COLUMNS} FROM entries "
-                        "WHERE deleted_at IS NULL "
+                        f"WHERE {visible} "
                         "ORDER BY created_at ASC, id ASC"
                     )
                     entry_count, original_count = _write_export_archive(
-                        workspace, connection, rows, temp_path
+                        workspace, connection, rows, temp_path, relationship_data
                     )
                 _flush_verify_and_publish(temp_path, output_path)
         except HTTPException:
@@ -483,6 +490,8 @@ def create_workspace_files_router(workspace: Workspace) -> APIRouter:
             "path": str(output_path),
             "entries": entry_count,
             "originals": original_count,
+            "entities": len(relationship_data["entities"]),
+            "relations": len(relationship_data["relations"]),
         }
 
     return router

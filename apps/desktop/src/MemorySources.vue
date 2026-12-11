@@ -3,7 +3,7 @@ import { computed, nextTick, ref } from 'vue'
 import { getEntry, type Entry, type EntrySummary, type MemorySource } from './workspace'
 
 const sources = defineModel<MemorySource[]>({ required: true })
-const props = defineProps<{ entries: EntrySummary[]; disabled?: boolean }>()
+const props = defineProps<{ entries: EntrySummary[]; disabled?: boolean; single?: boolean }>()
 const emit = defineEmits<{ openSource: [id: string] }>()
 
 const dialog = ref<HTMLDialogElement | null>(null)
@@ -88,7 +88,7 @@ function addSource(fragment: boolean): void {
     error.value = '一条记忆最多关联 50 条来源。'
     return
   }
-  sources.value = index < 0
+  sources.value = props.single ? [source] : index < 0
     ? [...sources.value, source]
     : sources.value.map((value, i) => i === index ? source : value)
   dialog.value?.close()
@@ -107,12 +107,12 @@ function filterSources(): void {
 </script>
 
 <template>
-  <section class="memory-sources" aria-label="记忆来源">
+  <section class="memory-sources" :aria-label="single ? '关系来源' : '记忆来源'">
     <div class="memory-source-heading">
       <strong>来源</strong>
-      <button type="button" class="button" :disabled="disabled" @click="openChooser()">添加来源</button>
+      <button type="button" class="button" :disabled="disabled" @click="openChooser()">{{ single && sources.length ? '更换来源' : '添加来源' }}</button>
     </div>
-    <p v-if="!sources.length" class="memory-source-hint">保存前请添加至少一条来源。</p>
+    <p v-if="!sources.length && !single" class="memory-source-hint">保存前请添加至少一条来源。</p>
     <ul v-else class="memory-source-list">
       <li v-for="source in sources" :key="source.entry_id">
         <strong>{{ source.title }}</strong>
@@ -132,19 +132,19 @@ function filterSources(): void {
   </section>
 
   <Teleport to="body">
-    <dialog ref="dialog" class="confirmation-dialog memory-source-dialog" aria-label="选择记忆来源" @close="closeChooser">
+    <dialog ref="dialog" class="confirmation-dialog memory-source-dialog" :aria-label="single ? '选择关系来源' : '选择记忆来源'" @close="closeChooser">
       <header class="dialog__header">
-        <h2>选择记忆来源</h2>
+        <h2>{{ single ? '选择关系来源' : '选择记忆来源' }}</h2>
         <button type="button" class="button" @click="dialog?.close()">关闭</button>
       </header>
       <div class="dialog__body">
         <div class="property-field">
-          <label for="memory-source-filter">按标题筛选</label>
-          <input id="memory-source-filter" v-model="filter" type="search" @input="filterSources" />
+          <label :for="single ? 'relation-source-filter' : 'memory-source-filter'">按标题筛选</label>
+          <input :id="single ? 'relation-source-filter' : 'memory-source-filter'" v-model="filter" type="search" @input="filterSources" />
         </div>
         <div class="property-field">
-          <label for="memory-source-entry">笔记或日记</label>
-          <select id="memory-source-entry" :value="selected?.id ?? ''" @change="selectSource(($event.target as HTMLSelectElement).value)">
+          <label :for="single ? 'relation-source-entry' : 'memory-source-entry'">笔记或日记</label>
+          <select :id="single ? 'relation-source-entry' : 'memory-source-entry'" :value="selected?.id ?? ''" @change="selectSource(($event.target as HTMLSelectElement).value)">
             <option value="">请选择来源</option>
             <option v-for="entry in options" :key="entry.id" :value="entry.id">{{ entry.title }}</option>
           </select>

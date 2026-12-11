@@ -908,6 +908,15 @@ button:disabled {
   background: rgb(22 35 53 / 33%);
 }
 
+.library-entities {
+  padding: 0 12px 6px;
+}
+
+.library-entities .command-button {
+  justify-content: flex-start;
+  min-width: 60px;
+}
+
 .dialog__header,
 .confirmation-dialog__actions {
   display: flex;

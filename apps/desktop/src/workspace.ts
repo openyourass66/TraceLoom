@@ -147,6 +147,8 @@ export interface ExportOutcome {
   path: string
   entries: number
   originals: number
+  entities: number
+  relations: number
 }
 
 export function listEntries(deleted: boolean): Promise<EntrySummary[]> {
