@@ -1,7 +1,7 @@
 """Shared reservation, dispatch guard and settlement for fixed cloud calls.
 
-Summary and evidence-grounded question requests use the same micro-US-dollar
-ledger and the same outbound-call discipline.  A caller supplies ``check`` to
+Summaries, question answers, and memory candidates use the same micro-US-dollar
+ledger and outbound-call discipline. A caller supplies ``check`` to
 revalidate its own source, privacy, version and profile state.  It runs under
 the workspace write lock once before the reservation and again after the TLS
 handshake but before any source bytes are sent.

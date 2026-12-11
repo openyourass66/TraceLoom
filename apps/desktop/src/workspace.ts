@@ -224,6 +224,42 @@ export function summaryGenerate(previewId: string): Promise<SummaryResult> {
   })
 }
 
+export interface CandidatePreview {
+  preview_id: string | null
+  source: MemorySource
+  provider: string
+  model: string
+  endpoint: string
+  estimated_points: number
+  configured: boolean
+  usage: SummaryUsage
+}
+
+export interface CandidateResult {
+  candidate: { title: string; body: string } | null
+  source: MemorySource
+  usage: SummaryUsage
+}
+
+export function memoryCandidatePreview(
+  entryId: string,
+  version: number,
+  start: number,
+  end: number,
+): Promise<CandidatePreview> {
+  return invoke<CandidatePreview>('workspace_memory_candidate', {
+    action: 'preview',
+    data: { entry_id: entryId, version, start, end },
+  })
+}
+
+export function memoryCandidateGenerate(previewId: string): Promise<CandidateResult> {
+  return invoke<CandidateResult>('workspace_memory_candidate', {
+    action: 'generate',
+    data: { preview_id: previewId },
+  })
+}
+
 export interface QuestionSource {
   id: string
   entry_id: string

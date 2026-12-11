@@ -9,6 +9,7 @@ import {
   watch,
 } from 'vue'
 import MarkdownEditor from './MarkdownEditor.vue'
+import MemoryCandidateWorkspace from './MemoryCandidateWorkspace.vue'
 import MemoryHistory from './MemoryHistory.vue'
 import MemorySources from './MemorySources.vue'
 import QuestionsWorkspace from './QuestionsWorkspace.vue'
@@ -40,6 +41,7 @@ import {
   workspaceErrorText,
   workspaceLibraryPath,
   type BackupOutcome,
+  type CandidateResult,
   type Entry,
   type EntryKind,
   type EntrySummary,
@@ -175,6 +177,7 @@ const relationshipTarget = ref<{ entry: NamedEndpoint | null } | null>(null)
 const timelineOpen = ref(false)
 const questionsOpen = ref(false)
 const summaryTarget = ref<{ entryId: string; version: number } | null>(null)
+const memoryCandidateTarget = ref<{ entryId: string; version: number } | null>(null)
 const trashing = ref(false)
 const restoringId = ref<string | null>(null)
 const importBusy = ref(false)
@@ -312,31 +315,37 @@ const canRestoreSelected = computed(
     !restoringId.value,
 )
 
-const summaryUnavailableReason = computed(() => {
+function workflowUnavailableReason(label: string): string {
   const current = draft.value
   if (!current || current.kind === 'memory') {
-    return '仅已保存的笔记或日记可以使用摘要。'
+    return `仅已保存的笔记或日记可以使用${label}。`
   }
   if (!isReady.value) {
     return '本地服务尚未就绪。'
   }
   if (current.id === null || current.version === null) {
-    return '请先保存条目，再使用摘要。'
+    return `请先保存条目，再使用${label}。`
   }
   if (current.private) {
-    return '私密条目不能使用摘要。'
+    return `私密条目不能使用${label}。`
   }
   if (hasConflict.value) {
-    return '请先重新加载服务器版本，再使用摘要。'
+    return `请先重新加载服务器版本，再使用${label}。`
   }
   if (libraryWriteBusy.value || fileTransferBusy.value || libraryActionBusy.value) {
     return '有正在进行的写入或文件操作，请稍后再试。'
   }
   if (isDirty.value) {
-    return '请先保存当前修改，再使用摘要。'
+    return `请先保存当前修改，再使用${label}。`
   }
   return ''
-})
+}
+
+const summaryUnavailableReason = computed(() => workflowUnavailableReason('摘要'))
+
+const memoryCandidateUnavailableReason = computed(() =>
+  workflowUnavailableReason('记忆候选'),
+)
 
 const fileCommands = computed(() => [
   { id: 'save', label: '保存', shortcut: 'Ctrl+S', disabled: !canSave.value },
@@ -1200,6 +1209,7 @@ function openTimelineWorkspace(): void {
   }
   questionsOpen.value = false
   summaryTarget.value = null
+  memoryCandidateTarget.value = null
   timelineOpen.value = true
 }
 
@@ -1209,6 +1219,7 @@ function openQuestionsWorkspace(): void {
   }
   timelineOpen.value = false
   summaryTarget.value = null
+  memoryCandidateTarget.value = null
   questionsOpen.value = true
 }
 
@@ -1240,7 +1251,23 @@ function openSummaryWorkspace(): void {
   }
   questionsOpen.value = false
   timelineOpen.value = false
+  memoryCandidateTarget.value = null
   summaryTarget.value = { entryId: current.id, version: current.version }
+}
+
+function openMemoryCandidateWorkspace(): void {
+  const current = draft.value
+  if (
+    !current?.id ||
+    current.version === null ||
+    memoryCandidateUnavailableReason.value
+  ) {
+    return
+  }
+  questionsOpen.value = false
+  timelineOpen.value = false
+  summaryTarget.value = null
+  memoryCandidateTarget.value = { entryId: current.id, version: current.version }
 }
 
 function summaryDraftTitle(result: SummaryResult): string {
@@ -1249,9 +1276,19 @@ function summaryDraftTitle(result: SummaryResult): string {
   return Array.from(text.normalize('NFC')).slice(0, 300).join('')
 }
 
-async function useSummaryAsDraft(result: SummaryResult): Promise<void> {
-  summaryTarget.value = null
-  if (!(await confirmDiscardIfNeeded('使用摘要作为记忆草稿'))) {
+function memoryCandidateDraftTitle(result: CandidateResult): string {
+  const text = result.candidate?.title.trim() || result.source.title.trim() || '记忆候选'
+  return Array.from(text.normalize('NFC')).slice(0, 300).join('')
+}
+
+async function openSourcedMemoryDraft(
+  action: string,
+  title: string,
+  body: string,
+  source: MemorySource,
+  success: string,
+): Promise<void> {
+  if (!(await confirmDiscardIfNeeded(action))) {
     return
   }
   if (!isReady.value) {
@@ -1266,11 +1303,36 @@ async function useSummaryAsDraft(result: SummaryResult): Promise<void> {
   if (!next) {
     return
   }
-  next.title = summaryDraftTitle(result)
-  next.body = result.text
+  next.title = title
+  next.body = body
   next.nature = 'inference'
-  next.sources = [result.source]
-  setFeedback('已根据摘要创建记忆草稿，请确认内容后保存。', 'success')
+  next.sources = [source]
+  setFeedback(success, 'success')
+}
+
+async function useSummaryAsDraft(result: SummaryResult): Promise<void> {
+  summaryTarget.value = null
+  await openSourcedMemoryDraft(
+    '使用摘要作为记忆草稿',
+    summaryDraftTitle(result),
+    result.text,
+    result.source,
+    '已根据摘要创建记忆草稿，请确认内容后保存。',
+  )
+}
+
+async function useMemoryCandidateAsDraft(result: CandidateResult): Promise<void> {
+  memoryCandidateTarget.value = null
+  if (!result.candidate) {
+    return
+  }
+  await openSourcedMemoryDraft(
+    '使用记忆候选作为记忆草稿',
+    memoryCandidateDraftTitle(result),
+    result.candidate.body,
+    result.source,
+    '已根据记忆候选创建记忆草稿，请确认内容后保存。',
+  )
 }
 
 async function trashCurrent(): Promise<void> {
@@ -1685,6 +1747,7 @@ function resetLibraryState(): void {
   timelineOpen.value = false
   questionsOpen.value = false
   summaryTarget.value = null
+  memoryCandidateTarget.value = null
   importDialogOpen.value = false
   importResults.value = null
   restoredImportIds.value = []
@@ -2100,6 +2163,17 @@ onBeforeUnmount(() => {
               >
                 摘要
               </button>
+              <button
+                v-if="draft.kind !== 'memory'"
+                type="button"
+                class="command-button"
+                :disabled="memoryCandidateUnavailableReason !== ''"
+                :title="memoryCandidateUnavailableReason || '从当前已保存的原文中选段生成记忆候选（使用 DeepSeek）'"
+                :aria-label="memoryCandidateUnavailableReason ? `记忆候选不可用：${memoryCandidateUnavailableReason}` : '记忆候选'"
+                @click="openMemoryCandidateWorkspace"
+              >
+                记忆候选
+              </button>
               <button v-if="draft.kind === 'memory' && draft.id" type="button" class="command-button" @click="showMemoryHistory(draft)">历史</button>
               <button
                 ref="propertiesButton"
@@ -2305,6 +2379,14 @@ onBeforeUnmount(() => {
       :version="summaryTarget.version"
       @close="summaryTarget = null"
       @use-draft="useSummaryAsDraft"
+    />
+
+    <MemoryCandidateWorkspace
+      v-if="memoryCandidateTarget"
+      :entry-id="memoryCandidateTarget.entryId"
+      :version="memoryCandidateTarget.version"
+      @close="memoryCandidateTarget = null"
+      @use-draft="useMemoryCandidateAsDraft"
     />
 
     <footer class="statusbar" aria-label="工作区状态" :inert="libraryActionBusy">

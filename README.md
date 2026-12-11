@@ -56,6 +56,11 @@
 - 检查问题和原文片段，取消勾选不想发送的内容，再点击「确认并发送」。私密、删除和遗忘的条目会被排除。确认前仍可在本机查看候选片段，问答与摘要共用 DeepSeek 配置和月度美元预算。
 - 答案段落旁的编号对应本次使用的原文。点击编号即可打开条目。DeepSeek 返回的引用必须在本次发送清单中。没有足够证据时，界面会显示依据不足。
 
+## 记忆候选
+
+- 打开已保存的非私密笔记或日记，点击「记忆候选」。选中一段原文，点「预览选段」查看将发送的标题、片段和费用预留上限。点击「确认并生成」才会向 DeepSeek 发送，沿用摘要和问答的配置及月度美元预算。
+- 有候选时，点击「用作记忆草稿」可带着原文出处进入编辑器。你可以修改、保存为新记忆，或丢弃草稿。同一原文版本中与已遗忘记忆出处重叠的片段会被拦截。
+
 ## 桌面启动与打包
 
 Windows x64 构建环境需要 Node.js 22.12 或更新版本、64 位 Python 3.12、Rust 的 `x86_64-pc-windows-msvc` 工具链、MSVC C++ Build Tools 和 Windows SDK。开发机运行桌面窗口还需要 WebView2。
@@ -101,6 +106,8 @@ python -m venv .venv
 .\.venv\Scripts\python.exe deepseek_summary_test.py
 .\.venv\Scripts\python.exe questions_test.py
 .\.venv\Scripts\python.exe questions_test.py .\dist\zhiji-local-api\zhiji-local-api.exe
+.\.venv\Scripts\python.exe memory_candidates_test.py
+.\.venv\Scripts\python.exe memory_candidates_test.py .\dist\zhiji-local-api\zhiji-local-api.exe
 Pop-Location
 ```
 
@@ -125,6 +132,8 @@ Pop-Location
 DeepSeek 自检使用合成的 CC Switch 配置和模拟 HTTPS 响应，覆盖请求格式、配置变化、发送前隐私复查、按用量估算费用和状态不明时的预留。Windows 桌面验收用独立资料库验证了读取现有配置、预览、设置美元预算和切换本地演练。验收期间的 DeepSeek 调用次数为零。
 
 问答自检覆盖本地检索、原文位置、私密过滤、发送范围、引用校验、额度共享和依据不足。Windows 桌面验收使用独立资料库和模拟答复，通过真实本机检索获取候选片段，并验证取消勾选和点击引用后打开原文。
+
+记忆候选自检覆盖原文精确选段、私密拦截、预算共享、遗忘前后版本核对，以及手动保存新记忆。Windows 桌面用独立资料库和模拟响应验证了选段预览、草稿编辑、保存出处和遗忘拦截。
 
 在本机 Windows 桌面用原生文件对话框验证了完整备份、私密确认、新目录恢复、取消切换时保留草稿、打开失败后继续使用当前库，以及重启后打开上次选中的资料库。
 

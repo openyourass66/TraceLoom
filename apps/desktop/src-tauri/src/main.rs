@@ -186,6 +186,19 @@ async fn workspace_questions(app: AppHandle, action: String, data: Value) -> Res
 }
 
 #[tauri::command(rename_all = "snake_case")]
+async fn workspace_memory_candidate(
+    app: AppHandle,
+    action: String,
+    data: Value,
+) -> Result<Value, String> {
+    run_blocking(move || {
+        app.state::<Library>()
+            .with_sidecar(|sidecar| sidecar.memory_candidate(&action, &data))
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
 async fn workspace_rebuild_search(app: AppHandle) -> Result<Value, String> {
     run_blocking(move || {
         app.state::<Library>()
@@ -353,6 +366,7 @@ fn main() {
             workspace_timeline,
             workspace_summary,
             workspace_questions,
+            workspace_memory_candidate,
             workspace_rebuild_search
         ])
         .build(tauri::generate_context!())

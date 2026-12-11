@@ -215,6 +215,12 @@ impl Sidecar {
         session.request(Method::POST, path, Some(data))
     }
 
+    pub fn memory_candidate(&self, action: &str, data: &Value) -> Result<Value, String> {
+        let path = memory_candidate_path(action)?;
+        let session = self.session()?;
+        session.request(Method::POST, path, Some(data))
+    }
+
     pub fn memory(
         &self,
         action: &str,
@@ -424,6 +430,15 @@ fn questions_path(action: &str) -> Result<&'static str, String> {
     }
 }
 
+/// Memory-candidate actions never accept a caller-supplied path fragment.
+fn memory_candidate_path(action: &str) -> Result<&'static str, String> {
+    match action {
+        "preview" => Ok("/memory-candidates/preview"),
+        "generate" => Ok("/memory-candidates/generate"),
+        _ => Err(VALIDATION_FAILED.to_string()),
+    }
+}
+
 fn validated_path(path: PathBuf) -> Result<String, String> {
     let path = path
         .into_os_string()
@@ -578,8 +593,8 @@ fn verify_health(client: &reqwest::blocking::Client, port: u16, token: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        is_entry_id, is_stable_error_code, memory_target, read_ready, relationship_target,
-        summary_path, timeline_target, VALIDATION_FAILED,
+        is_entry_id, is_stable_error_code, memory_candidate_path, memory_target, read_ready,
+        relationship_target, summary_path, timeline_target, VALIDATION_FAILED,
     };
 
     const MEMORY_ID: &str = "123e4567-e89b-12d3-a456-426614174000";
@@ -741,6 +756,29 @@ mod tests {
         let (method, path) = timeline_target();
         assert_eq!(method.as_str(), "POST");
         assert_eq!(path, "/timeline");
+    }
+
+    #[test]
+    fn maps_memory_candidate_actions_to_fixed_routes() {
+        for (action, path) in [
+            ("preview", "/memory-candidates/preview"),
+            ("generate", "/memory-candidates/generate"),
+        ] {
+            assert_eq!(memory_candidate_path(action).unwrap(), path);
+        }
+        for action in [
+            "unknown",
+            "../entries",
+            "preview?x=1",
+            "",
+            "PREVIEW",
+            "preview/../generate",
+        ] {
+            assert_eq!(
+                memory_candidate_path(action).unwrap_err(),
+                VALIDATION_FAILED
+            );
+        }
     }
 
     #[test]
