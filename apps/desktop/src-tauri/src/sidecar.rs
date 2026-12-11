@@ -209,6 +209,12 @@ impl Sidecar {
         session.request(Method::POST, path, Some(data))
     }
 
+    pub fn questions(&self, action: &str, data: &Value) -> Result<Value, String> {
+        let path = questions_path(action)?;
+        let session = self.session()?;
+        session.request(Method::POST, path, Some(data))
+    }
+
     pub fn memory(
         &self,
         action: &str,
@@ -405,6 +411,15 @@ fn summary_path(action: &str) -> Result<&'static str, String> {
         "budget" => Ok("/summary/budget"),
         "preview" => Ok("/summary/preview"),
         "generate" => Ok("/summary/generate"),
+        _ => Err(VALIDATION_FAILED.to_string()),
+    }
+}
+
+/// Question actions also map onto fixed routes; no action can reach another path.
+fn questions_path(action: &str) -> Result<&'static str, String> {
+    match action {
+        "preview" => Ok("/questions/preview"),
+        "generate" => Ok("/questions/generate"),
         _ => Err(VALIDATION_FAILED.to_string()),
     }
 }

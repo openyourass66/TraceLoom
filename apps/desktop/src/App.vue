@@ -11,6 +11,7 @@ import {
 import MarkdownEditor from './MarkdownEditor.vue'
 import MemoryHistory from './MemoryHistory.vue'
 import MemorySources from './MemorySources.vue'
+import QuestionsWorkspace from './QuestionsWorkspace.vue'
 import RelationshipsWorkspace from './RelationshipsWorkspace.vue'
 import SummaryWorkspace from './SummaryWorkspace.vue'
 import TimelineWorkspace from './TimelineWorkspace.vue'
@@ -172,6 +173,7 @@ const memoryBusy = ref(false)
 const historyTarget = ref<{ id: string; version: number } | null>(null)
 const relationshipTarget = ref<{ entry: NamedEndpoint | null } | null>(null)
 const timelineOpen = ref(false)
+const questionsOpen = ref(false)
 const summaryTarget = ref<{ entryId: string; version: number } | null>(null)
 const trashing = ref(false)
 const restoringId = ref<string | null>(null)
@@ -1192,11 +1194,52 @@ async function openTimelineEntry(id: string): Promise<void> {
   await selectEntry(entry)
 }
 
+function openTimelineWorkspace(): void {
+  if (!isReady.value) {
+    return
+  }
+  questionsOpen.value = false
+  summaryTarget.value = null
+  timelineOpen.value = true
+}
+
+function openQuestionsWorkspace(): void {
+  if (!isReady.value || fileTransferBusy.value || libraryActionBusy.value || libraryWriteBusy.value) {
+    return
+  }
+  timelineOpen.value = false
+  summaryTarget.value = null
+  questionsOpen.value = true
+}
+
+async function openQuestionSource(source: { entry_id: string; version: number }): Promise<void> {
+  questionsOpen.value = false
+  if (!isReady.value) {
+    setFeedback('本地服务暂不可用，未能打开引用条目。', 'error')
+    return
+  }
+  try {
+    const entry = await getEntry(source.entry_id)
+    if (entry.deleted_at !== null) {
+      setFeedback('引用条目已移至废纸篓。', 'error')
+      return
+    }
+    await selectEntry(entry)
+    if (draft.value?.id === source.entry_id && entry.version !== source.version) {
+      setFeedback('引用原文在问答后有更新。', 'info')
+    }
+  } catch {
+    setFeedback('引用条目已不可用，请重新查找资料。', 'error')
+  }
+}
+
 function openSummaryWorkspace(): void {
   const current = draft.value
   if (!current?.id || current.version === null || summaryUnavailableReason.value) {
     return
   }
+  questionsOpen.value = false
+  timelineOpen.value = false
   summaryTarget.value = { entryId: current.id, version: current.version }
 }
 
@@ -1640,6 +1683,7 @@ function resetLibraryState(): void {
   historyTarget.value = null
   relationshipTarget.value = null
   timelineOpen.value = false
+  questionsOpen.value = false
   summaryTarget.value = null
   importDialogOpen.value = false
   importResults.value = null
@@ -1884,7 +1928,15 @@ onBeforeUnmount(() => {
 
         <div v-if="view === 'active'" class="library-entities">
           <button type="button" class="command-button" :disabled="!isReady" @click="relationshipTarget = { entry: null }">实体</button>
-          <button type="button" class="command-button" :disabled="!isReady" @click="timelineOpen = true">时间线</button>
+          <button type="button" class="command-button" :disabled="!isReady" @click="openTimelineWorkspace">时间线</button>
+          <button
+            type="button"
+            class="command-button"
+            :disabled="!isReady || fileTransferBusy || libraryActionBusy || libraryWriteBusy"
+            @click="openQuestionsWorkspace"
+          >
+            问答
+          </button>
         </div>
 
         <div v-if="view === 'active'" class="library-search">
@@ -2239,6 +2291,12 @@ onBeforeUnmount(() => {
       v-if="timelineOpen"
       @close="timelineOpen = false"
       @open-entry="openTimelineEntry"
+    />
+
+    <QuestionsWorkspace
+      v-if="questionsOpen"
+      @close="questionsOpen = false"
+      @open-source="openQuestionSource"
     />
 
     <SummaryWorkspace

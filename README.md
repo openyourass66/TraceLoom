@@ -50,6 +50,12 @@
 - 可切换到「本地演练」。演练产生独立的演练点，实际费用为零。两份账本均按 UTC 自然月统计，切换或恢复资料库时继续使用同一份应用账本。
 - 确认生成后可选择「用作记忆草稿」。编辑器会带入摘要和原文出处，点击「保存」后才会添加到资料库。此后原文设为私密时，已保存的摘要记忆也会继承该标记。
 
+## 资料库问答
+
+- 在资料库左侧打开「问答」，输入问题后点击「查找资料」。知迹用本机全文索引找出候选原文。可以补填关键词来调整检索范围。
+- 检查问题和原文片段，取消勾选不想发送的内容，再点击「确认并发送」。私密、删除和遗忘的条目会被排除。确认前仍可在本机查看候选片段，问答与摘要共用 DeepSeek 配置和月度美元预算。
+- 答案段落旁的编号对应本次使用的原文。点击编号即可打开条目。DeepSeek 返回的引用必须在本次发送清单中。没有足够证据时，界面会显示依据不足。
+
 ## 桌面启动与打包
 
 Windows x64 构建环境需要 Node.js 22.12 或更新版本、64 位 Python 3.12、Rust 的 `x86_64-pc-windows-msvc` 工具链、MSVC C++ Build Tools 和 Windows SDK。开发机运行桌面窗口还需要 WebView2。
@@ -93,6 +99,8 @@ python -m venv .venv
 .\.venv\Scripts\python.exe summary_test.py
 .\.venv\Scripts\python.exe summary_test.py .\dist\zhiji-local-api\zhiji-local-api.exe
 .\.venv\Scripts\python.exe deepseek_summary_test.py
+.\.venv\Scripts\python.exe questions_test.py
+.\.venv\Scripts\python.exe questions_test.py .\dist\zhiji-local-api\zhiji-local-api.exe
 Pop-Location
 ```
 
@@ -115,6 +123,8 @@ Pop-Location
 摘要演练自检覆盖预览与输入一致、确认前原文更新或变为私密的拦截、跨库并发额度、超时预留、失败释放，以及手动保存后的来源和私密继承。使用独立账本和模拟服务。
 
 DeepSeek 自检使用合成的 CC Switch 配置和模拟 HTTPS 响应，覆盖请求格式、配置变化、发送前隐私复查、按用量估算费用和状态不明时的预留。Windows 桌面验收用独立资料库验证了读取现有配置、预览、设置美元预算和切换本地演练。验收期间的 DeepSeek 调用次数为零。
+
+问答自检覆盖本地检索、原文位置、私密过滤、发送范围、引用校验、额度共享和依据不足。Windows 桌面验收使用独立资料库和模拟答复，通过真实本机检索获取候选片段，并验证取消勾选和点击引用后打开原文。
 
 在本机 Windows 桌面用原生文件对话框验证了完整备份、私密确认、新目录恢复、取消切换时保留草稿、打开失败后继续使用当前库，以及重启后打开上次选中的资料库。
 

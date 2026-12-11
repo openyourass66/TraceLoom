@@ -224,6 +224,57 @@ export function summaryGenerate(previewId: string): Promise<SummaryResult> {
   })
 }
 
+export interface QuestionSource {
+  id: string
+  entry_id: string
+  title: string
+  version: number
+  excerpt: string
+  start: number
+  end: number
+}
+
+export interface QuestionPreview {
+  preview_id: string | null
+  question: string
+  sources: QuestionSource[]
+  provider: string
+  model: string
+  endpoint: string
+  estimated_points: number
+  usage: SummaryUsage
+  configured: boolean
+}
+
+export interface QuestionParagraph {
+  text: string
+  source_ids: string[]
+}
+
+export interface QuestionResult {
+  insufficient: boolean
+  paragraphs: QuestionParagraph[]
+  sources: QuestionSource[]
+  usage: SummaryUsage
+}
+
+export function questionPreview(question: string, keywords: string): Promise<QuestionPreview> {
+  return invoke<QuestionPreview>('workspace_questions', {
+    action: 'preview',
+    data: { question, keywords },
+  })
+}
+
+export function questionGenerate(
+  previewId: string,
+  sourceIds: string[],
+): Promise<QuestionResult> {
+  return invoke<QuestionResult>('workspace_questions', {
+    action: 'generate',
+    data: { preview_id: previewId, source_ids: sourceIds },
+  })
+}
+
 export type ImportStatus =
   | 'imported'
   | 'duplicate'

@@ -23,6 +23,7 @@ from starlette.responses import JSONResponse
 
 from entries import Workspace, WorkspaceError, create_entry_router, open_workspace
 from memories import create_memory_router
+from questions import create_questions_router
 from relationships import create_relationship_router
 from search import create_search_router
 from summary import create_summary_router
@@ -152,6 +153,7 @@ def create_app(
     app.include_router(create_workspace_backup_router(workspace))
     app.include_router(create_search_router(workspace))
     app.include_router(create_summary_router(workspace, summary_usage_dir))
+    app.include_router(create_questions_router(workspace, summary_usage_dir))
     return app
 
 

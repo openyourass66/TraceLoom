@@ -17,23 +17,28 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal, NoReturn, Protocol
+from typing import Any, Callable, Literal, NoReturn, Protocol
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_validator
 
+from cloud_workflow import (
+    SUMMARY_CLOUD_ENDPOINT,
+    SUMMARY_CLOUD_LEDGER_FILENAME,
+    SUMMARY_CLOUD_LIMIT_SCALE,
+    SUMMARY_CLOUD_PROVIDER,
+    open_cloud_ledger,
+    run_cloud_request,
+)
 from entries import VISIBLE_ENTRY, Workspace, read_connection
 from relationships import UUID_PATTERN
 from summary_deepseek import (
     RESERVATION_MICROUSD,
     DeepSeekConfigError,
     DeepSeekProfile,
-    DeepSeekRejected,
     DeepSeekResult,
-    DeepSeekUncertain,
     SendGuard,
     load_deepseek,
     summarize,
@@ -57,10 +62,6 @@ SUMMARY_ESTIMATE_UNIT = 1_024
 PREVIEW_CACHE_LIMIT = 128
 PREVIEW_TTL_SECONDS = 300.0
 
-SUMMARY_CLOUD_PROVIDER = "DeepSeek"
-SUMMARY_CLOUD_ENDPOINT = "https://api.deepseek.com/responses"
-SUMMARY_CLOUD_LEDGER_FILENAME = "summary-deepseek-usage.sqlite3"
-SUMMARY_CLOUD_LIMIT_SCALE = 10_000
 SUMMARY_BUDGET_MAX_MICROUSD = 10_000_000_000
 SUMMARY_CLOUD_OUTPUT_MAX_LENGTH = 4_000
 
@@ -177,15 +178,6 @@ def simulate_summary(title: str, excerpt: str) -> str:
     return excerpt.strip()[:SUMMARY_OUTPUT_MAX_LENGTH]
 
 
-def _cloud_rejection_label(error: DeepSeekRejected) -> str:
-    """Use the provider module's stable rejection label when it supplies one."""
-
-    label = getattr(error, "code", None)
-    if isinstance(label, str) and label:
-        return label
-    return "SUMMARY_CLOUD_REJECTED"
-
-
 def _source_payload(
     entry_id: str, version: int, title: str, excerpt: str
 ) -> dict[str, Any]:
@@ -252,11 +244,7 @@ def create_summary_router(
     router = APIRouter()
     ledger_dir = Path(usage_dir) if usage_dir is not None else workspace.data_dir
     usage_store = SummaryUsageStore(ledger_dir)
-    cloud_store = SummaryUsageStore(
-        ledger_dir,
-        filename=SUMMARY_CLOUD_LEDGER_FILENAME,
-        limit_scale=SUMMARY_CLOUD_LIMIT_SCALE,
-    )
+    cloud_store = open_cloud_ledger(ledger_dir)
     previews = _PreviewCache()
 
     def usage_for(mode: SummaryMode) -> dict[str, Any]:
@@ -272,19 +260,6 @@ def create_summary_router(
             return load_cloud()
         except DeepSeekConfigError:
             _fail(409, "SUMMARY_CLOUD_CONFIG_UNAVAILABLE")
-
-    def keep_uncertain(preview_id: str) -> None:
-        try:
-            cloud_store.mark_uncertain(preview_id)
-        except SummaryUsageError:
-            # A committed reservation still counts against the budget.
-            pass
-
-    def settle_cloud(preview_id: str, points: int) -> dict[str, Any]:
-        try:
-            return cloud_store.settle(preview_id, points)
-        except (SummaryUsageUnavailable, SummaryReservationStateError):
-            _fail(409, "SUMMARY_UNCERTAIN")
 
     def generate_simulation(preview: _Preview) -> dict[str, Any]:
         # Entry writes share this lock, including updates to source privacy.
@@ -349,80 +324,38 @@ def create_summary_router(
             _fail(409, "SUMMARY_CLOUD_CONFIG_CHANGED")
         return profile
 
-    def release_cloud(preview_id: str) -> None:
-        try:
-            cloud_store.release(preview_id)
-        except SummaryUsageError:
-            _fail(409, "SUMMARY_UNCERTAIN")
-
     def generate_deepseek(preview: _Preview) -> dict[str, Any]:
-        with workspace.lock:
-            profile = checked_profile(preview)
-            try:
-                cloud_store.reserve(preview.preview_id, RESERVATION_MICROUSD)
-            except SummaryBudgetExceeded:
-                _fail(409, "SUMMARY_BUDGET_EXCEEDED")
-            except SummaryReservationConflict:
-                _fail(409, "SUMMARY_BUSY")
-            except SummaryUsageUnavailable:
-                _fail(409, "SUMMARY_USAGE_UNAVAILABLE")
+        def check() -> DeepSeekProfile:
+            return checked_profile(preview)
 
-        @contextmanager
-        def guard_dispatch() -> Iterator[None]:
-            with workspace.lock:
-                checked_profile(preview)
-                yield
-
-        try:
-            result = generate_cloud(
-                profile, preview.title, preview.excerpt, send_guard=guard_dispatch
+        def invoke(
+            profile: DeepSeekProfile, send_guard: SendGuard
+        ) -> DeepSeekResult:
+            return generate_cloud(
+                profile, preview.title, preview.excerpt, send_guard=send_guard
             )
-        except HTTPException:
-            release_cloud(preview.preview_id)
-            raise
-        except DeepSeekRejected as error:
-            release_cloud(preview.preview_id)
-            _fail(409, _cloud_rejection_label(error))
-        except DeepSeekUncertain:
-            keep_uncertain(preview.preview_id)
-            _fail(409, "SUMMARY_UNCERTAIN")
-        except Exception:
-            keep_uncertain(preview.preview_id)
-            _fail(409, "SUMMARY_UNCERTAIN")
 
-        estimated = result.estimated_microusd
-        if (
-            isinstance(estimated, bool)
-            or not isinstance(estimated, int)
-            or not 0 <= estimated <= RESERVATION_MICROUSD
-        ):
-            keep_uncertain(preview.preview_id)
-            _fail(409, "SUMMARY_UNCERTAIN")
+        result, usage = run_cloud_request(
+            workspace, cloud_store, preview.preview_id, check, invoke
+        )
 
-        text = result.text if isinstance(result.text, str) else ""
+        raw_text = getattr(result, "text", "")
+        text = raw_text if isinstance(raw_text, str) else ""
         usable_text = bool(text.strip()) and len(text) <= SUMMARY_CLOUD_OUTPUT_MAX_LENGTH
 
-        # Settle the actual charge first; a source change during the call must
-        # not refund money the provider already earned.
+        # The charge is settled before this recheck; a source change during the
+        # call must not refund money the provider already earned.
         with workspace.lock:
-            source_failure: HTTPException | None = None
-            current_source: dict[str, Any] | None = None
-            try:
-                current_source = _read_checked_source(
-                    workspace, preview.entry_id, preview.version
-                )
-                if (
-                    current_source["title"] != preview.title
-                    or current_source["excerpt"] != preview.excerpt
-                ):
-                    _fail(409, "SUMMARY_SOURCE_CHANGED")
-            except HTTPException as error:
-                source_failure = error
-            usage = settle_cloud(preview.preview_id, estimated)
-            if source_failure is not None:
-                raise source_failure
+            current_source = _read_checked_source(
+                workspace, preview.entry_id, preview.version
+            )
+            if (
+                current_source["title"] != preview.title
+                or current_source["excerpt"] != preview.excerpt
+            ):
+                _fail(409, "SUMMARY_SOURCE_CHANGED")
 
-        if not usable_text or current_source is None:
+        if not usable_text:
             _fail(409, "SUMMARY_CLOUD_NO_TEXT")
 
         return {
