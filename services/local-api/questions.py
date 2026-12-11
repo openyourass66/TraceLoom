@@ -299,11 +299,11 @@ def create_questions_router(
     cloud_store: SummaryUsageStore = open_cloud_ledger(ledger_dir)
     previews = _QuestionPreviewCache()
 
-    def usage() -> dict[str, Any]:
+    def preview_usage() -> dict[str, Any] | None:
         try:
             return cloud_store.get_usage()
         except SummaryUsageUnavailable:
-            _fail(409, "SUMMARY_USAGE_UNAVAILABLE")
+            return None
 
     @router.post("/questions/preview")
     def question_preview(payload: QuestionPreviewRequest) -> dict[str, Any]:
@@ -311,11 +311,11 @@ def create_questions_router(
             workspace, payload.question, keywords=payload.keywords
         )
         sources = [_public_source(item) for item in found]
-        usage_snapshot = usage()
+        usage_snapshot = preview_usage()
         profile = _try_load_profile(load_cloud)
 
         preview_id: str | None = None
-        if profile is not None and sources:
+        if profile is not None and sources and usage_snapshot is not None:
             preview = _QuestionPreview(
                 preview_id=str(uuid.uuid4()),
                 question=payload.question,

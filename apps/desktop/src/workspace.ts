@@ -278,7 +278,7 @@ export interface QuestionPreview {
   model: string
   endpoint: string
   estimated_points: number
-  usage: SummaryUsage
+  usage: SummaryUsage | null
   configured: boolean
 }
 

@@ -219,13 +219,13 @@ async function findSources(): Promise<void> {
   try {
     const next = await questionPreview(target, keywordText)
     if (ticket !== previewRequest) return
-    if (next.usage.mode && next.usage.mode !== 'deepseek') {
+    if (next.usage?.mode && next.usage.mode !== 'deepseek') {
       previewError.value = '服务返回的额度模式不一致，请重试。'
       return
     }
     preview.value = next
     usage.value = next.usage
-    limitInput.value = formatUsdInput(next.usage.monthly_limit)
+    if (next.usage) limitInput.value = formatUsdInput(next.usage.monthly_limit)
     selectedIds.value = next.sources.map((source) => source.id)
     statusError.value = ''
   } catch (error) {
@@ -537,7 +537,10 @@ onBeforeUnmount(() => {
             </dl>
             <p v-if="preview.endpoint" class="questions-hint">发送地址：{{ preview.endpoint }}</p>
 
-            <p v-if="!preview.configured" class="questions-warning" role="note">
+            <p v-if="!preview.usage" class="questions-warning" role="alert">
+              暂时无法读取云端预算。仍可在本机查看候选原文，预算恢复后请重新查找资料再发送。
+            </p>
+            <p v-else-if="!preview.configured" class="questions-warning" role="note">
               未检测到可用的 DeepSeek 配置。可继续在本机查看候选资料，但无法发送。
             </p>
             <p v-else-if="!preview.preview_id" class="questions-warning" role="note">

@@ -150,6 +150,15 @@ def verify_workflow(root: Path):
     def generate(item, identifiers):
         return run(router, "generate", preview_id=item["preview_id"], source_ids=identifiers)
 
+    ledger_dir.touch()
+    unavailable = preview()
+    assert unavailable["configured"]
+    assert unavailable["usage"] is None and unavailable["preview_id"] is None
+    assert {item["entry_id"] for item in unavailable["sources"]} == {first["id"], second["id"]}
+    assert not calls
+    ledger_dir.unlink()
+    print("PASS an unavailable cloud ledger leaves local candidates visible and issues no send ticket", flush=True)
+
     local = preview("")
     assert local["configured"] and local["preview_id"] and local["question"] == question
     assert {item["entry_id"] for item in local["sources"]} == {first["id"], second["id"]}
