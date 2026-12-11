@@ -78,6 +78,24 @@ def assert_rejected(command, folder, token, expected=None):
         assert token not in process.stderr
 
 
+def assert_persistent_workspace(folder):
+    database = folder / "zhiji.sqlite3"
+    assert database.is_file(), database
+    connection = sqlite3.connect(database)
+    try:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+    finally:
+        connection.close()
+    assert version == 1, version
+    assert {"entries", "entry_originals"} <= tables, tables
+
+
 def verify(label, command):
     with tempfile.TemporaryDirectory(prefix="知迹 进程验证 ") as dirname:
         root = Path(dirname)
@@ -93,7 +111,7 @@ def verify(label, command):
         assert_rejected(command, first, "")
         assert_rejected(command, first, "g" * 64)
         assert_rejected(command, first, "a" * 65)
-        assert_rejected(command, invalid, secrets.token_hex(32))
+        assert_rejected(command, invalid, secrets.token_hex(32), expected="E_DB_VERSION_UNSUPPORTED")
         assert db.read_bytes() == original
         assert not first.exists()
         process, port, token = open_backend(command, first)
@@ -124,14 +142,15 @@ def verify(label, command):
                 assert request(other_port, "/health", other_token)[0] == 200
             finally:
                 stop_backend(other, other_port)
-            assert not (first / "zhiji.sqlite3").exists()
         finally:
             stop_backend(process, port)
+        assert_persistent_workspace(first)
         again, again_port, again_token = open_backend(command, first)
         try:
             assert request(again_port, "/health", again_token)[0] == 200
         finally:
             stop_backend(again, again_port, explicit=False)
+        assert_persistent_workspace(first)
         assert (first / "backend.lock").is_file()
     print(label, "token, actual listener, second instance, version, explicit shutdown, EOF and restart PASS")
 

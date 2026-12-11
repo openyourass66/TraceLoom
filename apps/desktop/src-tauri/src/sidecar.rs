@@ -1,8 +1,10 @@
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -12,6 +14,12 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const BACKEND_UNAVAILABLE: &str = "BACKEND_UNAVAILABLE";
+const REQUEST_FAILED: &str = "REQUEST_FAILED";
+const VALIDATION_FAILED: &str = "VALIDATION_FAILED";
+const FILE_PATH_INVALID: &str = "FILE_PATH_INVALID";
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -24,6 +32,7 @@ pub enum BackendStatus {
 
 pub struct Sidecar {
     status: Arc<Mutex<BackendStatus>>,
+    session: Arc<Mutex<Option<Session>>>,
     worker: Mutex<Option<Worker>>,
 }
 
@@ -32,22 +41,39 @@ struct Worker {
     handle: JoinHandle<()>,
 }
 
+#[derive(Clone)]
+struct Session {
+    port: u16,
+    token: String,
+    client: reqwest::blocking::Client,
+}
+
 impl Sidecar {
     pub fn start(executable: PathBuf, data_dir: PathBuf) -> Self {
         let status = Arc::new(Mutex::new(BackendStatus::Starting));
+        let session = Arc::new(Mutex::new(None));
         let worker_status = Arc::clone(&status);
+        let worker_session = Arc::clone(&session);
         let (shutdown, receiver) = mpsc::channel();
 
         let handle = thread::spawn(move || {
-            let final_status = match supervise(executable, data_dir, &worker_status, &receiver) {
+            let final_status = match supervise(
+                executable,
+                data_dir,
+                &worker_status,
+                &worker_session,
+                &receiver,
+            ) {
                 Ok(()) => BackendStatus::Stopped,
                 Err(()) => BackendStatus::Failed,
             };
+            *worker_session.lock().expect("sidecar session") = None;
             *worker_status.lock().expect("sidecar status") = final_status;
         });
 
         Self {
             status,
+            session,
             worker: Mutex::new(Some(Worker { shutdown, handle })),
         }
     }
@@ -57,12 +83,167 @@ impl Sidecar {
     }
 
     pub fn stop(&self) {
+        *self.session.lock().expect("sidecar session") = None;
         let worker = self.worker.lock().expect("sidecar worker").take();
         if let Some(worker) = worker {
             let _ = worker.shutdown.send(());
             let _ = worker.handle.join();
         }
     }
+
+    pub fn list_entries(&self, deleted: bool) -> Result<Vec<Value>, String> {
+        let session = self.session()?;
+        let value = session.request(
+            Method::GET,
+            &format!("/entries?deleted={deleted}&summary=true"),
+            None,
+        )?;
+        match value {
+            Value::Array(entries) => Ok(entries),
+            _ => Err(REQUEST_FAILED.to_string()),
+        }
+    }
+
+    pub fn entry(&self, id: &str) -> Result<Value, String> {
+        let path = entry_path(id, "")?;
+        let session = self.session()?;
+        session.request(Method::GET, &path, None)
+    }
+
+    pub fn create_entry(&self, data: &Value) -> Result<Value, String> {
+        let session = self.session()?;
+        session.request(Method::POST, "/entries", Some(data))
+    }
+
+    pub fn update_entry(&self, id: &str, data: &Value) -> Result<Value, String> {
+        let path = entry_path(id, "")?;
+        let session = self.session()?;
+        session.request(Method::PUT, &path, Some(data))
+    }
+
+    pub fn trash_entry(&self, id: &str, expected_version: i64) -> Result<Value, String> {
+        self.change_entry_state(id, expected_version, "trash")
+    }
+
+    pub fn restore_entry(&self, id: &str, expected_version: i64) -> Result<Value, String> {
+        self.change_entry_state(id, expected_version, "restore")
+    }
+
+    fn change_entry_state(
+        &self,
+        id: &str,
+        expected_version: i64,
+        action: &str,
+    ) -> Result<Value, String> {
+        let path = entry_path(id, &format!("/{action}"))?;
+        let body = json!({ "expected_version": expected_version });
+        let session = self.session()?;
+        session.request(Method::POST, &path, Some(&body))
+    }
+
+    pub fn import(&self, paths: Vec<PathBuf>) -> Result<Vec<Value>, String> {
+        let mut selected = Vec::with_capacity(paths.len());
+        for path in paths {
+            selected.push(validated_path(path)?);
+        }
+        let body = json!({ "paths": selected });
+        let session = self.session()?;
+        let value = session.request(Method::POST, "/imports", Some(&body))?;
+        match value {
+            Value::Array(imported) => Ok(imported),
+            _ => Err(REQUEST_FAILED.to_string()),
+        }
+    }
+
+    pub fn export(&self, path: PathBuf, include_private: bool) -> Result<Value, String> {
+        let path = validated_path(path)?;
+        let body = json!({ "path": path, "include_private": include_private });
+        let session = self.session()?;
+        session.request(Method::POST, "/exports", Some(&body))
+    }
+
+    fn session(&self) -> Result<Session, String> {
+        self.session
+            .lock()
+            .expect("sidecar session")
+            .clone()
+            .ok_or_else(|| BACKEND_UNAVAILABLE.to_string())
+    }
+}
+
+impl Session {
+    fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        let mut request = self
+            .client
+            .request(method, format!("http://127.0.0.1:{}{}", self.port, path))
+            .bearer_auth(&self.token);
+        if let Some(body) = body {
+            let bytes = serde_json::to_vec(body).map_err(|_| REQUEST_FAILED.to_string())?;
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(bytes);
+        }
+
+        let response = request.send().map_err(|_| REQUEST_FAILED.to_string())?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            return Err(VALIDATION_FAILED.to_string());
+        }
+        let body: Value =
+            serde_json::from_reader(response).map_err(|_| REQUEST_FAILED.to_string())?;
+        if status.is_success() {
+            Ok(body)
+        } else {
+            Err(stable_error_code(&body))
+        }
+    }
+}
+
+fn stable_error_code(body: &Value) -> String {
+    body.get("detail")
+        .and_then(Value::as_str)
+        .filter(|detail| is_stable_error_code(detail))
+        .map(str::to_owned)
+        .unwrap_or_else(|| REQUEST_FAILED.to_string())
+}
+
+fn is_stable_error_code(detail: &str) -> bool {
+    !detail.is_empty()
+        && detail.len() <= 64
+        && detail
+            .chars()
+            .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
+        && detail.starts_with(|ch: char| ch.is_ascii_uppercase())
+}
+
+fn entry_path(id: &str, suffix: &str) -> Result<String, String> {
+    if !is_entry_id(id) {
+        return Err(VALIDATION_FAILED.to_string());
+    }
+    Ok(format!("/entries/{id}{suffix}"))
+}
+
+fn is_entry_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn validated_path(path: PathBuf) -> Result<String, String> {
+    let path = path
+        .into_os_string()
+        .into_string()
+        .map_err(|_| FILE_PATH_INVALID.to_string())?;
+    if !Path::new(&path).is_absolute() {
+        return Err(FILE_PATH_INVALID.to_string());
+    }
+    Ok(path)
 }
 
 struct ChildProcess(Child);
@@ -97,6 +278,7 @@ fn supervise(
     executable: PathBuf,
     data_dir: PathBuf,
     status: &Mutex<BackendStatus>,
+    session: &Mutex<Option<Session>>,
     shutdown: &mpsc::Receiver<()>,
 ) -> Result<(), ()> {
     let mut secret = [0u8; 32];
@@ -136,7 +318,18 @@ fn supervise(
         }
     };
 
-    verify_health(port, &token)?;
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|_| ())?;
+    verify_health(&client, port, &token)?;
+    *session.lock().expect("sidecar session") = Some(Session {
+        port,
+        token,
+        client,
+    });
     *status.lock().expect("sidecar status") = BackendStatus::Ready;
 
     while matches!(
@@ -171,16 +364,11 @@ struct HealthMessage {
     status: String,
 }
 
-fn verify_health(port: u16, token: &str) -> Result<(), ()> {
-    let client = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(2))
-        .build()
-        .map_err(|_| ())?;
+fn verify_health(client: &reqwest::blocking::Client, port: u16, token: &str) -> Result<(), ()> {
     let response = client
         .get(format!("http://127.0.0.1:{port}/health"))
         .bearer_auth(token)
+        .timeout(HEALTH_TIMEOUT)
         .send()
         .map_err(|_| ())?;
     if !response.status().is_success() {
@@ -196,7 +384,7 @@ fn verify_health(port: u16, token: &str) -> Result<(), ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::read_ready;
+    use super::{is_entry_id, is_stable_error_code, read_ready};
 
     #[test]
     fn validates_the_sidecar_ready_record() {
@@ -211,5 +399,24 @@ mod tests {
         ] {
             assert_eq!(read_ready(invalid.as_bytes()), Err(()));
         }
+    }
+
+    #[test]
+    fn accepts_only_uuid_shaped_entry_ids() {
+        assert!(is_entry_id("123e4567-e89b-12d3-a456-426614174000"));
+        assert!(is_entry_id("123E4567-E89B-12D3-A456-426614174000"));
+        assert!(!is_entry_id("123e4567-e89b-12d3-a456-42661417400"));
+        assert!(!is_entry_id("../123e4567-e89b-12d3-a456-426614174000"));
+        assert!(!is_entry_id("123e4567-e89b-12d3-a456-42661417400g"));
+        assert!(!is_entry_id("123e4567-e89b-12d3-a456/426614174000"));
+    }
+
+    #[test]
+    fn exposes_only_uppercase_error_codes() {
+        assert!(is_stable_error_code("VERSION_CONFLICT"));
+        assert!(is_stable_error_code("PRIVATE_CONFIRMATION_REQUIRED"));
+        assert!(!is_stable_error_code("version_conflict"));
+        assert!(!is_stable_error_code("C:\\secret\\path"));
+        assert!(!is_stable_error_code("token leaked"));
     }
 }

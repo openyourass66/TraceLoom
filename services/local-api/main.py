@@ -21,12 +21,14 @@ import uvicorn
 from fastapi import FastAPI, Request
 from starlette.responses import JSONResponse
 
+from entries import Workspace, WorkspaceError, create_entry_router, open_workspace
+from workspace_files import create_workspace_files_router
+
 TOKEN_HEX_LENGTH = 64
 TOKEN_LINE_LIMIT = TOKEN_HEX_LENGTH + 2
 CONTROL_LINE_LIMIT = 64
 TOKEN_PATTERN = re.compile(rb"[0-9a-f]{64}")
 LOCK_FILENAME = "backend.lock"
-DATABASE_FILENAME = "zhiji.sqlite3"
 READY_PROTOCOL = 1
 STARTUP_TIMEOUT_SECONDS = 10.0
 GRACEFUL_SHUTDOWN_SECONDS = 3
@@ -95,25 +97,6 @@ def acquire_data_lock(data_dir: Path) -> BinaryIO:
     return handle
 
 
-def check_existing_database(data_dir: Path) -> None:
-    """Validate an existing database without creating or modifying it."""
-    database_path = data_dir / DATABASE_FILENAME
-    try:
-        database_path.stat()
-    except FileNotFoundError:
-        return
-    except OSError:
-        raise StartupError("E_DB_UNREADABLE") from None
-    try:
-        uri = database_path.as_uri() + "?mode=ro"
-        with contextlib.closing(sqlite3.connect(uri, uri=True)) as connection:
-            row = connection.execute("PRAGMA user_version").fetchone()
-    except (ValueError, sqlite3.Error):
-        raise StartupError("E_DB_UNREADABLE") from None
-    if row is None or row[0] != 0:
-        raise StartupError("E_DB_VERSION_UNSUPPORTED")
-
-
 def verify_fts5_trigram_support() -> None:
     """Build an in-memory trigram index and prove it matches a literal sample."""
     try:
@@ -134,8 +117,8 @@ def verify_fts5_trigram_support() -> None:
         raise StartupError("E_FTS5_UNAVAILABLE")
 
 
-def create_app(token: bytes) -> FastAPI:
-    """Create the single-endpoint application guarded by a bearer token."""
+def create_app(token: bytes, workspace: Workspace) -> FastAPI:
+    """Create the authenticated application with entry and file routes."""
     expected_header = b"Bearer " + token
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
 
@@ -150,6 +133,8 @@ def create_app(token: bytes) -> FastAPI:
     async def health() -> dict[str, str]:
         return {"status": "ready"}
 
+    app.include_router(create_entry_router(workspace))
+    app.include_router(create_workspace_files_router(workspace))
     return app
 
 
@@ -268,10 +253,13 @@ def main(argv: list[str] | None = None) -> int:
             token = read_session_token(stdin)
             data_dir = prepare_data_dir(args.data_dir)
             lock_handle = acquire_data_lock(data_dir)
-            check_existing_database(data_dir)
             verify_fts5_trigram_support()
+            try:
+                workspace = open_workspace(data_dir)
+            except WorkspaceError as error:
+                raise StartupError(error.label) from None
             sock = bind_local_socket()
-            app = create_app(token)
+            app = create_app(token, workspace)
             asyncio.run(run_server(app, sock, stdin))
         return 0
     except StartupError as error:
