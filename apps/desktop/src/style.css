@@ -305,8 +305,13 @@ button:disabled {
 }
 
 .library-filters {
+  flex-wrap: wrap;
   margin-inline: 12px;
   border-bottom: 1px solid var(--line);
+}
+
+.memory-nature-field {
+  margin-top: .9rem;
 }
 
 .library-filters button,

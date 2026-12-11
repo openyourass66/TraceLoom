@@ -9,19 +9,26 @@ import {
   watch,
 } from 'vue'
 import MarkdownEditor from './MarkdownEditor.vue'
+import MemoryHistory from './MemoryHistory.vue'
+import MemorySources from './MemorySources.vue'
 import WorkspaceMenu from './WorkspaceMenu.vue'
 import { useEntrySearch } from './useEntrySearch'
 import {
   createEntry,
+  createMemory,
   exportEntries,
+  forgetMemory,
   getEntry,
   importEntries,
   isWorkspaceError,
   listEntries,
+  lockMemory,
+  memoryNatureLabels,
   rebuildSearchIndex,
   restoreEntry,
   trashEntry,
   updateEntry,
+  updateMemory,
   workspaceErrorText,
   type Entry,
   type EntryKind,
@@ -32,6 +39,10 @@ import {
   type ExportOutcome,
   type ImportOutcome,
   type ImportStatus,
+  type MemoryNature,
+  type MemorySource,
+  type MemorySourceRequest,
+  type MemoryWriteData,
 } from './workspace'
 
 const BACKEND_STATUSES = ['starting', 'ready', 'failed', 'stopped'] as const
@@ -54,6 +65,9 @@ interface Draft {
   deletedAt: string | null
   createdAt: string | null
   updatedAt: string | null
+  nature: MemoryNature | ''
+  locked: boolean
+  sources: MemorySource[]
 }
 
 interface DraftSnapshot {
@@ -64,6 +78,8 @@ interface DraftSnapshot {
   category: string
   tagsText: string
   private: boolean
+  nature: MemoryNature | ''
+  sources: MemorySourceRequest[]
 }
 
 interface Feedback {
@@ -142,6 +158,8 @@ const editorError = ref('')
 const conflictMessage = ref('')
 
 const saving = ref(false)
+const memoryBusy = ref(false)
+const historyTarget = ref<{ id: string; version: number } | null>(null)
 const trashing = ref(false)
 const restoringId = ref<string | null>(null)
 const importBusy = ref(false)
@@ -197,6 +215,7 @@ const kindFilters = [
   { id: 'all', label: '全部' },
   { id: 'note', label: '笔记' },
   { id: 'journal', label: '日记' },
+  { id: 'memory', label: '记忆' },
 ] as const
 
 const hasConflict = computed(() => conflictMessage.value !== '')
@@ -229,6 +248,7 @@ const canSave = computed(
     Boolean(draft.value) &&
     isReady.value &&
     !saving.value &&
+    !memoryBusy.value &&
     !hasConflict.value &&
     Boolean(draft.value?.title.trim()),
 )
@@ -239,6 +259,7 @@ const canTrash = computed(
     draft.value?.version !== null &&
     isReady.value &&
     !saving.value &&
+    !memoryBusy.value &&
     !trashing.value &&
     !hasConflict.value,
 )
@@ -256,13 +277,19 @@ const fileCommands = computed(() => [
   { id: 'import', label: '导入文本…', disabled: !isReady.value || importBusy.value, separatorBefore: true },
   { id: 'export', label: '导出资料库…', disabled: !isReady.value || exportBusy.value },
   { id: 'trash', label: '移至废纸篓…', disabled: !canTrash.value, separatorBefore: true },
+  ...(draft.value?.kind === 'memory' ? [{
+    id: 'forget-memory', label: '遗忘记忆…', disabled: !canTrash.value || memoryBusy.value,
+  }] : []),
   { id: 'rebuild-search', label: '重建检索索引', disabled: !isReady.value || rebuildingSearch.value, separatorBefore: true },
 ])
 
 const newEntryCommands = [
   { id: 'note', label: '新建笔记', shortcut: 'Ctrl+N' },
   { id: 'journal', label: '新建日记', shortcut: 'Ctrl+Shift+N' },
+  { id: 'memory', label: '新建记忆' },
 ]
+
+const entryKindLabels: Record<EntryKind, string> = { note: '笔记', journal: '日记', memory: '记忆' }
 
 function isBackendStatus(value: unknown): value is BackendStatus {
   return (
@@ -329,6 +356,9 @@ function emptyDraft(kind: EntryKind): Draft {
     deletedAt: null,
     createdAt: null,
     updatedAt: null,
+    nature: '',
+    locked: false,
+    sources: [],
   }
 }
 
@@ -346,6 +376,9 @@ function draftFromEntry(entry: Entry): Draft {
     deletedAt: entry.deleted_at,
     createdAt: entry.created_at,
     updatedAt: entry.updated_at,
+    nature: entry.memory?.nature ?? '',
+    locked: entry.memory?.locked ?? false,
+    sources: entry.memory?.sources ?? [],
   }
 }
 
@@ -358,6 +391,8 @@ function snapshotDraft(current: Draft): DraftSnapshot {
     category: current.category,
     tagsText: current.tagsText,
     private: current.private,
+    nature: current.nature,
+    sources: current.sources.map(({ entry_id, version, start, end }) => ({ entry_id, version, start, end })),
   }
 }
 
@@ -369,7 +404,14 @@ function snapshotsEqual(left: DraftSnapshot, right: DraftSnapshot): boolean {
     left.eventDate === right.eventDate &&
     left.category === right.category &&
     left.tagsText === right.tagsText &&
-    left.private === right.private
+    left.private === right.private &&
+    left.nature === right.nature &&
+    left.sources.length === right.sources.length &&
+    left.sources.every((source, index) => {
+      const other = right.sources[index]
+      return source.entry_id === other.entry_id && source.version === other.version &&
+        source.start === other.start && source.end === other.end
+    })
   )
 }
 
@@ -405,6 +447,14 @@ function writeData(current: Draft): EntryWriteData {
 
 function describeError(error: unknown): string {
   const text = workspaceErrorText(error).trim()
+  const memoryErrors: Record<string, string> = {
+    SOURCE_CHANGED: '原文已更新，请重新核对后保存。',
+    SOURCE_UNAVAILABLE: '来源已不可用，请检查来源列表。',
+    SOURCE_RANGE_INVALID: '原文片段范围无效，请重新选取。',
+    SOURCE_DUPLICATE: '同一条原文只能关联一次。',
+    MEMORY_EDITOR_REQUIRED: '请通过记忆编辑入口保存。',
+  }
+  if (memoryErrors[text]) return memoryErrors[text]
   if (!text) {
     return '请稍后重试。'
   }
@@ -605,7 +655,7 @@ function startNewDraft(kind: EntryKind): void {
 }
 
 async function requestNewEntry(kind: EntryKind): Promise<void> {
-  const label = kind === 'journal' ? '新建日记' : '新建笔记'
+  const label = '新建' + entryKindLabels[kind]
   if (!(await confirmDiscardIfNeeded(label))) {
     return
   }
@@ -770,7 +820,11 @@ function handleLibraryKeys(event: KeyboardEvent): void {
 
 function openProperties(focusDate = false): void {
   propertiesOpen.value = true
-  void nextTick(() => (focusDate ? dateInput.value : kindInput.value)?.focus())
+  void nextTick(() => {
+    const field = focusDate ? dateInput.value : draft.value?.kind === 'memory'
+      ? document.getElementById('memory-nature') : kindInput.value
+    field?.focus()
+  })
 }
 
 function closeProperties(): void {
@@ -801,6 +855,7 @@ function runFileCommand(command: string): void {
     case 'import': void handleImport(); break
     case 'export': void handleExport(); break
     case 'trash': void trashCurrent(); break
+    case 'forget-memory': if (draft.value) void forgetSelectedMemory(draft.value); break
     case 'rebuild-search': void rebuildSearch(); break
   }
 }
@@ -825,7 +880,7 @@ async function rebuildSearch(): Promise<void> {
 }
 
 function runNewCommand(command: string): void {
-  if (command === 'note' || command === 'journal') {
+  if (command === 'note' || command === 'journal' || command === 'memory') {
     void requestNewEntry(command)
   }
 }
@@ -864,15 +919,23 @@ function applySavedEntry(
     target.category = entry.category ?? ''
     target.tagsText = entry.tags.join('，')
     target.private = entry.private
+    target.nature = entry.memory?.nature ?? ''
+    target.locked = entry.memory?.locked ?? false
+    target.sources = entry.memory?.sources ?? []
     baseline.value = snapshotDraft(target)
   } else {
+    if (entry.private) {
+      target.private = true
+      savedSnapshot.private = true
+    }
+    if (entry.memory) target.locked = entry.memory.locked
     baseline.value = savedSnapshot
   }
 }
 
 async function saveDraft(): Promise<void> {
   const target = draft.value
-  if (!target || saving.value) {
+  if (!target || saving.value || memoryBusy.value) {
     return
   }
   if (!target.title.trim()) {
@@ -888,6 +951,11 @@ async function saveDraft(): Promise<void> {
     setFeedback('请先重新加载服务器版本，再继续保存。', 'error')
     return
   }
+  if (target.kind === 'memory' && !target.sources.length) {
+    setFeedback('请为记忆添加至少一条来源。', 'error')
+    openProperties()
+    return
+  }
 
   const savedSnapshot = snapshotDraft(target)
   const wasNew = target.id === null
@@ -896,7 +964,23 @@ async function saveDraft(): Promise<void> {
 
   try {
     let saved: Entry
-    if (target.id === null) {
+    if (target.id !== null && target.version === null) {
+      setFeedback('缺少条目版本，请重新载入后再保存。', 'error')
+      return
+    }
+    if (target.kind === 'memory') {
+      if (!savedSnapshot.nature) {
+        setFeedback('请选择记忆的信息性质。', 'error')
+        openProperties()
+        return
+      }
+      const memory: MemoryWriteData = {
+        ...writeData(target), kind: 'memory', nature: savedSnapshot.nature, sources: savedSnapshot.sources,
+      }
+      saved = target.id === null || target.version === null
+        ? await createMemory(memory)
+        : await updateMemory(target.id, { ...memory, expected_version: target.version })
+    } else if (target.id === null) {
       saved = await createEntry(writeData(target))
     } else {
       const expectedVersion = target.version
@@ -922,7 +1006,7 @@ async function saveDraft(): Promise<void> {
     }
 
     await refreshLists()
-    const kindLabel = saved.kind === 'journal' ? '日记' : '笔记'
+    const kindLabel = entryKindLabels[saved.kind]
     setFeedback(
       `${wasNew ? '已创建' : '已保存'}${kindLabel}「${saved.title}」。`,
       'success',
@@ -939,6 +1023,69 @@ async function saveDraft(): Promise<void> {
     }
   } finally {
     saving.value = false
+  }
+}
+
+function showMemoryHistory(entry: { id: string | null; version: number | null }): void {
+  if (entry.id && entry.version !== null) {
+    historyTarget.value = { id: entry.id, version: entry.version }
+  }
+}
+
+async function applyRestoredMemory(entry: Entry): Promise<void> {
+  historyTarget.value = null
+  if (draft.value?.id === entry.id) {
+    draft.value = draftFromEntry(entry)
+    baseline.value = snapshotDraft(draft.value)
+    editorDocumentKey.value = nextDocumentKey()
+  }
+  await refreshLists()
+  setFeedback('已将历史版本恢复为新的当前版本。', 'success')
+}
+
+async function toggleMemoryLock(): Promise<void> {
+  const target = draft.value
+  if (!target?.id || target.version === null || saving.value || memoryBusy.value) return
+  memoryBusy.value = true
+  try {
+    const entry = await lockMemory(target.id, !target.locked, target.version)
+    if (draft.value === target && entry.memory) {
+      target.version = entry.version
+      target.locked = entry.memory.locked
+    }
+    setFeedback(entry.memory?.locked ? '已锁定记忆。' : '已解除锁定。', 'success')
+  } catch (error) {
+    setFeedback(`锁定状态更新失败：${describeError(error)}`, 'error')
+  } finally {
+    memoryBusy.value = false
+  }
+}
+
+async function forgetSelectedMemory(entry: { id: string | null; version: number | null; title: string }): Promise<void> {
+  if (!entry.id || entry.version === null || saving.value || memoryBusy.value) return
+  const id = entry.id
+  const version = entry.version
+  const message = `「${entry.title}」将从列表、检索和普通导出中移除，废纸篓无法恢复。原始资料会保留。`
+  if (!(await askConfirmation('遗忘记忆', message, '遗忘'))) return
+  memoryBusy.value = true
+  try {
+    await forgetMemory(id, version)
+    if (selectedId.value === id) clearEditor()
+    await refreshLists()
+    setFeedback('已遗忘记忆。', 'success')
+  } catch (error) {
+    setFeedback(`遗忘失败：${describeError(error)}`, 'error')
+  } finally {
+    memoryBusy.value = false
+  }
+}
+
+function openMemorySource(id: string): void {
+  const entry = activeEntries.value.find((item) => item.id === id)
+  if (entry) {
+    void selectEntry(entry)
+  } else {
+    setFeedback('来源已不可用，请刷新条目后重试。', 'error')
   }
 }
 
@@ -1113,7 +1260,7 @@ function trapDialogFocus(event: KeyboardEvent): void {
 }
 
 function handleWindowKeydown(event: KeyboardEvent): void {
-  if (event.defaultPrevented || event.isComposing || confirmDialog.value?.open) {
+  if (event.defaultPrevented || event.isComposing || document.querySelector('dialog[open]')) {
     return
   }
   if (event.key === 'Escape') {
@@ -1490,7 +1637,7 @@ onBeforeUnmount(() => {
                 <span class="entry-text">
                   <span class="entry-title">{{ entry.title || '未命名条目' }}</span>
                   <span class="entry-detail">
-                    <span>{{ entry.kind === 'journal' ? '日记' : '笔记' }}</span>
+                    <span>{{ entryKindLabels[entry.kind] }}</span>
                     <span>{{ entry.event_date || formatLocalDate(entry.created_at) }}</span>
                     <span v-if="entry.private" class="entry-private">
                       <span class="symbol" aria-hidden="true">&#xE72E;</span>
@@ -1550,6 +1697,7 @@ onBeforeUnmount(() => {
               <button type="button" :aria-pressed="editorMode === 'preview'" @click="editorMode = 'preview'">预览</button>
             </div>
             <div class="document-actions">
+              <button v-if="draft.kind === 'memory' && draft.id" type="button" class="command-button" @click="showMemoryHistory(draft)">历史</button>
               <button
                 ref="propertiesButton"
                 type="button"
@@ -1590,9 +1738,10 @@ onBeforeUnmount(() => {
 
               <div class="property-field">
                 <label for="entry-kind">类型</label>
-                <select id="entry-kind" ref="kindInput" v-model="draft.kind" @change="handleKindChange">
+                <select id="entry-kind" ref="kindInput" v-model="draft.kind" :disabled="draft.kind === 'memory'" @change="handleKindChange">
                   <option value="note">笔记</option>
                   <option value="journal">日记</option>
+                  <option v-if="draft.kind === 'memory'" value="memory">记忆</option>
                 </select>
               </div>
               <div class="property-field">
@@ -1608,8 +1757,21 @@ onBeforeUnmount(() => {
                 <input id="entry-tags" v-model="draft.tagsText" type="text" autocomplete="off" placeholder="用逗号分隔" />
               </div>
               <label class="private-field" for="entry-private">
-                <input id="entry-private" v-model="draft.private" type="checkbox" />私密
+                <input id="entry-private" v-model="draft.private" type="checkbox" :disabled="draft.kind === 'memory' && baseline?.private" />私密
               </label>
+              <template v-if="draft.kind === 'memory'">
+                <div class="property-field memory-nature-field">
+                  <label for="memory-nature">信息性质</label>
+                  <select id="memory-nature" v-model="draft.nature">
+                    <option value="" disabled>选择信息性质</option>
+                    <option v-for="(label, value) in memoryNatureLabels" :key="value" :value="value">{{ label }}</option>
+                  </select>
+                </div>
+                <button v-if="draft.id" type="button" class="button" :disabled="!isReady || saving || memoryBusy" @click="toggleMemoryLock">
+                  {{ draft.locked ? '解除锁定' : '锁定记忆' }}
+                </button>
+                <MemorySources v-model="draft.sources" :entries="activeEntries" :disabled="saving || memoryBusy" @open-source="openMemorySource" />
+              </template>
             </aside>
 
             <div ref="documentScroll" class="document-scroll" :inert="compact && propertiesOpen">
@@ -1627,7 +1789,12 @@ onBeforeUnmount(() => {
                   @keydown.enter="focusBodyFromTitle"
                 />
                 <div class="document-meta">
-                  <span>{{ draft.kind === 'journal' ? '日记' : '笔记' }}</span>
+                  <span>{{ entryKindLabels[draft.kind] }}</span>
+                  <span v-if="draft.kind === 'memory' && draft.nature">{{ memoryNatureLabels[draft.nature] }}</span>
+                  <span v-if="draft.kind === 'memory' && draft.locked">已锁定</span>
+                  <button v-if="draft.kind === 'memory'" type="button" class="document-date" @click="openProperties()">
+                    来源（{{ draft.sources.length }}）
+                  </button>
                   <button v-if="draft.eventDate" type="button" class="document-date" aria-label="更改事件日期" @click="openProperties(true)">
                     {{ draft.eventDate }}
                   </button>
@@ -1650,15 +1817,21 @@ onBeforeUnmount(() => {
         <template v-else-if="trashedEntry && view === 'trash'">
           <div class="document-toolbar">
             <span class="trash-context">废纸篓 · 只读</span>
-            <button type="button" class="button button--primary" :disabled="!canRestoreSelected" @click="restoreSelectedTrash">
-              恢复此条目
-            </button>
+            <div class="document-actions">
+              <template v-if="trashedEntry.kind === 'memory'">
+                <button type="button" class="command-button" @click="showMemoryHistory(trashedEntry)">历史</button>
+                <button type="button" class="command-button" :disabled="!canRestoreSelected || memoryBusy" @click="forgetSelectedMemory(trashedEntry)">遗忘…</button>
+              </template>
+              <button type="button" class="button button--primary" :disabled="!canRestoreSelected || memoryBusy" @click="restoreSelectedTrash">
+                恢复此条目
+              </button>
+            </div>
           </div>
           <div class="document-scroll">
             <article class="document-sheet" aria-labelledby="trash-heading">
               <h2 id="trash-heading" ref="trashTitle" class="document-title" tabindex="-1">{{ trashedEntry.title }}</h2>
               <div class="document-meta">
-                <span>{{ trashedEntry.kind === 'journal' ? '日记' : '笔记' }}</span>
+                <span>{{ entryKindLabels[trashedEntry.kind] }}</span>
                 <span v-if="trashedEntry.event_date">{{ trashedEntry.event_date }}</span>
                 <span v-if="trashedEntry.deleted_at">删除于 {{ formatLocalDate(trashedEntry.deleted_at) }}</span>
                 <span v-if="trashedEntry.private">私密</span>
@@ -1688,10 +1861,20 @@ onBeforeUnmount(() => {
           <template v-else>
             <button type="button" class="button button--primary" @click="requestNewEntry('note')">新建笔记</button>
             <button type="button" class="button" @click="requestNewEntry('journal')">新建日记</button>
+            <button type="button" class="button" @click="requestNewEntry('memory')">新建记忆</button>
           </template>
         </div>
       </main>
     </div>
+
+    <MemoryHistory
+      v-if="historyTarget"
+      :entry-id="historyTarget.id"
+      :expected-version="historyTarget.version"
+      :can-restore="view === 'active' && !isDirty && !saving && !hasConflict && isReady"
+      @close="historyTarget = null"
+      @restored="applyRestoredMemory"
+    />
 
     <footer class="statusbar" aria-label="工作区状态">
       <span class="service-status" :title="guidance || message">

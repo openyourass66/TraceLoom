@@ -172,6 +172,17 @@ impl Sidecar {
         session.request(Method::POST, "/search/rebuild", None)
     }
 
+    pub fn memory(
+        &self,
+        action: &str,
+        id: Option<&str>,
+        data: Option<&Value>,
+    ) -> Result<Value, String> {
+        let (method, path, body) = memory_target(action, id, data)?;
+        let session = self.session()?;
+        session.request(method, &path, body)
+    }
+
     fn session(&self) -> Result<Session, String> {
         self.session
             .lock()
@@ -196,15 +207,16 @@ impl Session {
 
         let response = request.send().map_err(|_| REQUEST_FAILED.to_string())?;
         let status = response.status();
-        if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
-            return Err(VALIDATION_FAILED.to_string());
-        }
         let body: Value =
             serde_json::from_reader(response).map_err(|_| REQUEST_FAILED.to_string())?;
         if status.is_success() {
             Ok(body)
         } else {
-            Err(stable_error_code(&body))
+            let code = stable_error_code(&body);
+            if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY && code == REQUEST_FAILED {
+                return Err(VALIDATION_FAILED.to_string());
+            }
+            Err(code)
         }
     }
 }
@@ -243,6 +255,66 @@ fn is_entry_id(id: &str) -> bool {
                 byte.is_ascii_hexdigit()
             }
         })
+}
+
+fn memory_target<'a>(
+    action: &str,
+    id: Option<&str>,
+    data: Option<&'a Value>,
+) -> Result<(Method, String, Option<&'a Value>), String> {
+    match action {
+        "create" => {
+            if id.is_some() {
+                return Err(VALIDATION_FAILED.to_string());
+            }
+            Ok((Method::POST, "/memories".to_string(), Some(memory_body(data)?)))
+        }
+        "update" => Ok((
+            Method::PUT,
+            memory_path(id, "")?,
+            Some(memory_body(data)?),
+        )),
+        "history" => {
+            if data.is_some() {
+                return Err(VALIDATION_FAILED.to_string());
+            }
+            Ok((Method::GET, memory_path(id, "/history")?, None))
+        }
+        "revision" => Ok((
+            Method::POST,
+            memory_path(id, "/revision")?,
+            Some(memory_body(data)?),
+        )),
+        "restore_revision" => Ok((
+            Method::POST,
+            memory_path(id, "/restore-revision")?,
+            Some(memory_body(data)?),
+        )),
+        "lock" => Ok((
+            Method::POST,
+            memory_path(id, "/lock")?,
+            Some(memory_body(data)?),
+        )),
+        "forget" => Ok((
+            Method::POST,
+            memory_path(id, "/forget")?,
+            Some(memory_body(data)?),
+        )),
+        _ => Err(VALIDATION_FAILED.to_string()),
+    }
+}
+
+fn memory_path(id: Option<&str>, suffix: &str) -> Result<String, String> {
+    let id = id.ok_or_else(|| VALIDATION_FAILED.to_string())?;
+    if !is_entry_id(id) {
+        return Err(VALIDATION_FAILED.to_string());
+    }
+    Ok(format!("/memories/{id}{suffix}"))
+}
+
+fn memory_body(data: Option<&Value>) -> Result<&Value, String> {
+    data.filter(|value| value.is_object())
+        .ok_or_else(|| VALIDATION_FAILED.to_string())
 }
 
 fn validated_path(path: PathBuf) -> Result<String, String> {
@@ -394,7 +466,11 @@ fn verify_health(client: &reqwest::blocking::Client, port: u16, token: &str) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{is_entry_id, is_stable_error_code, read_ready};
+    use super::{
+        is_entry_id, is_stable_error_code, memory_target, read_ready, VALIDATION_FAILED,
+    };
+
+    const MEMORY_ID: &str = "123e4567-e89b-12d3-a456-426614174000";
 
     #[test]
     fn validates_the_sidecar_ready_record() {
@@ -428,5 +504,68 @@ mod tests {
         assert!(!is_stable_error_code("version_conflict"));
         assert!(!is_stable_error_code("C:\\secret\\path"));
         assert!(!is_stable_error_code("token leaked"));
+    }
+
+    #[test]
+    fn maps_memory_actions_to_fixed_paths_and_methods() {
+        let data = serde_json::json!({});
+
+        let (method, path, body) = memory_target("create", None, Some(&data)).unwrap();
+        assert_eq!(method.as_str(), "POST");
+        assert_eq!(path, "/memories");
+        assert_eq!(body, Some(&data));
+
+        for (action, suffix) in [
+            ("update", ""),
+            ("revision", "/revision"),
+            ("restore_revision", "/restore-revision"),
+            ("lock", "/lock"),
+            ("forget", "/forget"),
+        ] {
+            let (method, path, body) =
+                memory_target(action, Some(MEMORY_ID), Some(&data)).unwrap();
+            assert_eq!(
+                method.as_str(),
+                if action == "update" { "PUT" } else { "POST" }
+            );
+            assert_eq!(path, format!("/memories/{MEMORY_ID}{suffix}"));
+            assert_eq!(body, Some(&data));
+        }
+
+        let (method, path, body) =
+            memory_target("history", Some(MEMORY_ID), None).unwrap();
+        assert_eq!(method.as_str(), "GET");
+        assert_eq!(path, format!("/memories/{MEMORY_ID}/history"));
+        assert!(body.is_none());
+    }
+
+    #[test]
+    fn rejects_unexpected_memory_arguments() {
+        let data = serde_json::json!({});
+        let validation_error = Some(VALIDATION_FAILED.to_string());
+
+        for (action, id, body) in [
+            ("create", Some(MEMORY_ID), Some(&data)),
+            ("update", None, Some(&data)),
+            ("update", Some(MEMORY_ID), None),
+            ("history", Some(MEMORY_ID), Some(&data)),
+            ("revision", Some(MEMORY_ID), None),
+            ("restore_revision", Some(MEMORY_ID), None),
+            ("lock", Some(MEMORY_ID), None),
+            ("forget", Some(MEMORY_ID), None),
+            ("unknown", None, None),
+            ("../memories", None, None),
+        ] {
+            assert_eq!(memory_target(action, id, body).err(), validation_error);
+        }
+
+        assert_eq!(
+            memory_target("update", Some("../memory"), Some(&data)).err(),
+            validation_error
+        );
+        assert_eq!(
+            memory_target("create", None, Some(&serde_json::json!([]))).err(),
+            validation_error
+        );
     }
 }

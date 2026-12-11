@@ -1,6 +1,39 @@
 import { invoke } from '@tauri-apps/api/core'
 
-export type EntryKind = 'note' | 'journal'
+export type EntryKind = 'note' | 'journal' | 'memory'
+
+export type MemoryNature = 'fact' | 'opinion' | 'inference'
+
+export const memoryNatureLabels: Record<MemoryNature, string> = {
+  fact: '事实记录',
+  opinion: '个人观点',
+  inference: 'AI 推断',
+}
+
+export interface MemorySourceRequest {
+  entry_id: string
+  version: number
+  start: number | null
+  end: number | null
+}
+
+export interface MemorySource extends MemorySourceRequest {
+  title: string
+  excerpt: string | null
+  current_version: number | null
+  status: 'current' | 'changed' | 'unavailable'
+}
+
+export interface MemoryDetails {
+  nature: MemoryNature
+  locked: boolean
+  sources: MemorySource[]
+}
+
+export interface MemorySnapshot extends Omit<EntryWriteData, 'kind'> {
+  nature: MemoryNature
+  sources: MemorySource[]
+}
 
 export interface EntrySummary {
   id: string
@@ -18,6 +51,7 @@ export interface EntrySummary {
 
 export interface Entry extends EntrySummary {
   body: string
+  memory?: MemoryDetails
 }
 
 export interface EntrySearchQuery {
@@ -50,6 +84,49 @@ export interface EntryWriteData {
 
 export interface EntryUpdateData extends EntryWriteData {
   expected_version: number
+}
+
+export interface MemoryWriteData extends EntryWriteData {
+  kind: 'memory'
+  nature: MemoryNature
+  sources: MemorySourceRequest[]
+}
+
+interface MemoryRevisionSummary {
+  version: number
+  saved_at: string
+}
+
+interface MemoryRevision extends MemoryRevisionSummary {
+  snapshot: MemorySnapshot
+}
+
+export function createMemory(data: MemoryWriteData): Promise<Entry> {
+  return invoke('workspace_memory', { action: 'create', data })
+}
+
+export function updateMemory(id: string, data: MemoryWriteData & { expected_version: number }): Promise<Entry> {
+  return invoke('workspace_memory', { action: 'update', id, data })
+}
+
+export function memoryHistory(id: string): Promise<MemoryRevisionSummary[]> {
+  return invoke('workspace_memory', { action: 'history', id })
+}
+
+export function memoryRevision(id: string, version: number): Promise<MemoryRevision> {
+  return invoke('workspace_memory', { action: 'revision', id, data: { version } })
+}
+
+export function restoreMemoryRevision(id: string, version: number, expectedVersion: number): Promise<Entry> {
+  return invoke('workspace_memory', { action: 'restore_revision', id, data: { version, expected_version: expectedVersion } })
+}
+
+export function lockMemory(id: string, locked: boolean, expectedVersion: number): Promise<Entry> {
+  return invoke('workspace_memory', { action: 'lock', id, data: { locked, expected_version: expectedVersion } })
+}
+
+export function forgetMemory(id: string, expectedVersion: number): Promise<void> {
+  return invoke('workspace_memory', { action: 'forget', id, data: { expected_version: expectedVersion } })
 }
 
 export type ImportStatus =

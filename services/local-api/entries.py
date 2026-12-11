@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from search import rebuild_search_index, sync_search_entry
 
-DATA_VERSION = 2
+DATA_VERSION = 3
 DATABASE_FILENAME = "zhiji.sqlite3"
 ORIGINALS_DIRNAME = "originals"
 STAGING_DIRNAME = "staging"
@@ -91,12 +91,12 @@ class Workspace:
     backups_dir: Path
     lock: threading.RLock = field(default_factory=threading.RLock)
 
-    def connect(self) -> sqlite3.Connection:
+    def connect(self, *, foreign_keys: bool = True) -> sqlite3.Connection:
         connection = sqlite3.connect(
             self.database_path, timeout=5.0, isolation_level=None
         )
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA foreign_keys = ON" if foreign_keys else "PRAGMA foreign_keys = OFF")
         connection.execute("PRAGMA busy_timeout = 5000")
         return connection
 
@@ -114,11 +114,13 @@ def read_connection(workspace: Workspace) -> Iterator[sqlite3.Connection]:
 
 
 @contextmanager
-def write_transaction(workspace: Workspace) -> Iterator[sqlite3.Connection]:
+def write_transaction(
+    workspace: Workspace, *, foreign_keys: bool = True
+) -> Iterator[sqlite3.Connection]:
     """Serialize writers in-process and commit or roll back one transaction."""
 
     with workspace.lock:
-        connection = workspace.connect()
+        connection = workspace.connect(foreign_keys=foreign_keys)
         try:
             connection.execute("BEGIN IMMEDIATE")
             yield connection
@@ -175,19 +177,38 @@ def _initialize_database(workspace: Workspace) -> None:
         if version == 0:
             _ensure_no_business_tables(workspace)
         else:
-            _verify_schema(workspace)
+            _verify_schema(workspace, version)
         if version < DATA_VERSION:
             _publish_migration_backup(workspace, version + 1)
 
     _enable_wal(workspace)
     if version < DATA_VERSION:
-        with write_transaction(workspace) as connection:
+        # Replacing the parent table requires foreign keys to be disabled on
+        # this connection before BEGIN. Check all references before COMMIT.
+        with write_transaction(workspace, foreign_keys=False) as connection:
             if version == 0:
                 for statement in SCHEMA_V1:
                     connection.execute(statement)
             if version < 2:
                 rebuild_search_index(connection)
+            if version < 3:
+                _migrate_memory_schema(connection)
+            if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise WorkspaceError("E_DB_UNREADABLE")
             connection.execute(f"PRAGMA user_version = {DATA_VERSION}")
+
+
+def _migrate_memory_schema(connection: sqlite3.Connection) -> None:
+    from memories import create_memory_schema
+
+    entry_schema = SCHEMA_V1[0].replace("CREATE TABLE entries", "CREATE TABLE entries_v3")
+    entry_schema = entry_schema.replace("('note', 'journal')", "('note', 'journal', 'memory')")
+    connection.execute(entry_schema)
+    connection.execute(f"INSERT INTO entries_v3 ({ENTRY_COLUMNS}) SELECT {ENTRY_COLUMNS} FROM entries")
+    connection.execute("DROP TABLE entries")
+    connection.execute("ALTER TABLE entries_v3 RENAME TO entries")
+    connection.execute(SCHEMA_V1[1])
+    create_memory_schema(connection)
 
 
 def _read_user_version(database_path: Path) -> int:
@@ -263,7 +284,7 @@ def _enable_wal(workspace: Workspace) -> None:
         raise WorkspaceError("E_DB_UNREADABLE")
 
 
-def _verify_schema(workspace: Workspace) -> None:
+def _verify_schema(workspace: Workspace, version: int) -> None:
     connection = workspace.connect()
     try:
         rows = connection.execute(
@@ -274,7 +295,10 @@ def _verify_schema(workspace: Workspace) -> None:
     finally:
         connection.close()
     names = {row[0] for row in rows}
-    if not {"entries", "entry_originals"} <= names:
+    required = {"entries", "entry_originals"}
+    if version >= 3:
+        required.update(("memory_state", "memory_revisions", "memory_source_history"))
+    if not required <= names:
         raise WorkspaceError("E_DB_UNREADABLE")
 
 
@@ -413,18 +437,27 @@ def _payload_values(payload: EntryCreate) -> tuple[Any, ...]:
     )
 
 
+VISIBLE_ENTRY = (
+    "NOT EXISTS (SELECT 1 FROM memory_state m "
+    "WHERE m.entry_id = entries.id AND m.forgotten_at IS NOT NULL)"
+)
+
+
 def _load_state(
     connection: sqlite3.Connection, entry_id: str
-) -> tuple[int, str | None]:
+) -> tuple[int, str | None, str]:
     row = connection.execute(
-        "SELECT version, deleted_at FROM entries WHERE id = ?", (entry_id,)
+        f"SELECT version, deleted_at, kind FROM entries WHERE id = ? AND {VISIBLE_ENTRY}",
+        (entry_id,),
     ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="ENTRY_NOT_FOUND")
-    return int(row["version"]), row["deleted_at"]
+    return int(row["version"]), row["deleted_at"], row["kind"]
 
 
 def create_entry_router(workspace: Workspace) -> APIRouter:
+    from memories import memory_details, promote_source_privacy
+
     router = APIRouter()
 
     @router.get("/entries")
@@ -432,7 +465,7 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
         condition = "deleted_at IS NOT NULL" if deleted else "deleted_at IS NULL"
         columns = ENTRY_SUMMARY_COLUMNS if summary else ENTRY_COLUMNS
         statement = (
-            f"SELECT {columns} FROM entries WHERE {condition} "
+            f"SELECT {columns} FROM entries WHERE {condition} AND {VISIBLE_ENTRY} "
             "ORDER BY updated_at DESC, id ASC"
         )
         with read_connection(workspace) as connection:
@@ -443,11 +476,14 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
     def get_entry(entry_id: str) -> dict[str, Any]:
         with read_connection(workspace) as connection:
             row = connection.execute(
-                f"SELECT {ENTRY_COLUMNS} FROM entries WHERE id = ?", (entry_id,)
+                f"SELECT {ENTRY_COLUMNS} FROM entries WHERE id = ? AND {VISIBLE_ENTRY}", (entry_id,)
             ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="ENTRY_NOT_FOUND")
-        return row_to_entry(row)
+            if row is None:
+                raise HTTPException(status_code=404, detail="ENTRY_NOT_FOUND")
+            entry = row_to_entry(row)
+            if entry["kind"] == "memory":
+                entry["memory"] = memory_details(connection, entry_id)
+            return entry
 
     @router.post("/entries", status_code=201)
     def create_entry(payload: EntryCreate) -> dict[str, Any]:
@@ -470,7 +506,9 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
     @router.put("/entries/{entry_id}")
     def update_entry(entry_id: str, payload: EntryUpdate) -> dict[str, Any]:
         with write_transaction(workspace) as connection:
-            version, deleted_at = _load_state(connection, entry_id)
+            version, deleted_at, kind = _load_state(connection, entry_id)
+            if kind == "memory":
+                raise HTTPException(status_code=409, detail="MEMORY_EDITOR_REQUIRED")
             if deleted_at is not None:
                 raise HTTPException(
                     status_code=409, detail="ENTRY_STATE_CONFLICT"
@@ -485,6 +523,8 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
                 "WHERE id = ?",
                 (*_payload_values(payload), next_version, now, entry_id),
             )
+            if payload.private:
+                promote_source_privacy(connection, entry_id, now)
             sync_search_entry(connection, entry_id)
             row = connection.execute(
                 f"SELECT {ENTRY_COLUMNS} FROM entries WHERE id = ?", (entry_id,)
@@ -494,7 +534,7 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
     @router.post("/entries/{entry_id}/trash")
     def trash_entry(entry_id: str, payload: VersionRequest) -> dict[str, Any]:
         with write_transaction(workspace) as connection:
-            version, deleted_at = _load_state(connection, entry_id)
+            version, deleted_at, _ = _load_state(connection, entry_id)
             if deleted_at is not None:
                 raise HTTPException(
                     status_code=409, detail="ENTRY_STATE_CONFLICT"
@@ -516,7 +556,7 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
     @router.post("/entries/{entry_id}/restore")
     def restore_entry(entry_id: str, payload: VersionRequest) -> dict[str, Any]:
         with write_transaction(workspace) as connection:
-            version, deleted_at = _load_state(connection, entry_id)
+            version, deleted_at, _ = _load_state(connection, entry_id)
             if deleted_at is None:
                 raise HTTPException(
                     status_code=409, detail="ENTRY_STATE_CONFLICT"

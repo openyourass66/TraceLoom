@@ -28,6 +28,7 @@ from entries import (
     utc_now,
     write_transaction,
 )
+from memories import export_memory_details
 
 SUPPORTED_EXTENSIONS = frozenset({".md", ".markdown", ".txt"})
 MAX_IMPORT_FILES = 100
@@ -358,6 +359,10 @@ def _write_export_archive(
                 manifest_originals.append(metadata)
 
             archive.writestr(body_path, entry["body"].encode("utf-8"))
+            memory = (
+                {"memory": export_memory_details(connection, entry["id"])}
+                if entry["kind"] == "memory" else {}
+            )
             manifest_entries.append(
                 {
                     "id": canonical_id,
@@ -373,6 +378,7 @@ def _write_export_archive(
                     "updated_at": entry["updated_at"],
                     "deleted_at": entry["deleted_at"],
                     "originals": entry_originals,
+                    **memory,
                 }
             )
 

@@ -62,6 +62,20 @@ async fn workspace_restore(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+async fn workspace_memory(
+    app: AppHandle,
+    action: String,
+    id: Option<String>,
+    data: Option<Value>,
+) -> Result<Value, String> {
+    run_blocking(move || {
+        app.state::<Sidecar>()
+            .memory(&action, id.as_deref(), data.as_ref())
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
 async fn workspace_import(app: AppHandle) -> Result<Option<Vec<Value>>, String> {
     run_blocking(move || {
         let window = app.get_webview_window("main").ok_or("REQUEST_FAILED")?;
@@ -154,6 +168,7 @@ fn main() {
             workspace_update,
             workspace_trash,
             workspace_restore,
+            workspace_memory,
             workspace_import,
             workspace_export,
             workspace_search,

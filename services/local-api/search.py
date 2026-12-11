@@ -215,7 +215,7 @@ class SearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     q: str = Field(default="", max_length=256)
-    kind: Literal["note", "journal"] | None = None
+    kind: Literal["note", "journal", "memory"] | None = None
     date_from: str | None = None
     date_to: str | None = None
     tag: str | None = Field(default=None, max_length=64)
