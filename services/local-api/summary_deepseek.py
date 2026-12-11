@@ -1,0 +1,432 @@
+"""Read-only DeepSeek profile loading and a fixed Responses API client.
+
+The profile is loaded from a caller-supplied CC Switch SQLite database.  The
+database is opened in SQLite's read-only URI mode and only the exact
+``app_type='codex'``/``name='DeepSeek'`` row is queried.  No login state other
+than ``auth.OPENAI_API_KEY`` is read, and configuration failures never expose
+paths, SQL, tokens, or parser details.
+
+The network client is deliberately narrow: one fixed HTTPS endpoint, one fixed
+model, no redirects, no retries, no streaming, and no tool use.  A caller may
+inject the connection factory, so the complete request and response handling
+can be exercised without a real network.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import sqlite3
+import tomllib
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlsplit
+
+DEEPSEEK_MODEL = "deepseek-flash"
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEEPSEEK_URL = "https://api.deepseek.com/responses"
+DEEPSEEK_WIRE_API = "responses"
+DEEPSEEK_APP_TYPE = "codex"
+DEEPSEEK_PROVIDER_NAME = "DeepSeek"
+DEFAULT_DB_PATH = Path.home() / ".cc-switch" / "cc-switch.db"
+
+REQUEST_TIMEOUT_SECONDS = 25.0
+MAX_RESPONSE_BYTES = 256 * 1024
+MAX_INPUT_TOKENS = 1_048_576
+MAX_OUTPUT_TOKENS = 512
+MAX_SUMMARY_CHARACTERS = 4_000
+
+# Official DeepSeek prices checked 2026-12-12, in integer nanodollars per token:
+# cached input $0.006/M, uncached input $0.3/M, output $1.2/M.
+_NANOUSD_PER_CACHED_INPUT_TOKEN = 6
+_NANOUSD_PER_INPUT_TOKEN = 300
+_NANOUSD_PER_OUTPUT_TOKEN = 1_200
+_NANOUSD_PER_MICROUSD = 1_000
+
+REJECTED_HTTP_STATUSES = frozenset({400, 401, 402, 403, 413, 422, 429})
+_AUTH_HTTP_STATUSES = frozenset({401, 403})
+
+SUMMARY_INSTRUCTIONS = (
+    "你是知迹的摘要助手。只根据用户给出的标题和正文，用简体中文写一段"
+    "忠实、简洁的摘要。不要编造原文没有的信息，不要使用任何工具，"
+    "不要输出标题、前缀、解释或 Markdown 标记。"
+)
+
+ConnectionFactory = Callable[..., Any]
+SendGuard = Callable[[], AbstractContextManager[None]]
+
+
+class DeepSeekError(Exception):
+    """Base class for failures safe to report as a stable label."""
+
+    code: str
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
+class DeepSeekConfigError(DeepSeekError):
+    """The local profile is missing, ambiguous, or not approved for use."""
+
+    def __init__(self, code: str = "SUMMARY_CLOUD_CONFIG") -> None:
+        super().__init__(code)
+
+
+class DeepSeekRejected(DeepSeekError):
+    """The service explicitly refused the request."""
+
+    def __init__(self, code: str = "SUMMARY_CLOUD_REJECTED") -> None:
+        super().__init__(code)
+
+
+class DeepSeekUncertain(DeepSeekError):
+    """The request outcome or billable usage cannot be trusted."""
+
+    def __init__(self, code: str = "SUMMARY_CLOUD_UNCERTAIN") -> None:
+        super().__init__(code)
+
+
+class _InvalidResponse(Exception):
+    """Internal signal that the response cannot provide credible usage."""
+
+
+@dataclass(frozen=True, slots=True)
+class DeepSeekProfile:
+    """The approved profile fields needed for one fixed request."""
+
+    token: str = field(repr=False)
+    model: str
+    fingerprint: str = field(repr=False)
+    url: str = DEEPSEEK_URL
+
+
+@dataclass(frozen=True, slots=True)
+class DeepSeekResult:
+    """A settled response with integer token counts and estimated cost."""
+
+    text: str
+    input_tokens: int
+    output_tokens: int
+    cached_input_tokens: int
+    estimated_microusd: int
+
+
+def _estimate_microusd(
+    input_tokens: int, cached_input_tokens: int, output_tokens: int
+) -> int:
+    """Price actual usage in nanodollars, then round up to microdollars."""
+
+    nanodollars = (
+        cached_input_tokens * _NANOUSD_PER_CACHED_INPUT_TOKEN
+        + (input_tokens - cached_input_tokens) * _NANOUSD_PER_INPUT_TOKEN
+        + output_tokens * _NANOUSD_PER_OUTPUT_TOKEN
+    )
+    return (nanodollars + _NANOUSD_PER_MICROUSD - 1) // _NANOUSD_PER_MICROUSD
+
+
+RESERVATION_MICROUSD = _estimate_microusd(MAX_INPUT_TOKENS, 0, MAX_OUTPUT_TOKENS)
+
+
+def _valid_token(value: Any) -> bool:
+    """Require a non-empty, printable ASCII HTTP Bearer value."""
+
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and value.isascii()
+        and all(0x21 <= ord(character) <= 0x7E for character in value)
+    )
+
+
+def _validate_base_url(value: Any) -> None:
+    if not isinstance(value, str):
+        raise DeepSeekConfigError()
+    parsed = urlsplit(value)
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != "api.deepseek.com"
+        or parsed.port is not None
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise DeepSeekConfigError()
+
+
+def _profile_fingerprint(config_text: str, token: str) -> str:
+    digest = hashlib.sha256()
+    digest.update(b"zhiji-deepseek-profile\x00")
+    digest.update(config_text.encode("utf-8"))
+    digest.update(b"\x00")
+    digest.update(token.encode("ascii"))
+    return digest.hexdigest()
+
+
+def _load_profile(db_path: Path | None) -> DeepSeekProfile:
+    path = (
+        Path(db_path).expanduser()
+        if db_path is not None
+        else Path.home() / ".cc-switch" / "cc-switch.db"
+    ).resolve()
+    database_uri = f"{path.as_uri()}?mode=ro"
+    connection = sqlite3.connect(database_uri, uri=True)
+    try:
+        rows = connection.execute(
+            "SELECT settings_config FROM providers "
+            "WHERE app_type = ? AND name = ?",
+            (DEEPSEEK_APP_TYPE, DEEPSEEK_PROVIDER_NAME),
+        ).fetchall()
+    finally:
+        connection.close()
+    if len(rows) != 1:
+        raise DeepSeekConfigError()
+
+    settings_config = rows[0][0]
+    if not isinstance(settings_config, str):
+        raise DeepSeekConfigError()
+    settings = json.loads(settings_config)
+    if not isinstance(settings, dict):
+        raise DeepSeekConfigError()
+
+    auth = settings.get("auth")
+    config_text = settings.get("config")
+    if not isinstance(auth, dict) or not isinstance(config_text, str):
+        raise DeepSeekConfigError()
+    token = auth.get("OPENAI_API_KEY")
+    if not _valid_token(token):
+        raise DeepSeekConfigError()
+
+    document = tomllib.loads(config_text)
+    model = document.get("model")
+    selected_provider = document.get("model_provider")
+    providers = document.get("model_providers")
+    if (
+        model != DEEPSEEK_MODEL
+        or not isinstance(selected_provider, str)
+        or not selected_provider
+        or not isinstance(providers, dict)
+    ):
+        raise DeepSeekConfigError()
+    provider = providers.get(selected_provider)
+    if not isinstance(provider, dict):
+        raise DeepSeekConfigError()
+    if provider.get("wire_api") != DEEPSEEK_WIRE_API:
+        raise DeepSeekConfigError()
+    _validate_base_url(provider.get("base_url"))
+
+    return DeepSeekProfile(
+        token=token,
+        model=DEEPSEEK_MODEL,
+        fingerprint=_profile_fingerprint(config_text, token),
+        url=DEEPSEEK_URL,
+    )
+
+
+def load_deepseek(db_path: Path | None = None) -> DeepSeekProfile:
+    """Load the unique approved DeepSeek profile from CC Switch, read-only."""
+
+    try:
+        return _load_profile(db_path)
+    except DeepSeekConfigError:
+        raise
+    except Exception:
+        raise DeepSeekConfigError() from None
+
+
+def _usage_integer(usage: dict[str, Any], key: str) -> int:
+    value = usage.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise _InvalidResponse()
+    return value
+
+
+def _cached_input_tokens(usage: dict[str, Any]) -> int:
+    nested: int | None = None
+    details = usage.get("input_tokens_details")
+    if details is not None:
+        if not isinstance(details, dict):
+            raise _InvalidResponse()
+        if "cached_tokens" in details:
+            nested = _usage_integer(details, "cached_tokens")
+    top_level: int | None = None
+    if "cached_input_tokens" in usage:
+        top_level = _usage_integer(usage, "cached_input_tokens")
+    if nested is not None and top_level is not None and nested != top_level:
+        raise _InvalidResponse()
+    return nested if nested is not None else (top_level or 0)
+
+
+def _read_usage(body: dict[str, Any]) -> tuple[int, int, int, int]:
+    usage = body.get("usage")
+    if not isinstance(usage, dict):
+        raise _InvalidResponse()
+    input_tokens = _usage_integer(usage, "input_tokens")
+    output_tokens = _usage_integer(usage, "output_tokens")
+    cached_input_tokens = _cached_input_tokens(usage)
+    if (
+        input_tokens > MAX_INPUT_TOKENS
+        or output_tokens > MAX_OUTPUT_TOKENS
+        or cached_input_tokens > input_tokens
+    ):
+        raise _InvalidResponse()
+    return (
+        input_tokens,
+        output_tokens,
+        cached_input_tokens,
+        _estimate_microusd(input_tokens, cached_input_tokens, output_tokens),
+    )
+
+
+def _output_text(body: dict[str, Any]) -> str:
+    output = body.get("output")
+    if not isinstance(output, list):
+        return ""
+    pieces: list[str] = []
+    for item in output:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") != "message" or item.get("role") != "assistant":
+            continue
+        content = item.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if (
+                isinstance(part, dict)
+                and part.get("type") == "output_text"
+                and isinstance(part.get("text"), str)
+            ):
+                pieces.append(part["text"])
+    text = "".join(pieces).strip()
+    if not text:
+        return ""
+    return text[:MAX_SUMMARY_CHARACTERS]
+
+
+def _request_body(title: str, excerpt: str) -> dict[str, Any]:
+    return {
+        "model": DEEPSEEK_MODEL,
+        "instructions": SUMMARY_INSTRUCTIONS,
+        "input": json.dumps(
+            {"title": title, "excerpt": excerpt},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ),
+        "max_output_tokens": MAX_OUTPUT_TOKENS,
+        "reasoning": {"effort": "none"},
+        "tool_choice": "none",
+        "stream": False,
+    }
+
+
+def summarize(
+    profile: DeepSeekProfile,
+    title: str,
+    excerpt: str,
+    *,
+    connection_factory: ConnectionFactory = http.client.HTTPSConnection,
+    send_guard: SendGuard = nullcontext,
+) -> DeepSeekResult:
+    """Call the fixed DeepSeek Responses endpoint once and settle usage.
+
+    Explicit refusals raise :class:`DeepSeekRejected`.  Any transport failure,
+    unknown status, malformed response, or untrustworthy usage raises
+    :class:`DeepSeekUncertain`.  A credible response that is incomplete or has
+    no assistant text returns an empty ``text`` with its usage, so the caller
+    can settle the reservation and report that no summary was produced.
+    """
+
+    if not _valid_token(profile.token):
+        raise DeepSeekConfigError()
+
+    body = json.dumps(
+        _request_body(title, excerpt),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    headers = {
+        "Authorization": f"Bearer {profile.token}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    endpoint = urlsplit(DEEPSEEK_URL)
+    connection: Any = None
+    response: Any = None
+    try:
+        connection = connection_factory(
+            endpoint.hostname, timeout=REQUEST_TIMEOUT_SECONDS
+        )
+        try:
+            connection.connect()
+        except (OSError, http.client.HTTPException):
+            raise DeepSeekRejected("SUMMARY_CLOUD_UNAVAILABLE") from None
+        # The caller can guard authorization and source version at dispatch,
+        # after the TLS handshake and before any source bytes are sent.
+        with send_guard():
+            connection.request(
+                "POST", endpoint.path or "/responses", body=body, headers=headers
+            )
+        response = connection.getresponse()
+        http_status = response.status
+        if http_status in REJECTED_HTTP_STATUSES:
+            code = (
+                "SUMMARY_CLOUD_AUTH"
+                if http_status in _AUTH_HTTP_STATUSES
+                else "SUMMARY_CLOUD_REJECTED"
+            )
+            raise DeepSeekRejected(code)
+        if http_status != 200:
+            raise DeepSeekUncertain()
+
+        raw = response.read(MAX_RESPONSE_BYTES + 1)
+        if not isinstance(raw, (bytes, bytearray)) or not 0 < len(raw) <= MAX_RESPONSE_BYTES:
+            raise _InvalidResponse()
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise _InvalidResponse()
+        input_tokens, output_tokens, cached_input_tokens, microusd = _read_usage(
+            parsed
+        )
+
+        response_status = parsed.get("status")
+        if not isinstance(response_status, str):
+            raise _InvalidResponse()
+        text = (
+            _output_text(parsed)
+            if response_status == "completed"
+            else ""
+        )
+        return DeepSeekResult(
+            text=text,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_input_tokens=cached_input_tokens,
+            estimated_microusd=microusd,
+        )
+    except DeepSeekRejected:
+        raise
+    except DeepSeekConfigError:
+        raise
+    except (OSError, http.client.HTTPException, ValueError, _InvalidResponse, RecursionError):
+        raise DeepSeekUncertain() from None
+    finally:
+        if response is not None:
+            close_response = getattr(response, "close", None)
+            if callable(close_response):
+                try:
+                    close_response()
+                except Exception:
+                    pass
+        if connection is not None:
+            close_connection = getattr(connection, "close", None)
+            if callable(close_connection):
+                try:
+                    close_connection()
+                except Exception:
+                    pass

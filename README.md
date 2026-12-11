@@ -43,10 +43,11 @@
 - 在「文件 → 打开资料库」选择已有知迹资料库，可回到之前的库。下次启动会打开最近成功打开的资料库。默认库位于当前用户的本地应用数据目录。
 - 「导出资料库」仍生成用于阅读和迁移的 Markdown、原件和清单。需要以后恢复整库时，请使用「完整备份」。升级旧库前，知迹会在资料库的 `backups/` 目录中创建 SQLite 迁移副本，迁移失败时会回滚数据库事务。
 
-## 摘要演练
+## 摘要
 
-- 打开一篇已保存的普通笔记或日记，点击「摘要演练」。预览会显示服务、模型、实际使用的原文片段和本次所需的演练点。确认前，知迹会复查原文版本和私密标记。
-- 模拟服务在本机从原文截取短文本。月度演练点默认是零，可在摘要窗口设置上限。显示的点数是本机演练用量，实际费用为零。账本按 UTC 自然月统计，切换或恢复资料库时继续使用同一份账本。
+- 打开一篇已保存的普通笔记或日记，点击「摘要」。DeepSeek 模式沿用当前 Windows 用户的 CC Switch 中为 Codex 保存的 DeepSeek API 配置，使用 `deepseek-flash` 和官方 Responses 接口。知迹按需读该配置，密钥保留在 CC Switch。有时效的预览会显示目标、模型、原文标题和实际使用的片段。点击确认后，知迹复查原文版本、私密标记和配置，再向 DeepSeek 发出请求。 [DeepSeek Responses API](https://api-docs.deepseek.com/guides/responses_api/)
+- DeepSeek 的月度预算默认是零。设定美元上限后，每次请求按公开峰值价、模型上下文和输出上限预留费用。收到模型用量后按峰值价重新估算，余额按估算释放。费用状态不明时，预留金额继续占用预算。知迹的估算与服务商账单可能不同。 [DeepSeek 定价](https://api-docs.deepseek.com/quick_start/pricing/)
+- 可切换到「本地演练」。演练产生独立的演练点，实际费用为零。两份账本均按 UTC 自然月统计，切换或恢复资料库时继续使用同一份应用账本。
 - 确认生成后可选择「用作记忆草稿」。编辑器会带入摘要和原文出处，点击「保存」后才会添加到资料库。此后原文设为私密时，已保存的摘要记忆也会继承该标记。
 
 ## 桌面启动与打包
@@ -91,6 +92,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe backup_test.py .\dist\zhiji-local-api\zhiji-local-api.exe
 .\.venv\Scripts\python.exe summary_test.py
 .\.venv\Scripts\python.exe summary_test.py .\dist\zhiji-local-api\zhiji-local-api.exe
+.\.venv\Scripts\python.exe deepseek_summary_test.py
 Pop-Location
 ```
 
@@ -111,6 +113,8 @@ Pop-Location
 备份恢复自检在独立资料库中执行，覆盖并发导入与备份、私密确认、原件缺失时保留已有备份、拒绝损坏备份、恢复后核对搜索和业务数据，以及旧库迁移失败后的回滚与重试。
 
 摘要演练自检覆盖预览与输入一致、确认前原文更新或变为私密的拦截、跨库并发额度、超时预留、失败释放，以及手动保存后的来源和私密继承。使用独立账本和模拟服务。
+
+DeepSeek 自检使用合成的 CC Switch 配置和模拟 HTTPS 响应，覆盖请求格式、配置变化、发送前隐私复查、按用量估算费用和状态不明时的预留。Windows 桌面验收用独立资料库验证了读取现有配置、预览、设置美元预算和切换本地演练。验收期间的 DeepSeek 调用次数为零。
 
 在本机 Windows 桌面用原生文件对话框验证了完整备份、私密确认、新目录恢复、取消切换时保留草稿、打开失败后继续使用当前库，以及重启后打开上次选中的资料库。
 

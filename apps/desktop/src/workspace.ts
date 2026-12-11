@@ -121,12 +121,25 @@ interface MemoryRevision extends MemoryRevisionSummary {
   snapshot: MemorySnapshot
 }
 
+export type SummaryMode = 'simulation' | 'deepseek'
+
+/**
+ * Amounts are integer drill points for `simulation` and integer micro-USD for
+ * `deepseek`; the two modes use separate ledgers.
+ */
 export interface SummaryUsage {
   month: string
   monthly_limit: number
   spent: number
   reserved: number
   available: number
+  mode?: SummaryMode
+}
+
+export interface SummaryTokenUsage {
+  input_tokens: number
+  output_tokens: number
+  cached_input_tokens: number
 }
 
 export interface SummaryPreview {
@@ -136,12 +149,16 @@ export interface SummaryPreview {
   source: MemorySource
   estimated_points: number
   usage: SummaryUsage
+  mode: SummaryMode
+  endpoint?: string | null
 }
 
 export interface SummaryResult {
   text: string
   source: MemorySource
   usage: SummaryUsage
+  mode: SummaryMode
+  token_usage?: SummaryTokenUsage | null
 }
 
 export function createMemory(data: MemoryWriteData): Promise<Entry> {
@@ -172,21 +189,31 @@ export function forgetMemory(id: string, expectedVersion: number): Promise<void>
   return invoke('workspace_memory', { action: 'forget', id, data: { expected_version: expectedVersion } })
 }
 
-export function summaryStatus(): Promise<SummaryUsage> {
-  return invoke<SummaryUsage>('workspace_summary', { action: 'status', data: {} })
-}
-
-export function summaryBudget(monthlyLimit: number): Promise<SummaryUsage> {
+export function summaryStatus(mode: SummaryMode = 'simulation'): Promise<SummaryUsage> {
   return invoke<SummaryUsage>('workspace_summary', {
-    action: 'budget',
-    data: { monthly_limit: monthlyLimit },
+    action: 'status',
+    data: { mode },
   })
 }
 
-export function summaryPreview(entryId: string, version: number): Promise<SummaryPreview> {
+export function summaryBudget(
+  monthlyLimit: number,
+  mode: SummaryMode = 'simulation',
+): Promise<SummaryUsage> {
+  return invoke<SummaryUsage>('workspace_summary', {
+    action: 'budget',
+    data: { monthly_limit: monthlyLimit, mode },
+  })
+}
+
+export function summaryPreview(
+  entryId: string,
+  version: number,
+  mode: SummaryMode = 'simulation',
+): Promise<SummaryPreview> {
   return invoke<SummaryPreview>('workspace_summary', {
     action: 'preview',
-    data: { entry_id: entryId, version },
+    data: { entry_id: entryId, version, mode },
   })
 }
 

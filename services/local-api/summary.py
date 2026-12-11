@@ -1,11 +1,14 @@
-"""Offline simulated summary previews, generation, and hard budget checks.
+"""Summary previews, hard budget checks, and two isolated providers.
 
-This module never contacts a network service and never accepts credentials.
-The "provider" is a deterministic local rehearsal that receives the exact
-title and excerpt shown in a preview, returns at most 400 characters taken from
-that excerpt, and settles the reserved drill points.  Real entry text stays in
-the workspace database; only request IDs, months, integer points, and statuses
-are written to the separate summary usage ledger.
+The default "simulation" mode is a deterministic offline rehearsal: it receives
+the exact title and excerpt shown in a preview, returns at most 400 characters
+taken from that excerpt, and settles integer drill points.  The "deepseek" mode
+reads its profile from the local CC Switch database, prices and settles integer
+micro-US-dollars, and only ever calls the fixed HTTPS Responses endpoint.
+
+Preview fingerprints stay in this process memory and are never returned to a
+caller.  Entry text remains in the workspace database; the two summary ledgers
+store only request IDs, months, integer billing units, and statuses.
 """
 
 from __future__ import annotations
@@ -14,15 +17,27 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, NoReturn
+from typing import Any, Callable, Iterator, Literal, NoReturn, Protocol
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_validator
 
 from entries import VISIBLE_ENTRY, Workspace, read_connection
 from relationships import UUID_PATTERN
+from summary_deepseek import (
+    RESERVATION_MICROUSD,
+    DeepSeekConfigError,
+    DeepSeekProfile,
+    DeepSeekRejected,
+    DeepSeekResult,
+    DeepSeekUncertain,
+    SendGuard,
+    load_deepseek,
+    summarize,
+)
 from summary_usage import (
     MONTHLY_LIMIT_MAX,
     SummaryBudgetExceeded,
@@ -42,7 +57,20 @@ SUMMARY_ESTIMATE_UNIT = 1_024
 PREVIEW_CACHE_LIMIT = 128
 PREVIEW_TTL_SECONDS = 300.0
 
+SUMMARY_CLOUD_PROVIDER = "DeepSeek"
+SUMMARY_CLOUD_ENDPOINT = "https://api.deepseek.com/responses"
+SUMMARY_CLOUD_LEDGER_FILENAME = "summary-deepseek-usage.sqlite3"
+SUMMARY_CLOUD_LIMIT_SCALE = 10_000
+SUMMARY_BUDGET_MAX_MICROUSD = 10_000_000_000
+SUMMARY_CLOUD_OUTPUT_MAX_LENGTH = 4_000
+
+SummaryMode = Literal["simulation", "deepseek"]
 GenerateCallable = Callable[[str, str], str]
+LoadCloudCallable = Callable[[], DeepSeekProfile]
+class GenerateCloudCallable(Protocol):
+    def __call__(
+        self, profile: DeepSeekProfile, title: str, excerpt: str, *, send_guard: SendGuard
+    ) -> DeepSeekResult: ...
 
 
 @dataclass(frozen=True)
@@ -54,6 +82,8 @@ class _Preview:
     excerpt: str
     estimated_points: int
     created_at: float
+    mode: SummaryMode = "simulation"
+    fingerprint: str | None = None
 
 
 class _PreviewCache:
@@ -88,11 +118,14 @@ class _PreviewCache:
 class SummaryStatusRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    mode: SummaryMode = "simulation"
+
 
 class SummaryBudgetRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    monthly_limit: StrictInt = Field(ge=0, le=MONTHLY_LIMIT_MAX)
+    monthly_limit: StrictInt = Field(ge=0, le=SUMMARY_BUDGET_MAX_MICROUSD)
+    mode: SummaryMode = "simulation"
 
 
 class SummaryPreviewRequest(BaseModel):
@@ -100,6 +133,7 @@ class SummaryPreviewRequest(BaseModel):
 
     entry_id: StrictStr
     version: StrictInt = Field(ge=1)
+    mode: SummaryMode = "simulation"
 
     @field_validator("entry_id")
     @classmethod
@@ -141,6 +175,15 @@ def simulate_summary(title: str, excerpt: str) -> str:
 
     del title
     return excerpt.strip()[:SUMMARY_OUTPUT_MAX_LENGTH]
+
+
+def _cloud_rejection_label(error: DeepSeekRejected) -> str:
+    """Use the provider module's stable rejection label when it supplies one."""
+
+    label = getattr(error, "code", None)
+    if isinstance(label, str) and label:
+        return label
+    return "SUMMARY_CLOUD_REJECTED"
 
 
 def _source_payload(
@@ -188,76 +231,67 @@ def _preview_source(row: sqlite3.Row, requested_version: int) -> dict[str, Any]:
     )
 
 
+def _read_checked_source(
+    workspace: Workspace, entry_id: str, version: int
+) -> dict[str, Any]:
+    with read_connection(workspace) as connection:
+        row = _read_source_row(connection, entry_id)
+        return _preview_source(row, version)
+
+
 def create_summary_router(
     workspace: Workspace,
     usage_dir: Path | None = None,
     *,
     generate: GenerateCallable = simulate_summary,
+    load_cloud: LoadCloudCallable = load_deepseek,
+    generate_cloud: GenerateCloudCallable = summarize,
 ) -> APIRouter:
-    """Create the fixed summary routes for one workspace and one ledger."""
+    """Create the fixed summary routes for one workspace and two ledgers."""
 
     router = APIRouter()
-    usage_store = SummaryUsageStore(
-        Path(usage_dir) if usage_dir is not None else workspace.data_dir
+    ledger_dir = Path(usage_dir) if usage_dir is not None else workspace.data_dir
+    usage_store = SummaryUsageStore(ledger_dir)
+    cloud_store = SummaryUsageStore(
+        ledger_dir,
+        filename=SUMMARY_CLOUD_LEDGER_FILENAME,
+        limit_scale=SUMMARY_CLOUD_LIMIT_SCALE,
     )
     previews = _PreviewCache()
 
-    def current_usage() -> dict[str, Any]:
+    def usage_for(mode: SummaryMode) -> dict[str, Any]:
+        store = cloud_store if mode == "deepseek" else usage_store
         try:
-            return usage_store.get_usage()
+            usage = store.get_usage()
         except SummaryUsageUnavailable:
             _fail(409, "SUMMARY_USAGE_UNAVAILABLE")
+        return {"mode": mode, **usage}
 
-    @router.post("/summary/status")
-    def summary_status(
-        _payload: SummaryStatusRequest | None = None,
-    ) -> dict[str, Any]:
-        return current_usage()
-
-    @router.post("/summary/budget")
-    def summary_budget(payload: SummaryBudgetRequest) -> dict[str, Any]:
+    def load_cloud_profile() -> DeepSeekProfile:
         try:
-            return usage_store.set_monthly_limit(payload.monthly_limit)
-        except SummaryUsageUnavailable:
-            _fail(409, "SUMMARY_USAGE_UNAVAILABLE")
+            return load_cloud()
+        except DeepSeekConfigError:
+            _fail(409, "SUMMARY_CLOUD_CONFIG_UNAVAILABLE")
 
-    @router.post("/summary/preview")
-    def summary_preview(payload: SummaryPreviewRequest) -> dict[str, Any]:
-        with read_connection(workspace) as connection:
-            row = _read_source_row(connection, payload.entry_id)
-            source = _preview_source(row, payload.version)
-        points = estimate_points(source["title"], source["excerpt"])
-        usage = current_usage()
-        preview = _Preview(
-            preview_id=str(uuid.uuid4()),
-            entry_id=source["entry_id"],
-            version=source["version"],
-            title=source["title"],
-            excerpt=source["excerpt"],
-            estimated_points=points,
-            created_at=time.monotonic(),
-        )
-        previews.add(preview)
-        return {
-            "preview_id": preview.preview_id,
-            "provider": SUMMARY_PROVIDER,
-            "model": SUMMARY_MODEL,
-            "source": source,
-            "estimated_points": points,
-            "usage": usage,
-        }
+    def keep_uncertain(preview_id: str) -> None:
+        try:
+            cloud_store.mark_uncertain(preview_id)
+        except SummaryUsageError:
+            # A committed reservation still counts against the budget.
+            pass
 
-    @router.post("/summary/generate")
-    def summary_generate(payload: SummaryGenerateRequest) -> dict[str, Any]:
-        preview = previews.take(payload.preview_id)
-        if preview is None:
-            _fail(410, "SUMMARY_PREVIEW_EXPIRED")
+    def settle_cloud(preview_id: str, points: int) -> dict[str, Any]:
+        try:
+            return cloud_store.settle(preview_id, points)
+        except (SummaryUsageUnavailable, SummaryReservationStateError):
+            _fail(409, "SUMMARY_UNCERTAIN")
 
+    def generate_simulation(preview: _Preview) -> dict[str, Any]:
         # Entry writes share this lock, including updates to source privacy.
         with workspace.lock:
-            with read_connection(workspace) as connection:
-                row = _read_source_row(connection, preview.entry_id)
-                source = _preview_source(row, preview.version)
+            source = _read_checked_source(
+                workspace, preview.entry_id, preview.version
+            )
             if source["title"] != preview.title or source["excerpt"] != preview.excerpt:
                 _fail(409, "SUMMARY_SOURCE_CHANGED")
 
@@ -272,7 +306,11 @@ def create_summary_router(
 
             try:
                 text = generate(preview.title, preview.excerpt)
-                if not isinstance(text, str) or not text.strip() or len(text) > SUMMARY_OUTPUT_MAX_LENGTH:
+                if (
+                    not isinstance(text, str)
+                    or not text.strip()
+                    or len(text) > SUMMARY_OUTPUT_MAX_LENGTH
+                ):
                     raise ValueError("invalid simulated output")
             except TimeoutError:
                 try:
@@ -289,10 +327,196 @@ def create_summary_router(
                 _fail(409, "SUMMARY_FAILED")
 
             try:
-                usage = usage_store.settle(preview.preview_id, preview.estimated_points)
+                usage = usage_store.settle(
+                    preview.preview_id, preview.estimated_points
+                )
             except (SummaryUsageUnavailable, SummaryReservationStateError):
                 _fail(409, "SUMMARY_UNCERTAIN")
 
-        return {"text": text, "source": source, "usage": usage}
+        return {
+            "text": text,
+            "source": source,
+            "usage": usage,
+            "mode": "simulation",
+        }
+
+    def checked_profile(preview: _Preview) -> DeepSeekProfile:
+        source = _read_checked_source(workspace, preview.entry_id, preview.version)
+        if source["title"] != preview.title or source["excerpt"] != preview.excerpt:
+            _fail(409, "SUMMARY_SOURCE_CHANGED")
+        profile = load_cloud_profile()
+        if profile.fingerprint != preview.fingerprint:
+            _fail(409, "SUMMARY_CLOUD_CONFIG_CHANGED")
+        return profile
+
+    def release_cloud(preview_id: str) -> None:
+        try:
+            cloud_store.release(preview_id)
+        except SummaryUsageError:
+            _fail(409, "SUMMARY_UNCERTAIN")
+
+    def generate_deepseek(preview: _Preview) -> dict[str, Any]:
+        with workspace.lock:
+            profile = checked_profile(preview)
+            try:
+                cloud_store.reserve(preview.preview_id, RESERVATION_MICROUSD)
+            except SummaryBudgetExceeded:
+                _fail(409, "SUMMARY_BUDGET_EXCEEDED")
+            except SummaryReservationConflict:
+                _fail(409, "SUMMARY_BUSY")
+            except SummaryUsageUnavailable:
+                _fail(409, "SUMMARY_USAGE_UNAVAILABLE")
+
+        @contextmanager
+        def guard_dispatch() -> Iterator[None]:
+            with workspace.lock:
+                checked_profile(preview)
+                yield
+
+        try:
+            result = generate_cloud(
+                profile, preview.title, preview.excerpt, send_guard=guard_dispatch
+            )
+        except HTTPException:
+            release_cloud(preview.preview_id)
+            raise
+        except DeepSeekRejected as error:
+            release_cloud(preview.preview_id)
+            _fail(409, _cloud_rejection_label(error))
+        except DeepSeekUncertain:
+            keep_uncertain(preview.preview_id)
+            _fail(409, "SUMMARY_UNCERTAIN")
+        except Exception:
+            keep_uncertain(preview.preview_id)
+            _fail(409, "SUMMARY_UNCERTAIN")
+
+        estimated = result.estimated_microusd
+        if (
+            isinstance(estimated, bool)
+            or not isinstance(estimated, int)
+            or not 0 <= estimated <= RESERVATION_MICROUSD
+        ):
+            keep_uncertain(preview.preview_id)
+            _fail(409, "SUMMARY_UNCERTAIN")
+
+        text = result.text if isinstance(result.text, str) else ""
+        usable_text = bool(text.strip()) and len(text) <= SUMMARY_CLOUD_OUTPUT_MAX_LENGTH
+
+        # Settle the actual charge first; a source change during the call must
+        # not refund money the provider already earned.
+        with workspace.lock:
+            source_failure: HTTPException | None = None
+            current_source: dict[str, Any] | None = None
+            try:
+                current_source = _read_checked_source(
+                    workspace, preview.entry_id, preview.version
+                )
+                if (
+                    current_source["title"] != preview.title
+                    or current_source["excerpt"] != preview.excerpt
+                ):
+                    _fail(409, "SUMMARY_SOURCE_CHANGED")
+            except HTTPException as error:
+                source_failure = error
+            usage = settle_cloud(preview.preview_id, estimated)
+            if source_failure is not None:
+                raise source_failure
+
+        if not usable_text or current_source is None:
+            _fail(409, "SUMMARY_CLOUD_NO_TEXT")
+
+        return {
+            "text": text,
+            "source": current_source,
+            "usage": usage,
+            "mode": "deepseek",
+            "token_usage": {
+                "input_tokens": result.input_tokens,
+                "output_tokens": result.output_tokens,
+                "cached_input_tokens": result.cached_input_tokens,
+            },
+        }
+
+    @router.post("/summary/status")
+    def summary_status(
+        payload: SummaryStatusRequest | None = None,
+    ) -> dict[str, Any]:
+        return usage_for(payload.mode if payload is not None else "simulation")
+
+    @router.post("/summary/budget")
+    def summary_budget(payload: SummaryBudgetRequest) -> dict[str, Any]:
+        if payload.mode == "deepseek":
+            if payload.monthly_limit % SUMMARY_CLOUD_LIMIT_SCALE != 0:
+                _fail(422, "SUMMARY_BUDGET_INVALID")
+            store = cloud_store
+        else:
+            if payload.monthly_limit > MONTHLY_LIMIT_MAX:
+                _fail(422, "SUMMARY_BUDGET_INVALID")
+            store = usage_store
+        try:
+            usage = store.set_monthly_limit(payload.monthly_limit)
+        except SummaryUsageUnavailable:
+            _fail(409, "SUMMARY_USAGE_UNAVAILABLE")
+        return {"mode": payload.mode, **usage}
+
+    @router.post("/summary/preview")
+    def summary_preview(payload: SummaryPreviewRequest) -> dict[str, Any]:
+        source = _read_checked_source(workspace, payload.entry_id, payload.version)
+
+        if payload.mode == "deepseek":
+            profile = load_cloud_profile()
+            preview = _Preview(
+                preview_id=str(uuid.uuid4()),
+                entry_id=source["entry_id"],
+                version=source["version"],
+                title=source["title"],
+                excerpt=source["excerpt"],
+                estimated_points=RESERVATION_MICROUSD,
+                created_at=time.monotonic(),
+                mode="deepseek",
+                fingerprint=profile.fingerprint,
+            )
+            previews.add(preview)
+            return {
+                "preview_id": preview.preview_id,
+                "provider": SUMMARY_CLOUD_PROVIDER,
+                "model": profile.model,
+                "endpoint": SUMMARY_CLOUD_ENDPOINT,
+                "source": source,
+                "estimated_points": preview.estimated_points,
+                "usage": usage_for("deepseek"),
+                "mode": "deepseek",
+            }
+
+        points = estimate_points(source["title"], source["excerpt"])
+        preview = _Preview(
+            preview_id=str(uuid.uuid4()),
+            entry_id=source["entry_id"],
+            version=source["version"],
+            title=source["title"],
+            excerpt=source["excerpt"],
+            estimated_points=points,
+            created_at=time.monotonic(),
+            mode="simulation",
+        )
+        previews.add(preview)
+        return {
+            "preview_id": preview.preview_id,
+            "provider": SUMMARY_PROVIDER,
+            "model": SUMMARY_MODEL,
+            "source": source,
+            "estimated_points": points,
+            "usage": usage_for("simulation"),
+            "mode": "simulation",
+        }
+
+    @router.post("/summary/generate")
+    def summary_generate(payload: SummaryGenerateRequest) -> dict[str, Any]:
+        preview = previews.take(payload.preview_id)
+        if preview is None:
+            _fail(410, "SUMMARY_PREVIEW_EXPIRED")
+        if preview.mode == "deepseek":
+            return generate_deepseek(preview)
+        return generate_simulation(preview)
 
     return router

@@ -313,25 +313,25 @@ const canRestoreSelected = computed(
 const summaryUnavailableReason = computed(() => {
   const current = draft.value
   if (!current || current.kind === 'memory') {
-    return '仅已保存的笔记或日记可以演练摘要。'
+    return '仅已保存的笔记或日记可以使用摘要。'
   }
   if (!isReady.value) {
     return '本地服务尚未就绪。'
   }
   if (current.id === null || current.version === null) {
-    return '请先保存条目，再演练摘要。'
+    return '请先保存条目，再使用摘要。'
   }
   if (current.private) {
-    return '私密条目不能演练摘要。'
+    return '私密条目不能使用摘要。'
   }
   if (hasConflict.value) {
-    return '请先重新加载服务器版本，再演练摘要。'
+    return '请先重新加载服务器版本，再使用摘要。'
   }
   if (libraryWriteBusy.value || fileTransferBusy.value || libraryActionBusy.value) {
     return '有正在进行的写入或文件操作，请稍后再试。'
   }
   if (isDirty.value) {
-    return '请先保存当前修改，再演练摘要。'
+    return '请先保存当前修改，再使用摘要。'
   }
   return ''
 })
@@ -2042,11 +2042,11 @@ onBeforeUnmount(() => {
                 type="button"
                 class="command-button"
                 :disabled="summaryUnavailableReason !== ''"
-                :title="summaryUnavailableReason || '在当前已保存版本上演练摘要（本地模拟）'"
-                :aria-label="summaryUnavailableReason ? `摘要演练不可用：${summaryUnavailableReason}` : '摘要演练'"
+                :title="summaryUnavailableReason || '在当前已保存版本上使用摘要（默认 DeepSeek，可切换本地演练）'"
+                :aria-label="summaryUnavailableReason ? `摘要不可用：${summaryUnavailableReason}` : '摘要'"
                 @click="openSummaryWorkspace"
               >
-                摘要演练
+                摘要
               </button>
               <button v-if="draft.kind === 'memory' && draft.id" type="button" class="command-button" @click="showMemoryHistory(draft)">历史</button>
               <button

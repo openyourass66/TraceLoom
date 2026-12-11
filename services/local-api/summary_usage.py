@@ -1,11 +1,17 @@
-"""Persistent monthly budget and reservation ledger for summary rehearsals.
+"""Persistent monthly budget and reservation ledger for summary requests.
 
 The ledger is deliberately separate from the workspace database.  A caller
 supplies the directory, the file is created lazily, and every operation opens a
 short-lived connection and uses ``BEGIN IMMEDIATE`` so concurrent summary
-requests cannot overdraw the month.  Only dates, request IDs, integer drill
-points, and statuses are stored; entry text, prompts, credentials, and model
+requests cannot overdraw the month.  Only dates, request IDs, integer billed
+units, and statuses are stored; entry text, prompts, credentials, and model
 responses never enter this database.
+
+One ledger holds integer drill points (``limit_scale == 1``).  A second,
+independent ledger holds integer micro-US-dollars: reservation and settlement
+amounts stay in micro-US-dollars, while the configured monthly limit is stored
+as integer cents so the original ``<= 1000000`` SQL guard keeps its meaning.
+Callers pass the scale and always read the limit back in external units.
 """
 
 from __future__ import annotations
@@ -85,11 +91,22 @@ def normalize_month(month: str | None) -> str:
     return month
 
 
-def _validate_limit(monthly_limit: int) -> int:
+def _validate_scale(limit_scale: int) -> int:
+    if (
+        isinstance(limit_scale, bool)
+        or not isinstance(limit_scale, int)
+        or limit_scale < 1
+    ):
+        raise ValueError("limit_scale must be a positive integer")
+    return limit_scale
+
+
+def _validate_limit(monthly_limit: int, limit_scale: int) -> int:
     if (
         isinstance(monthly_limit, bool)
         or not isinstance(monthly_limit, int)
-        or not 0 <= monthly_limit <= MONTHLY_LIMIT_MAX
+        or not 0 <= monthly_limit <= MONTHLY_LIMIT_MAX * limit_scale
+        or monthly_limit % limit_scale != 0
     ):
         raise ValueError("monthly_limit is out of range")
     return monthly_limit
@@ -110,9 +127,15 @@ def _validate_request_id(request_id: str) -> str:
 class SummaryUsageStore:
     """A lazily initialized SQLite ledger shared across libraries."""
 
-    def __init__(self, directory: Path, filename: str = LEDGER_FILENAME) -> None:
+    def __init__(
+        self,
+        directory: Path,
+        filename: str = LEDGER_FILENAME,
+        limit_scale: int = 1,
+    ) -> None:
         self.directory = Path(directory)
         self.database_path = self.directory / filename
+        self.limit_scale = _validate_scale(limit_scale)
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -154,8 +177,10 @@ class SummaryUsageStore:
             (month,),
         ).fetchone()
         monthly_limit = (
-            int(limit_row["monthly_limit"]) if limit_row is not None else MONTHLY_LIMIT_DEFAULT
-        )
+            int(limit_row["monthly_limit"])
+            if limit_row is not None
+            else MONTHLY_LIMIT_DEFAULT
+        ) * self.limit_scale
         totals = connection.execute(
             "SELECT "
             "COALESCE(SUM(CASE WHEN status = 'settled' THEN points ELSE 0 END), 0) "
@@ -195,16 +220,16 @@ class SummaryUsageStore:
     def set_monthly_limit(
         self, monthly_limit: int, month: str | None = None
     ) -> dict[str, Any]:
-        """Set the hard monthly budget for the selected UTC month."""
+        """Set the hard monthly budget in the caller's external units."""
 
-        limit = _validate_limit(monthly_limit)
+        limit = _validate_limit(monthly_limit, self.limit_scale)
         normalized = normalize_month(month)
         with self._transaction() as connection:
             connection.execute(
                 "INSERT INTO summary_monthly_limits (month, monthly_limit) "
                 "VALUES (?, ?) "
                 "ON CONFLICT(month) DO UPDATE SET monthly_limit = excluded.monthly_limit",
-                (normalized, limit),
+                (normalized, limit // self.limit_scale),
             )
             return self._usage_in_transaction(connection, normalized)
 
