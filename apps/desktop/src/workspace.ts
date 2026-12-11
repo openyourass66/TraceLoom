@@ -72,6 +72,26 @@ export interface EntrySearchPage {
   next_offset: number | null
 }
 
+export interface TimelineQuery {
+  kind: EntryKind | null
+  entity_id: string | null
+  date_from: string | null
+  date_to: string | null
+  offset: number
+}
+
+export type TimelineDateSource = 'event' | 'created'
+
+export interface TimelineItem extends EntrySummary {
+  timeline_date: string
+  date_source: TimelineDateSource
+}
+
+export interface TimelinePage {
+  results: TimelineItem[]
+  next_offset: number | null
+}
+
 export interface EntryWriteData {
   kind: EntryKind
   title: string
@@ -165,6 +185,10 @@ export function searchEntries(data: EntrySearchQuery): Promise<EntrySearchPage> 
 
 export function rebuildSearchIndex(): Promise<{ indexed: number }> {
   return invoke<{ indexed: number }>('workspace_rebuild_search')
+}
+
+export function timelineEntries(data: TimelineQuery): Promise<TimelinePage> {
+  return invoke<TimelinePage>('workspace_timeline', { data })
 }
 
 export function createEntry(data: EntryWriteData): Promise<Entry> {

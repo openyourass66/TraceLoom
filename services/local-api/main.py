@@ -25,6 +25,7 @@ from entries import Workspace, WorkspaceError, create_entry_router, open_workspa
 from memories import create_memory_router
 from relationships import create_relationship_router
 from search import create_search_router
+from timeline import create_timeline_router
 from workspace_files import create_workspace_files_router
 
 TOKEN_HEX_LENGTH = 64
@@ -122,7 +123,7 @@ def verify_fts5_trigram_support() -> None:
 
 
 def create_app(token: bytes, workspace: Workspace) -> FastAPI:
-    """Create the authenticated application with entry, file, and search routes."""
+    """Create the authenticated application for one workspace."""
     expected_header = b"Bearer " + token
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
 
@@ -140,6 +141,7 @@ def create_app(token: bytes, workspace: Workspace) -> FastAPI:
     app.include_router(create_entry_router(workspace))
     app.include_router(create_memory_router(workspace))
     app.include_router(create_relationship_router(workspace))
+    app.include_router(create_timeline_router(workspace))
     app.include_router(create_workspace_files_router(workspace))
     app.include_router(create_search_router(workspace))
     return app

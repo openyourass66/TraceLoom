@@ -12,6 +12,7 @@ import MarkdownEditor from './MarkdownEditor.vue'
 import MemoryHistory from './MemoryHistory.vue'
 import MemorySources from './MemorySources.vue'
 import RelationshipsWorkspace from './RelationshipsWorkspace.vue'
+import TimelineWorkspace from './TimelineWorkspace.vue'
 import WorkspaceMenu from './WorkspaceMenu.vue'
 import type { NamedEndpoint } from './relationships'
 import { useEntrySearch } from './useEntrySearch'
@@ -163,6 +164,7 @@ const saving = ref(false)
 const memoryBusy = ref(false)
 const historyTarget = ref<{ id: string; version: number } | null>(null)
 const relationshipTarget = ref<{ entry: NamedEndpoint | null } | null>(null)
+const timelineOpen = ref(false)
 const trashing = ref(false)
 const restoringId = ref<string | null>(null)
 const importBusy = ref(false)
@@ -1114,6 +1116,17 @@ async function openRelatedEntry(id: string): Promise<void> {
   await selectEntry(entry)
 }
 
+async function openTimelineEntry(id: string): Promise<void> {
+  timelineOpen.value = false
+  await nextTick()
+  const entry = activeEntries.value.find((item) => item.id === id)
+  if (!entry) {
+    setFeedback('时间线条目已不可用，请刷新后重试。', 'error')
+    return
+  }
+  await selectEntry(entry)
+}
+
 async function trashCurrent(): Promise<void> {
   const target = draft.value
   if (!target || target.id === null || target.version === null || trashing.value) {
@@ -1575,6 +1588,7 @@ onBeforeUnmount(() => {
 
         <div v-if="view === 'active'" class="library-entities">
           <button type="button" class="command-button" :disabled="!isReady" @click="relationshipTarget = { entry: null }">实体</button>
+          <button type="button" class="command-button" :disabled="!isReady" @click="timelineOpen = true">时间线</button>
         </div>
 
         <div v-if="view === 'active'" class="library-search">
@@ -1912,6 +1926,12 @@ onBeforeUnmount(() => {
       :entries="activeEntries"
       @close="relationshipTarget = null"
       @open-entry="openRelatedEntry"
+    />
+
+    <TimelineWorkspace
+      v-if="timelineOpen"
+      @close="timelineOpen = false"
+      @open-entry="openTimelineEntry"
     />
 
     <footer class="statusbar" aria-label="工作区状态">

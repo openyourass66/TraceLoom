@@ -117,6 +117,11 @@ async fn workspace_relationship(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+async fn workspace_timeline(app: AppHandle, data: Value) -> Result<Value, String> {
+    run_blocking(move || app.state::<Sidecar>().timeline(&data)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
 async fn workspace_rebuild_search(app: AppHandle) -> Result<Value, String> {
     run_blocking(move || app.state::<Sidecar>().rebuild_search()).await
 }
@@ -182,6 +187,7 @@ fn main() {
             workspace_export,
             workspace_search,
             workspace_relationship,
+            workspace_timeline,
             workspace_rebuild_search
         ])
         .build(tauri::generate_context!())

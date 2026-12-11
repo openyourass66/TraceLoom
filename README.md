@@ -30,6 +30,12 @@
 - 关系说明和来源均可选。来源可引用一条笔记或日记，支持原文选段与版本核对。实体归档或条目移至废纸篓时关系暂时隐去。恢复对象后，仍有效的关系会重新显示。
 - 实体关系模块将资料库升级到版本 4。升级前在资料目录的 `backups/` 中保存旧库副本。普通导出排除涉及遗忘记忆的关系，并为私密实体或继承私密限制的关系要求确认。
 
+## 时间线
+
+- 在资料库左侧打开「时间线」，按日期从近到远浏览笔记、日记和记忆。条目优先按事件日期展示，未设置事件日期时显示 UTC 创建日。同一天按创建时间和条目 ID 稳定排序。
+- 可以组合筛选实体、条目类型和日期范围。日期范围包含起止日，实体筛选显示与所选实体直接相连的条目。点击条目打开原文，未保存的修改会触发草稿确认。
+- 时间线直接读取现有 SQLite 条目和关系。保存后的日期修改在下次读取时生效，正文修改保留原排序。版本 4 资料库可直接使用。
+
 ## 桌面启动与打包
 
 Windows x64 构建环境需要 Node.js 22.12 或更新版本、64 位 Python 3.12、Rust 的 `x86_64-pc-windows-msvc` 工具链、MSVC C++ Build Tools 和 Windows SDK。开发机运行桌面窗口还需要 WebView2。
@@ -66,6 +72,8 @@ python -m venv .venv
 .\.venv\Scripts\python.exe memory_test.py .\dist\zhiji-local-api\zhiji-local-api.exe
 .\.venv\Scripts\python.exe relationship_test.py
 .\.venv\Scripts\python.exe relationship_test.py .\dist\zhiji-local-api\zhiji-local-api.exe
+.\.venv\Scripts\python.exe timeline_test.py
+.\.venv\Scripts\python.exe timeline_test.py .\dist\zhiji-local-api\zhiji-local-api.exe
 Pop-Location
 ```
 
@@ -80,6 +88,10 @@ Pop-Location
 长期记忆自检覆盖旧库升级时已有原件和索引的保留、多来源与 Unicode 片段、历史恢复、并发冲突和写入回滚、私密继承、普通导出，以及重启和重建索引后遗忘继续生效。
 
 实体关系自检使用 v3 样本库，覆盖升级前备份、原件和记忆历史保留、双向查询、并发去重、来源状态、归档与恢复、遗忘、持续私密限制和 ZIP 清单。0.5.0 已在本机 Windows 桌面用独立资料库验证实体管理、笔记／日记／记忆关系导航、草稿保护、原文选段及窄窗操作。桌面启动、退出回收和长期记忆交互也已回归。0.5.0 NSIS 安装包通过了 D 盘临时目录安装、包内后端条目及关系自检和卸载检查。
+
+时间线自检使用独立样本库，覆盖日期来源、稳定分页、组合筛选、双向直接关系去重、归档与解除、正文和日期编辑、废纸篓恢复、记忆遗忘、输入校验以及重启后的顺序。
+
+已在本机 Windows 桌面用独立资料库验证时间线首屏与分页、日期来源和私密标记、实体与类型及日期的组合筛选、打开原文、取消丢弃草稿、窄窗口和 Escape 关闭。
 
 0.4.0 在本机 Windows 桌面使用独立样本库验证了源文件选段、历史对比与恢复、锁定后的手工编辑、保存冲突保留草稿，以及从检索进入记忆和从废纸篓恢复或遗忘。NSIS 安装包在 D 盘临时目录完成了安装、包内后端自检与卸载。
 

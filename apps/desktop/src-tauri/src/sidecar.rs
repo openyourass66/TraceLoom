@@ -178,6 +178,12 @@ impl Sidecar {
         session.request(method, &path, Some(body))
     }
 
+    pub fn timeline(&self, data: &Value) -> Result<Value, String> {
+        let (method, path) = timeline_target();
+        let session = self.session()?;
+        session.request(method, path, Some(data))
+    }
+
     pub fn memory(
         &self,
         action: &str,
@@ -338,6 +344,11 @@ fn relationship_target<'a>(
     Ok((Method::POST, path, data))
 }
 
+/// The timeline has exactly one fixed route and never accepts a path fragment.
+fn timeline_target() -> (Method, &'static str) {
+    (Method::POST, "/timeline")
+}
+
 fn validated_path(path: PathBuf) -> Result<String, String> {
     let path = path
         .into_os_string()
@@ -489,7 +500,7 @@ fn verify_health(client: &reqwest::blocking::Client, port: u16, token: &str) -> 
 mod tests {
     use super::{
         is_entry_id, is_stable_error_code, memory_target, read_ready, relationship_target,
-        VALIDATION_FAILED,
+        timeline_target, VALIDATION_FAILED,
     };
 
     const MEMORY_ID: &str = "123e4567-e89b-12d3-a456-426614174000";
@@ -644,5 +655,12 @@ mod tests {
             );
         }
         assert_eq!(relationship_target("create", None).err(), validation_error);
+    }
+
+    #[test]
+    fn maps_timeline_to_the_fixed_post_route() {
+        let (method, path) = timeline_target();
+        assert_eq!(method.as_str(), "POST");
+        assert_eq!(path, "/timeline");
     }
 }
