@@ -1,0 +1,288 @@
+"""Local API sidecar process for a single desktop application instance."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import hmac
+import io
+import json
+import msvcrt
+import re
+import socket
+import sqlite3
+import sys
+import threading
+from pathlib import Path
+from typing import BinaryIO
+
+import uvicorn
+from fastapi import FastAPI, Request
+from starlette.responses import JSONResponse
+
+TOKEN_HEX_LENGTH = 64
+TOKEN_LINE_LIMIT = TOKEN_HEX_LENGTH + 2
+CONTROL_LINE_LIMIT = 64
+TOKEN_PATTERN = re.compile(rb"[0-9a-f]{64}")
+LOCK_FILENAME = "backend.lock"
+DATABASE_FILENAME = "zhiji.sqlite3"
+READY_PROTOCOL = 1
+STARTUP_TIMEOUT_SECONDS = 10.0
+GRACEFUL_SHUTDOWN_SECONDS = 3
+FTS_SAMPLE_TEXT = "知迹本地检索样例"
+FTS_SAMPLE_QUERY = "迹本地"
+
+
+class StartupError(Exception):
+    """A startup failure that is reported only through a stable label."""
+
+    def __init__(self, label: str) -> None:
+        super().__init__(label)
+        self.label = label
+
+
+def read_session_token(stdin: BinaryIO) -> bytes:
+    """Read exactly one bounded ASCII line holding a 64-char lowercase hex token."""
+    try:
+        line = stdin.readline(TOKEN_LINE_LIMIT)
+    except OSError:
+        raise StartupError("E_TOKEN_MISSING") from None
+    if not line:
+        raise StartupError("E_TOKEN_MISSING")
+    if not line.endswith(b"\n"):
+        raise StartupError("E_TOKEN_TRUNCATED")
+    body = line[:-1]
+    if body.endswith(b"\r"):
+        body = body[:-1]
+    if not body:
+        raise StartupError("E_TOKEN_MISSING")
+    if len(body) != TOKEN_HEX_LENGTH:
+        raise StartupError("E_TOKEN_TRUNCATED")
+    if TOKEN_PATTERN.fullmatch(body) is None:
+        raise StartupError("E_TOKEN_INVALID")
+    return body
+
+
+def prepare_data_dir(raw_path: str) -> Path:
+    """Resolve, create and validate the caller-provided data directory."""
+    try:
+        data_dir = Path(raw_path).expanduser().resolve()
+        data_dir.mkdir(parents=True, exist_ok=True)
+    except (OSError, ValueError):
+        raise StartupError("E_DATA_DIR_UNAVAILABLE") from None
+    try:
+        if not data_dir.is_dir():
+            raise StartupError("E_DATA_DIR_UNAVAILABLE")
+    except OSError:
+        raise StartupError("E_DATA_DIR_UNAVAILABLE") from None
+    return data_dir
+
+
+def acquire_data_lock(data_dir: Path) -> BinaryIO:
+    """Take a non-blocking exclusive byte lock on the stable backend.lock file."""
+    lock_path = data_dir / LOCK_FILENAME
+    try:
+        handle = lock_path.open("a+b")
+    except OSError:
+        raise StartupError("E_DATA_DIR_UNAVAILABLE") from None
+    try:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        handle.close()
+        raise StartupError("E_DATA_DIR_LOCKED") from None
+    return handle
+
+
+def check_existing_database(data_dir: Path) -> None:
+    """Validate an existing database without creating or modifying it."""
+    database_path = data_dir / DATABASE_FILENAME
+    try:
+        database_path.stat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise StartupError("E_DB_UNREADABLE") from None
+    try:
+        uri = database_path.as_uri() + "?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as connection:
+            row = connection.execute("PRAGMA user_version").fetchone()
+    except (ValueError, sqlite3.Error):
+        raise StartupError("E_DB_UNREADABLE") from None
+    if row is None or row[0] != 0:
+        raise StartupError("E_DB_VERSION_UNSUPPORTED")
+
+
+def verify_fts5_trigram_support() -> None:
+    """Build an in-memory trigram index and prove it matches a literal sample."""
+    try:
+        with contextlib.closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute(
+                "CREATE VIRTUAL TABLE fts_probe USING fts5(content, tokenize='trigram')"
+            )
+            connection.execute(
+                "INSERT INTO fts_probe(content) VALUES (?)", (FTS_SAMPLE_TEXT,)
+            )
+            row = connection.execute(
+                "SELECT content FROM fts_probe WHERE fts_probe MATCH ?",
+                (FTS_SAMPLE_QUERY,),
+            ).fetchone()
+    except sqlite3.Error:
+        raise StartupError("E_FTS5_UNAVAILABLE") from None
+    if row is None or row[0] != FTS_SAMPLE_TEXT:
+        raise StartupError("E_FTS5_UNAVAILABLE")
+
+
+def create_app(token: bytes) -> FastAPI:
+    """Create the single-endpoint application guarded by a bearer token."""
+    expected_header = b"Bearer " + token
+    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+
+    @app.middleware("http")
+    async def require_bearer(request: Request, call_next):
+        authorization = request.headers.get("authorization", "").encode("latin-1")
+        if not hmac.compare_digest(authorization, expected_header):
+            return JSONResponse({"detail": "unauthorized"}, status_code=401)
+        return await call_next(request)
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ready"}
+
+    return app
+
+
+def bind_local_socket() -> socket.socket:
+    """Bind a TCP socket to the loopback interface on a system-assigned port."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+    except OSError:
+        sock.close()
+        raise StartupError("E_SOCKET_BIND_FAILED") from None
+    return sock
+
+
+def emit_ready(port: int) -> None:
+    """Write the single ready line for this startup to stdout."""
+    payload = json.dumps(
+        {"event": "ready", "protocol": READY_PROTOCOL, "port": port},
+        separators=(",", ":"),
+    )
+    sys.stdout.write(payload + "\n")
+    sys.stdout.flush()
+
+
+def watch_control_channel(
+    stdin: BinaryIO, loop: asyncio.AbstractEventLoop, server: uvicorn.Server
+) -> None:
+    """Close the control channel on an explicit stop line, EOF, or extra input."""
+
+    def request_shutdown() -> None:
+        server.should_exit = True
+
+    with contextlib.suppress(OSError):
+        stdin.readline(CONTROL_LINE_LIMIT)
+    with contextlib.suppress(RuntimeError):
+        loop.call_soon_threadsafe(request_shutdown)
+
+
+def _consume_task_outcome(task: asyncio.Task[None]) -> None:
+    if task.cancelled():
+        return
+    with contextlib.suppress(Exception):
+        task.exception()
+
+
+async def run_server(app: FastAPI, sock: socket.socket, stdin: BinaryIO) -> None:
+    """Serve until the control channel asks the process to stop."""
+    loop = asyncio.get_running_loop()
+    port = sock.getsockname()[1]
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=port,
+        loop="asyncio",
+        http="h11",
+        ws="none",
+        access_log=False,
+        log_config=None,
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECONDS,
+    )
+    server = uvicorn.Server(config)
+    serve_task = asyncio.create_task(
+        server.serve(sockets=[sock]), name="local-api-server"
+    )
+    control_thread = threading.Thread(
+        target=watch_control_channel,
+        args=(stdin, loop, server),
+        name="local-api-control",
+        daemon=True,
+    )
+    control_thread.start()
+
+    try:
+        deadline = loop.time() + STARTUP_TIMEOUT_SECONDS
+        while not server.started:
+            if serve_task.done():
+                _consume_task_outcome(serve_task)
+                raise StartupError("E_SERVER_START_FAILED")
+            if loop.time() >= deadline:
+                raise StartupError("E_SERVER_START_FAILED")
+            await asyncio.sleep(0.02)
+        if server.should_exit or serve_task.done():
+            _consume_task_outcome(serve_task)
+            raise StartupError("E_SERVER_STOPPED")
+        emit_ready(port)
+        try:
+            await serve_task
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            raise StartupError("E_SERVER_FAILED") from None
+    finally:
+        if not serve_task.done():
+            server.should_exit = True
+            serve_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await serve_task
+
+
+def build_argument_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="local-api")
+    parser.add_argument("--data-dir", required=True)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_argument_parser().parse_args(argv)
+    lock_handle: BinaryIO | None = None
+    sock: socket.socket | None = None
+    try:
+        if sys.stdin is None:
+            raise StartupError("E_TOKEN_MISSING")
+        # The control reader can still be blocked when Uvicorn exits on a signal.
+        # A raw stream avoids holding Python's buffered stdin lock during shutdown.
+        with io.FileIO(sys.stdin.fileno(), "rb", closefd=False) as stdin:
+            token = read_session_token(stdin)
+            data_dir = prepare_data_dir(args.data_dir)
+            lock_handle = acquire_data_lock(data_dir)
+            check_existing_database(data_dir)
+            verify_fts5_trigram_support()
+            sock = bind_local_socket()
+            app = create_app(token)
+            asyncio.run(run_server(app, sock, stdin))
+        return 0
+    except StartupError as error:
+        print(error.label, file=sys.stderr, flush=True)
+        return 1
+    finally:
+        if sock is not None:
+            sock.close()
+        if lock_handle is not None:
+            lock_handle.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

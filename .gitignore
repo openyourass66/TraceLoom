@@ -1,0 +1,5 @@
+/services/local-api/.venv/
+/services/local-api/__pycache__/
+/services/local-api/build/
+/services/local-api/dist/
+/services/local-api/*.spec
