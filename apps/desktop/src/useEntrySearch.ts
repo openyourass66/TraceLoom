@@ -1,0 +1,112 @@
+import { computed, onScopeDispose, ref, watch, type Ref } from 'vue'
+import { searchEntries, type EntryKind, type EntrySearchQuery, type EntrySearchResult } from './workspace'
+
+const TYPE_DELAY_MS = 75
+
+export function useEntrySearch(
+  active: () => boolean,
+  ready: () => boolean,
+  kind: Ref<EntryKind | 'all'>,
+) {
+  const text = ref('')
+  const tag = ref('')
+  const dateFrom = ref('')
+  const dateTo = ref('')
+  const entries = ref<EntrySearchResult[]>([])
+  const nextOffset = ref<number | null>(null)
+  const busy = ref(false)
+  const error = ref<'' | 'query' | 'date-range'>('')
+
+  const hasFilters = computed(() => Boolean(tag.value.trim() || dateFrom.value || dateTo.value))
+  const showing = computed(() => active() && Boolean(text.value || hasFilters.value))
+  const query = computed<Omit<EntrySearchQuery, 'offset'> | null>(() => {
+    if (!showing.value || !ready()) {
+      return null
+    }
+    return {
+      q: text.value,
+      kind: kind.value === 'all' ? null : kind.value,
+      date_from: dateFrom.value || null,
+      date_to: dateTo.value || null,
+      tag: tag.value.trim() || null,
+    }
+  })
+
+  let revision = 0
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  function invalidate(): number {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    return ++revision
+  }
+
+  async function load(pageQuery: Omit<EntrySearchQuery, 'offset'>, offset: number, request: number): Promise<boolean> {
+    busy.value = true
+    error.value = ''
+    try {
+      const page = await searchEntries({ ...pageQuery, offset })
+      if (request === revision) {
+        entries.value = offset === 0 ? page.results : [...entries.value, ...page.results]
+        nextOffset.value = page.next_offset
+        return true
+      }
+    } catch {
+      if (request === revision) {
+        error.value = 'query'
+      }
+    } finally {
+      if (request === revision) {
+        busy.value = false
+      }
+    }
+    return false
+  }
+
+  function firstPage(delay = 0): void {
+    const request = invalidate()
+    const current = query.value
+    entries.value = []
+    nextOffset.value = null
+    busy.value = false
+    error.value = ''
+    if (!current) {
+      return
+    }
+    if (current.date_from && current.date_to && current.date_from > current.date_to) {
+      error.value = 'date-range'
+      return
+    }
+    if (delay === 0) {
+      void load(current, 0, request)
+    } else {
+      busy.value = true
+      timer = setTimeout(() => {
+        timer = undefined
+        void load(current, 0, request)
+      }, delay)
+    }
+  }
+
+  async function loadMore(): Promise<boolean> {
+    const current = query.value
+    const offset = nextOffset.value
+    if (current && offset !== null && !busy.value) {
+      return load(current, offset, invalidate())
+    }
+    return false
+  }
+
+  function resetFilters(): void {
+    tag.value = ''
+    dateFrom.value = ''
+    dateTo.value = ''
+  }
+
+  watch(query, () => firstPage(TYPE_DELAY_MS), { flush: 'sync' })
+  onScopeDispose(invalidate)
+
+  return { text, tag, dateFrom, dateTo, hasFilters, showing, entries, nextOffset, busy, error, firstPage, loadMore, resetFilters }
+}

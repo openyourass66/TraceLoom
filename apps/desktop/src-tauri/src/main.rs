@@ -89,6 +89,16 @@ async fn workspace_import(app: AppHandle) -> Result<Option<Vec<Value>>, String> 
 }
 
 #[tauri::command(rename_all = "snake_case")]
+async fn workspace_search(app: AppHandle, data: Value) -> Result<Value, String> {
+    run_blocking(move || app.state::<Sidecar>().search(&data)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn workspace_rebuild_search(app: AppHandle) -> Result<Value, String> {
+    run_blocking(move || app.state::<Sidecar>().rebuild_search()).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
 async fn workspace_export(app: AppHandle, include_private: bool) -> Result<Option<Value>, String> {
     run_blocking(move || {
         let window = app.get_webview_window("main").ok_or("REQUEST_FAILED")?;
@@ -145,7 +155,9 @@ fn main() {
             workspace_trash,
             workspace_restore,
             workspace_import,
-            workspace_export
+            workspace_export,
+            workspace_search,
+            workspace_rebuild_search
         ])
         .build(tauri::generate_context!())
         .expect("unable to build the Zhiji desktop application");

@@ -20,6 +20,24 @@ export interface Entry extends EntrySummary {
   body: string
 }
 
+export interface EntrySearchQuery {
+  q: string
+  kind: EntryKind | null
+  date_from: string | null
+  date_to: string | null
+  tag: string | null
+  offset: number
+}
+
+export interface EntrySearchResult extends EntrySummary {
+  snippet: string
+}
+
+export interface EntrySearchPage {
+  results: EntrySearchResult[]
+  next_offset: number | null
+}
+
 export interface EntryWriteData {
   kind: EntryKind
   title: string
@@ -60,6 +78,14 @@ export function listEntries(deleted: boolean): Promise<EntrySummary[]> {
 
 export function getEntry(id: string): Promise<Entry> {
   return invoke<Entry>('workspace_entry', { id })
+}
+
+export function searchEntries(data: EntrySearchQuery): Promise<EntrySearchPage> {
+  return invoke<EntrySearchPage>('workspace_search', { data })
+}
+
+export function rebuildSearchIndex(): Promise<{ indexed: number }> {
+  return invoke<{ indexed: number }>('workspace_rebuild_search')
 }
 
 export function createEntry(data: EntryWriteData): Promise<Entry> {

@@ -22,6 +22,7 @@ from fastapi import FastAPI, Request
 from starlette.responses import JSONResponse
 
 from entries import Workspace, WorkspaceError, create_entry_router, open_workspace
+from search import create_search_router
 from workspace_files import create_workspace_files_router
 
 TOKEN_HEX_LENGTH = 64
@@ -102,7 +103,8 @@ def verify_fts5_trigram_support() -> None:
     try:
         with contextlib.closing(sqlite3.connect(":memory:")) as connection:
             connection.execute(
-                "CREATE VIRTUAL TABLE fts_probe USING fts5(content, tokenize='trigram')"
+                "CREATE VIRTUAL TABLE fts_probe USING "
+                "fts5(content, tokenize='trigram case_sensitive 1')"
             )
             connection.execute(
                 "INSERT INTO fts_probe(content) VALUES (?)", (FTS_SAMPLE_TEXT,)
@@ -118,7 +120,7 @@ def verify_fts5_trigram_support() -> None:
 
 
 def create_app(token: bytes, workspace: Workspace) -> FastAPI:
-    """Create the authenticated application with entry and file routes."""
+    """Create the authenticated application with entry, file, and search routes."""
     expected_header = b"Bearer " + token
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
 
@@ -135,6 +137,7 @@ def create_app(token: bytes, workspace: Workspace) -> FastAPI:
 
     app.include_router(create_entry_router(workspace))
     app.include_router(create_workspace_files_router(workspace))
+    app.include_router(create_search_router(workspace))
     return app
 
 

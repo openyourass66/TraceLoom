@@ -162,6 +162,16 @@ impl Sidecar {
         session.request(Method::POST, "/exports", Some(&body))
     }
 
+    pub fn search(&self, data: &Value) -> Result<Value, String> {
+        let session = self.session()?;
+        session.request(Method::POST, "/search", Some(data))
+    }
+
+    pub fn rebuild_search(&self) -> Result<Value, String> {
+        let session = self.session()?;
+        session.request(Method::POST, "/search/rebuild", None)
+    }
+
     fn session(&self) -> Result<Session, String> {
         self.session
             .lock()

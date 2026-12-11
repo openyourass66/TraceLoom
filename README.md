@@ -10,6 +10,12 @@
 - 在「文件」菜单中选择「移至废纸篓」后，可以在左侧打开废纸篓并恢复条目。若保存时条目已被其他写入更新，编辑器会保留当前草稿，并由用户决定是否重新加载。
 - 「文件」菜单中的「导出资料库」将活动条目写入所选位置的 ZIP。包内 `entries/` 存放 Markdown 正文，`originals/` 存放原件，`manifest.json` 记录版本、事件日期、分类、标签、私密标记及文件对应关系。有私密条目时需确认后才会写出未加密的 ZIP。
 
+## 中文检索
+
+- 用资料库侧栏的搜索框或 `Ctrl+F` 搜索标题与正文。结果按标题命中、更新时间排序，带原文摘要，选择条目即可打开。可配合笔记与日记筛选，并在「筛选」中设置事件日期范围或精确标签。
+- 单字、双字和标点均按字面匹配，检索副本统一全角、半角与大小写。三个及以上字符的常规检索使用 SQLite FTS5 trigram，原始 Markdown 保留原样。 [SQLite FTS5 文档](https://sqlite.org/fts5.html#the_trigram_tokenizer)
+- 导入和保存后索引立即更新，废纸篓中的条目在恢复后重新可搜。可通过「文件」菜单里的「重建检索索引」从现有资料重新生成派生索引。旧版资料库首次启动时先在资料目录的 `backups/` 中保存 SQLite 副本，再升级到库版本 2。
+
 ## 桌面启动与打包
 
 Windows x64 构建环境需要 Node.js 22.12 或更新版本、64 位 Python 3.12、Rust 的 `x86_64-pc-windows-msvc` 工具链、MSVC C++ Build Tools 和 Windows SDK。开发机运行桌面窗口还需要 WebView2。
@@ -42,6 +48,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe smoke_test.py --packaged .\dist\zhiji-local-api\zhiji-local-api.exe
 .\.venv\Scripts\python.exe workspace_test.py
 .\.venv\Scripts\python.exe workspace_test.py .\dist\zhiji-local-api\zhiji-local-api.exe
+.\.venv\Scripts\python.exe search_test.py .\dist\zhiji-local-api\zhiji-local-api.exe --benchmark
 Pop-Location
 ```
 
@@ -50,6 +57,12 @@ Pop-Location
 后端仅监听动态分配的 `127.0.0.1` 端口。`GET /health` 需要 `Authorization: Bearer <令牌>`。父进程通过标准输入发送 `stop` 并换行来关闭后端。自检通过临时目录验证监听范围、令牌、版本和目录互斥、重启及进程退出。
 
 条目工作区自检使用临时资料库，覆盖初始数据库迁移和备份、并发保存冲突、原件写出后条目事务失败的重试、重复导入、废纸篓恢复、私密导出确认，以及导出包中的正文、元数据和原件校验和。
+
+检索自检使用临时库验证旧库升级、短词与长词的字面匹配、日期和标签筛选、分页、编辑与恢复的事务一致性，以及索引丢失后的重建。可选的一万条语料测试按 50 次首屏查询计算后端 P95。
+
+0.3.0 的本机 Windows 桌面测试使用一万条中英文混合语料，每种查询预热后测量 40 次，从输入计时到 30 条结果绘制。长词「离线检索」首屏 P95 为 259 ms，双字「周岚」为 264 ms。另用实际窗口验证了中文组字、组合筛选、分页和键盘打开条目、窄窗检索及草稿保护。
+
+NSIS 安装包通过了本机 D 盘临时目录的安装与卸载检查。包内后端通过了条目与检索自检，同一批语料的后端首屏 P95 分别为 30.5 ms 和 34.7 ms。
 
 0.2.1 在本机 Windows x64 的实际窗口中验证了首屏正文编辑、中文文字组合输入、长文滚动、键盘菜单和长列表浏览、窄窗口导航及属性栏、冲突时保留草稿，以及重启后自动打开最近更新的条目。回归测试覆盖中文和空格路径批量导入、去重、废纸篓恢复，以及私密导出的取消、确认和 ZIP 内容校验。NSIS 安装包通过了本机临时目录安装、启动、关闭后进程与端口回收、重启和卸载的检查。
 

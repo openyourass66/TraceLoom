@@ -10,6 +10,7 @@ import {
 } from 'vue'
 import MarkdownEditor from './MarkdownEditor.vue'
 import WorkspaceMenu from './WorkspaceMenu.vue'
+import { useEntrySearch } from './useEntrySearch'
 import {
   createEntry,
   exportEntries,
@@ -17,6 +18,7 @@ import {
   importEntries,
   isWorkspaceError,
   listEntries,
+  rebuildSearchIndex,
   restoreEntry,
   trashEntry,
   updateEntry,
@@ -24,6 +26,7 @@ import {
   type Entry,
   type EntryKind,
   type EntrySummary,
+  type EntrySearchResult,
   type EntryUpdateData,
   type EntryWriteData,
   type ExportOutcome,
@@ -110,6 +113,24 @@ const activeEntries = ref<EntrySummary[]>([])
 const trashedEntries = ref<EntrySummary[]>([])
 const listLoading = ref(false)
 const listError = ref('')
+const searchInput = ref<HTMLInputElement | null>(null)
+const searchFiltersOpen = ref(false)
+const rebuildingSearch = ref(false)
+const {
+  text: searchText,
+  tag: searchTag,
+  dateFrom: searchDateFrom,
+  dateTo: searchDateTo,
+  hasFilters: hasSearchFilters,
+  showing: showingSearch,
+  entries: searchResults,
+  nextOffset: searchNextOffset,
+  busy: searchBusy,
+  error: searchError,
+  firstPage: runSearch,
+  loadMore: loadMoreSearchResults,
+  resetFilters: resetSearchFilters,
+} = useEntrySearch(() => view.value === 'active', () => isReady.value, kindFilter)
 
 const selectedId = ref<string | null>(null)
 const draft = ref<Draft | null>(null)
@@ -162,7 +183,10 @@ let documentSequence = 0
 const visibleEntries = computed(() =>
   view.value === 'active' ? activeEntries.value : trashedEntries.value,
 )
-const filteredEntries = computed(() => {
+const filteredEntries = computed<Array<EntrySummary & Partial<Pick<EntrySearchResult, 'snippet'>>>>(() => {
+  if (showingSearch.value) {
+    return searchResults.value
+  }
   if (view.value === 'trash' || kindFilter.value === 'all') {
     return visibleEntries.value
   }
@@ -232,6 +256,7 @@ const fileCommands = computed(() => [
   { id: 'import', label: '导入文本…', disabled: !isReady.value || importBusy.value, separatorBefore: true },
   { id: 'export', label: '导出资料库…', disabled: !isReady.value || exportBusy.value },
   { id: 'trash', label: '移至废纸篓…', disabled: !canTrash.value, separatorBefore: true },
+  { id: 'rebuild-search', label: '重建检索索引', disabled: !isReady.value || rebuildingSearch.value, separatorBefore: true },
 ])
 
 const newEntryCommands = [
@@ -492,6 +517,9 @@ async function refreshLists(): Promise<void> {
   }
   listError.value = failed ? '条目列表暂时无法更新。' : ''
   listLoading.value = false
+  if (showingSearch.value) {
+  runSearch()
+  }
 }
 
 async function loadInitialLibrary(): Promise<void> {
@@ -650,6 +678,52 @@ function closeNavigation(): void {
   navigationButton.value?.focus()
 }
 
+async function focusSearch(): Promise<void> {
+  if (view.value !== 'active') {
+    await switchView('active')
+  }
+  if (compact.value) {
+    propertiesOpen.value = false
+    navigationOpen.value = true
+  }
+  await nextTick()
+  searchInput.value?.focus()
+  searchInput.value?.select()
+}
+
+function clearSearchText(): void {
+  searchText.value = ''
+  searchInput.value?.focus()
+}
+
+function handleSearchKeys(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) {
+    return
+  }
+  if (event.key === 'Escape' && (searchText.value || searchFiltersOpen.value)) {
+    event.preventDefault()
+    if (searchText.value) {
+      clearSearchText()
+    } else {
+      searchFiltersOpen.value = false
+    }
+  } else if (event.key === 'ArrowDown') {
+    const first = sidebar.value?.querySelector<HTMLButtonElement>('.entry-open:not(:disabled)')
+    if (first) {
+      event.preventDefault()
+      first.focus()
+    }
+  }
+}
+
+async function nextSearchPage(): Promise<void> {
+  const firstNew = searchResults.value.length
+  if (await loadMoreSearchResults()) {
+    await nextTick()
+    sidebar.value?.querySelectorAll<HTMLButtonElement>('.entry-open')[firstNew]?.focus()
+  }
+}
+
 function toggleNavigation(): void {
   if (navigationOpen.value) {
     closeNavigation()
@@ -727,6 +801,26 @@ function runFileCommand(command: string): void {
     case 'import': void handleImport(); break
     case 'export': void handleExport(); break
     case 'trash': void trashCurrent(); break
+    case 'rebuild-search': void rebuildSearch(); break
+  }
+}
+
+async function rebuildSearch(): Promise<void> {
+  if (!isReady.value || rebuildingSearch.value) {
+    return
+  }
+  rebuildingSearch.value = true
+  setFeedback('正在重建检索索引…')
+  try {
+    const { indexed } = await rebuildSearchIndex()
+    if (showingSearch.value) {
+      runSearch()
+    }
+    setFeedback(`检索索引已重建，共 ${indexed} 条条目。`, 'success')
+  } catch {
+    setFeedback('检索索引重建失败，请重试。', 'error')
+  } finally {
+    rebuildingSearch.value = false
   }
 }
 
@@ -1039,6 +1133,14 @@ function handleWindowKeydown(event: KeyboardEvent): void {
     return
   }
   switch (event.key.toLowerCase()) {
+    case 'f':
+      if (!event.shiftKey) {
+        event.preventDefault()
+        if (!event.repeat) {
+          void focusSearch()
+        }
+      }
+      break
     case 'n':
       event.preventDefault()
       if (!event.repeat) {
@@ -1299,6 +1401,36 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
+        <div v-if="view === 'active'" class="library-search">
+          <form class="search-box" role="search" aria-label="搜索资料库" @submit.prevent="runSearch()">
+            <span class="symbol search-icon" aria-hidden="true">&#xE721;</span>
+            <input
+              ref="searchInput"
+              v-model="searchText"
+              type="search"
+              maxlength="256"
+              autocomplete="off"
+              placeholder="搜索标题或正文"
+              aria-label="搜索标题或正文"
+              aria-keyshortcuts="Ctrl+F"
+              @keydown="handleSearchKeys"
+            />
+            <button v-if="searchText" type="button" class="search-clear" title="清除搜索词" aria-label="清除搜索词" @click="clearSearchText">
+              <span class="symbol" aria-hidden="true">&#xE711;</span>
+            </button>
+          </form>
+          <button
+            type="button"
+            class="command-button search-filter-toggle"
+            :class="{ 'search-filter-toggle--active': hasSearchFilters }"
+            :aria-expanded="searchFiltersOpen"
+            :aria-controls="searchFiltersOpen ? 'search-filters' : undefined"
+            @click="searchFiltersOpen = !searchFiltersOpen"
+          >
+            筛选
+          </button>
+        </div>
+
         <div v-if="view === 'active'" class="library-filters" role="group" aria-label="条目类型筛选">
           <button
             v-for="filter in kindFilters"
@@ -1311,8 +1443,26 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div class="library-rows" :aria-busy="listLoading">
-          <div v-if="listError" class="library-message" role="alert">
+        <div class="library-rows" :aria-busy="showingSearch ? searchBusy : listLoading">
+          <div v-if="view === 'active' && searchFiltersOpen" id="search-filters" class="search-filters">
+            <label for="search-date-from">事件日期起</label>
+            <input id="search-date-from" v-model="searchDateFrom" type="date" />
+            <label for="search-date-to">事件日期止</label>
+            <input id="search-date-to" v-model="searchDateTo" type="date" />
+            <label for="search-tag">标签</label>
+            <input id="search-tag" v-model="searchTag" type="text" maxlength="64" autocomplete="off" />
+            <button v-if="hasSearchFilters" type="button" class="command-button search-reset" @click="resetSearchFilters">清除筛选</button>
+          </div>
+          <template v-if="showingSearch">
+            <div v-if="searchError" class="library-message" role="alert">
+              <p>{{ searchError === 'date-range' ? '开始日期不能晚于结束日期。' : '检索失败，请重试。' }}</p>
+              <button v-if="searchError === 'query'" type="button" class="button" @click="searchNextOffset === null ? runSearch() : nextSearchPage()">重试</button>
+            </div>
+            <p v-else-if="!isReady" class="library-message">{{ message }}</p>
+            <p v-else-if="searchBusy && !filteredEntries.length" class="library-message" role="status">正在检索…</p>
+            <p v-else-if="!filteredEntries.length" class="library-message" role="status">没有找到条目。可换个关键词或调整筛选。</p>
+          </template>
+          <div v-else-if="listError" class="library-message" role="alert">
             <p>{{ listError }}</p>
             <button type="button" class="button" :disabled="!isReady || listLoading" @click="refreshLists">
               重试
@@ -1347,10 +1497,20 @@ onBeforeUnmount(() => {
                       <span class="visually-hidden">私密</span>
                     </span>
                   </span>
+                  <span v-if="entry.snippet" class="entry-snippet">{{ entry.snippet }}</span>
                 </span>
               </button>
             </li>
           </ul>
+          <button
+            v-if="showingSearch && searchNextOffset !== null && !searchError"
+            type="button"
+            class="command-button search-more"
+            :disabled="searchBusy"
+            @click="nextSearchPage"
+          >
+            {{ searchBusy ? '正在加载…' : '加载更多' }}
+          </button>
         </div>
 
         <footer class="library-footer">
@@ -1363,7 +1523,12 @@ onBeforeUnmount(() => {
             <span class="symbol" aria-hidden="true">&#xE74D;</span>
             废纸篓
           </button>
-          <span class="library-count">{{ filteredEntries.length }} 项</span>
+          <span v-if="showingSearch" class="library-count" role="status">
+            <template v-if="!searchBusy && !searchError && isReady">
+              {{ searchNextOffset === null ? `${filteredEntries.length} 项结果` : `已显示 ${filteredEntries.length} 项` }}
+            </template>
+          </span>
+          <span v-else class="library-count">{{ filteredEntries.length }} 项</span>
         </footer>
       </aside>
 

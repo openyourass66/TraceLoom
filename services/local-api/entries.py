@@ -18,7 +18,9 @@ from typing import Any, Iterator, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-DATA_VERSION = 1
+from search import rebuild_search_index, sync_search_entry
+
+DATA_VERSION = 2
 DATABASE_FILENAME = "zhiji.sqlite3"
 ORIGINALS_DIRNAME = "originals"
 STAGING_DIRNAME = "staging"
@@ -160,25 +162,32 @@ def open_workspace(data_dir: Path) -> Workspace:
 
 
 def _initialize_database(workspace: Workspace) -> None:
-    if not workspace.database_path.exists():
-        _create_database(workspace)
-        _enable_wal(workspace)
-        return
     try:
-        empty = workspace.database_path.stat().st_size == 0
+        existing = workspace.database_path.stat().st_size > 0
+    except FileNotFoundError:
+        existing = False
     except OSError:
         raise WorkspaceError("E_DB_UNREADABLE") from None
-    if empty:
-        _create_database(workspace)
-        _enable_wal(workspace)
-        return
-    version = _read_user_version(workspace.database_path)
-    if version not in (0, DATA_VERSION):
+    version = _read_user_version(workspace.database_path) if existing else 0
+    if version not in range(DATA_VERSION + 1):
         raise WorkspaceError("E_DB_VERSION_UNSUPPORTED")
-    if version < DATA_VERSION:
-        _upgrade_from_v0(workspace)
+    if existing:
+        if version == 0:
+            _ensure_no_business_tables(workspace)
+        else:
+            _verify_schema(workspace)
+        if version < DATA_VERSION:
+            _publish_migration_backup(workspace, version + 1)
+
     _enable_wal(workspace)
-    _verify_schema(workspace)
+    if version < DATA_VERSION:
+        with write_transaction(workspace) as connection:
+            if version == 0:
+                for statement in SCHEMA_V1:
+                    connection.execute(statement)
+            if version < 2:
+                rebuild_search_index(connection)
+            connection.execute(f"PRAGMA user_version = {DATA_VERSION}")
 
 
 def _read_user_version(database_path: Path) -> int:
@@ -198,43 +207,6 @@ def _read_user_version(database_path: Path) -> int:
         raise WorkspaceError("E_DB_UNREADABLE") from None
 
 
-def _create_database(workspace: Workspace) -> None:
-    connection = workspace.connect()
-    try:
-        connection.execute("PRAGMA journal_mode = WAL")
-        connection.execute("BEGIN IMMEDIATE")
-        try:
-            for statement in SCHEMA_V1:
-                connection.execute(statement)
-            connection.execute(f"PRAGMA user_version = {DATA_VERSION}")
-            connection.execute("COMMIT")
-        except BaseException:
-            with contextlib.suppress(sqlite3.Error):
-                connection.execute("ROLLBACK")
-            raise
-    finally:
-        connection.close()
-
-
-def _upgrade_from_v0(workspace: Workspace) -> None:
-    _ensure_no_business_tables(workspace)
-    _publish_v0_backup(workspace)
-    connection = workspace.connect()
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-        try:
-            for statement in SCHEMA_V1:
-                connection.execute(statement)
-            connection.execute(f"PRAGMA user_version = {DATA_VERSION}")
-            connection.execute("COMMIT")
-        except BaseException:
-            with contextlib.suppress(sqlite3.Error):
-                connection.execute("ROLLBACK")
-            raise
-    finally:
-        connection.close()
-
-
 def _ensure_no_business_tables(workspace: Workspace) -> None:
     connection = workspace.connect()
     try:
@@ -251,10 +223,10 @@ def _ensure_no_business_tables(workspace: Workspace) -> None:
         raise WorkspaceError("E_DB_VERSION_UNSUPPORTED")
 
 
-def _publish_v0_backup(workspace: Workspace) -> None:
+def _publish_migration_backup(workspace: Workspace, next_version: int) -> None:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    final_path = workspace.backups_dir / f"pre-v1-{stamp}.sqlite3"
-    temp_path = workspace.backups_dir / f".pre-v1-{stamp}.tmp"
+    final_path = workspace.backups_dir / f"pre-v{next_version}-{stamp}.sqlite3"
+    temp_path = workspace.backups_dir / f".pre-v{next_version}-{stamp}.tmp"
     try:
         source = workspace.connect()
         try:
@@ -489,6 +461,7 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL)",
                 (entry_id, *_payload_values(payload), now, now),
             )
+            sync_search_entry(connection, entry_id)
             row = connection.execute(
                 f"SELECT {ENTRY_COLUMNS} FROM entries WHERE id = ?", (entry_id,)
             ).fetchone()
@@ -512,6 +485,7 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
                 "WHERE id = ?",
                 (*_payload_values(payload), next_version, now, entry_id),
             )
+            sync_search_entry(connection, entry_id)
             row = connection.execute(
                 f"SELECT {ENTRY_COLUMNS} FROM entries WHERE id = ?", (entry_id,)
             ).fetchone()
@@ -533,6 +507,7 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
                 "version = version + 1 WHERE id = ?",
                 (now, now, entry_id),
             )
+            sync_search_entry(connection, entry_id)
             row = connection.execute(
                 f"SELECT {ENTRY_COLUMNS} FROM entries WHERE id = ?", (entry_id,)
             ).fetchone()
@@ -554,6 +529,7 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
                 "version = version + 1 WHERE id = ?",
                 (now, entry_id),
             )
+            sync_search_entry(connection, entry_id)
             row = connection.execute(
                 f"SELECT {ENTRY_COLUMNS} FROM entries WHERE id = ?", (entry_id,)
             ).fetchone()

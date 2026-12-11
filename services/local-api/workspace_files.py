@@ -16,6 +16,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from search import sync_search_entry
 
 from entries import (
     BODY_MAX_LENGTH,
@@ -257,6 +258,7 @@ def _import_one(workspace: Workspace, raw_path: str) -> dict[str, Any]:
                         now,
                     ),
                 )
+                sync_search_entry(connection, entry_id)
         except sqlite3.IntegrityError:
             try:
                 existing = _lookup_original(workspace, sha256)
