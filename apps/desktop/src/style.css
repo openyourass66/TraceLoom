@@ -873,6 +873,67 @@ button:disabled {
   color: #71491f;
 }
 
+.library-location {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(26rem, 32%);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.library-location__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.library-location--retry {
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.library-location--retry:hover {
+  color: var(--text);
+}
+
+.library-location--retry:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.switching-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgb(244 246 249 / 78%);
+  cursor: progress;
+  outline: none;
+}
+
+.switching-overlay__card {
+  margin: 0;
+  padding: 12px 18px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  box-shadow: 0 8px 20px rgb(29 44 63 / 14%);
+}
+
 .dialog-backdrop {
   position: fixed;
   inset: 0;
@@ -1034,6 +1095,16 @@ button:disabled {
   .statusbar {
     gap: 8px;
     padding-inline: 8px;
+  }
+
+  .library-location {
+    max-width: 22ch;
+  }
+}
+
+@media (max-width: 560px) {
+  .library-location {
+    display: none;
   }
 }
 

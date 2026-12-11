@@ -17,6 +17,7 @@ import WorkspaceMenu from './WorkspaceMenu.vue'
 import type { NamedEndpoint } from './relationships'
 import { useEntrySearch } from './useEntrySearch'
 import {
+  backupWorkspace,
   createEntry,
   createMemory,
   exportEntries,
@@ -27,12 +28,16 @@ import {
   listEntries,
   lockMemory,
   memoryNatureLabels,
+  openWorkspaceLibrary,
   rebuildSearchIndex,
   restoreEntry,
+  restoreWorkspaceBackup,
   trashEntry,
   updateEntry,
   updateMemory,
   workspaceErrorText,
+  workspaceLibraryPath,
+  type BackupOutcome,
   type Entry,
   type EntryKind,
   type EntrySummary,
@@ -169,8 +174,22 @@ const trashing = ref(false)
 const restoringId = ref<string | null>(null)
 const importBusy = ref(false)
 const exportBusy = ref(false)
+const backupBusy = ref(false)
+const restoreBackupBusy = ref(false)
+const libraryActionBusy = ref(false)
+const switchingMessage = ref('正在切换资料库…')
+const switchingOverlay = ref<HTMLElement | null>(null)
+const libraryPath = ref<string | null>(null)
+const libraryPathError = ref(false)
 const restoringImportId = ref<string | null>(null)
 const restoredImportIds = ref<string[]>([])
+const fileTransferBusy = computed(() =>
+  importBusy.value || exportBusy.value || backupBusy.value || restoreBackupBusy.value,
+)
+const libraryWriteBusy = computed(() =>
+  saving.value || memoryBusy.value || trashing.value || Boolean(restoringId.value) ||
+  Boolean(restoringImportId.value) || rebuildingSearch.value,
+)
 
 const feedback = ref<Feedback | null>(null)
 const titleInput = ref<HTMLInputElement | null>(null)
@@ -201,6 +220,7 @@ let timer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
 let entryRequest = 0
 let listRequest = 0
+let libraryPathRequest = 0
 let documentSequence = 0
 
 const visibleEntries = computed(() =>
@@ -224,6 +244,16 @@ const kindFilters = [
 ] as const
 
 const hasConflict = computed(() => conflictMessage.value !== '')
+
+const libraryName = computed(() => {
+  const path = libraryPath.value
+  if (!path) {
+    return ''
+  }
+  const trimmed = path.replace(/[\\/]+$/, '')
+  const index = Math.max(trimmed.lastIndexOf('\\'), trimmed.lastIndexOf('/'))
+  return trimmed.slice(index + 1) || trimmed
+})
 
 const isDirty = computed(() => {
   if (!draft.value) {
@@ -279,8 +309,11 @@ const canRestoreSelected = computed(
 
 const fileCommands = computed(() => [
   { id: 'save', label: '保存', shortcut: 'Ctrl+S', disabled: !canSave.value },
-  { id: 'import', label: '导入文本…', disabled: !isReady.value || importBusy.value, separatorBefore: true },
-  { id: 'export', label: '导出资料库…', disabled: !isReady.value || exportBusy.value },
+  { id: 'import', label: '导入文本…', disabled: !isReady.value || fileTransferBusy.value, separatorBefore: true },
+  { id: 'export', label: '导出资料库…', disabled: !isReady.value || fileTransferBusy.value },
+  { id: 'backup', label: '完整备份…', disabled: !isReady.value || fileTransferBusy.value },
+  { id: 'restore-backup', label: '从备份恢复…', disabled: !isReady.value || fileTransferBusy.value },
+  { id: 'open-library', label: '打开资料库…', disabled: libraryActionBusy.value || fileTransferBusy.value || libraryWriteBusy.value, separatorBefore: true },
   { id: 'trash', label: '移至废纸篓…', disabled: !canTrash.value, separatorBefore: true },
   ...(draft.value?.kind === 'memory' ? [{
     id: 'forget-memory', label: '遗忘记忆…', disabled: !canTrash.value || memoryBusy.value,
@@ -310,11 +343,11 @@ async function pollStatus(): Promise<void> {
 
   try {
     const next = await invoke<unknown>('backend_status')
-    if (!disposed && isBackendStatus(next)) {
+    if (!disposed && !libraryActionBusy.value && isBackendStatus(next)) {
       status.value = next
     }
   } catch {
-    if (!disposed) {
+    if (!disposed && !libraryActionBusy.value) {
       status.value = 'failed'
     }
   } finally {
@@ -863,6 +896,9 @@ function runFileCommand(command: string): void {
     case 'save': void saveDraft(); break
     case 'import': void handleImport(); break
     case 'export': void handleExport(); break
+    case 'backup': void handleBackup(); break
+    case 'restore-backup': void handleRestoreBackup(); break
+    case 'open-library': void handleOpenLibrary(); break
     case 'trash': void trashCurrent(); break
     case 'forget-memory': if (draft.value) void forgetSelectedMemory(draft.value); break
     case 'rebuild-search': void rebuildSearch(); break
@@ -1301,6 +1337,9 @@ function handleWindowKeydown(event: KeyboardEvent): void {
   if (event.defaultPrevented || event.isComposing || document.querySelector('dialog[open]')) {
     return
   }
+  if (libraryActionBusy.value || backupBusy.value) {
+    return
+  }
   if (event.key === 'Escape') {
     if (importDialogOpen.value) {
       event.preventDefault()
@@ -1493,9 +1532,198 @@ async function handleExport(): Promise<void> {
   }
 }
 
+async function loadLibraryPath(): Promise<void> {
+  if (!isReady.value) {
+    return
+  }
+  const request = ++libraryPathRequest
+  try {
+    const path = await workspaceLibraryPath()
+    if (request !== libraryPathRequest) {
+      return
+    }
+    if (path) {
+      libraryPath.value = path
+      libraryPathError.value = false
+    } else {
+      libraryPathError.value = true
+    }
+  } catch {
+    if (request === libraryPathRequest) {
+      libraryPathError.value = true
+    }
+  }
+}
+
+function resetLibraryState(): void {
+  listRequest += 1
+  listLoading.value = false
+  listError.value = ''
+  activeEntries.value = []
+  trashedEntries.value = []
+  clearEditor()
+  view.value = 'active'
+  kindFilter.value = 'all'
+  searchText.value = ''
+  resetSearchFilters()
+  runSearch()
+  searchFiltersOpen.value = false
+  navigationOpen.value = false
+  propertiesOpen.value = false
+  historyTarget.value = null
+  relationshipTarget.value = null
+  timelineOpen.value = false
+  importDialogOpen.value = false
+  importResults.value = null
+  restoredImportIds.value = []
+  restoringImportId.value = null
+}
+
+async function switchLibrary(restored: boolean): Promise<void> {
+  if (libraryActionBusy.value || libraryWriteBusy.value || (!restored && fileTransferBusy.value)) {
+    return
+  }
+  if (!(await confirmDiscardIfNeeded(restored ? '打开恢复的资料库' : '打开其他资料库'))) {
+    return
+  }
+
+  libraryActionBusy.value = true
+  switchingMessage.value = restored ? '正在打开恢复的资料库…' : '正在切换资料库…'
+  void nextTick(() => switchingOverlay.value?.focus())
+  try {
+    const result = await openWorkspaceLibrary(restored)
+    if (result === null) {
+      setFeedback('已取消打开资料库。')
+      return
+    }
+    if (result.path === libraryPath.value && isReady.value) {
+      setFeedback('当前资料库已打开。')
+      return
+    }
+    libraryPathRequest += 1
+    libraryPath.value = result.path
+    libraryPathError.value = false
+    resetLibraryState()
+    status.value = 'ready'
+    await loadInitialLibrary()
+    setFeedback(`已切换到资料库：${result.path}`, 'success')
+  } catch {
+    setFeedback('打开资料库失败，当前资料库保持不变。', 'error')
+  } finally {
+    libraryActionBusy.value = false
+  }
+}
+
+function confirmPrivateBackup(): Promise<boolean> {
+  return askConfirmation(
+    '确认备份私密内容',
+    '资料库中包含私密内容，完整备份文件未经加密。继续后请再次选择保存位置。',
+    '继续备份',
+  )
+}
+
+function describeBackup(result: BackupOutcome, action: '备份' | '恢复'): string {
+  const counts = `${result.entries} 条条目，${result.originals} 个原件`
+  if (action === '恢复') {
+    return `已从备份恢复 ${counts} 到：${result.path}。原资料库仍然保留。`
+  }
+  return `已创建完整备份（${counts}）：${result.path}`
+}
+
+async function handleBackup(): Promise<void> {
+  if (!isReady.value || fileTransferBusy.value || libraryActionBusy.value) {
+    return
+  }
+
+  backupBusy.value = true
+  setFeedback('正在创建完整备份…')
+  try {
+    const result = await backupWorkspace(false)
+    if (result === null) {
+      setFeedback('已取消备份。')
+      return
+    }
+    setFeedback(describeBackup(result, '备份'), 'success')
+  } catch (error) {
+    if (!isWorkspaceError(error, 'PRIVATE_CONFIRMATION_REQUIRED')) {
+      setFeedback(backupError(error), 'error')
+      return
+    }
+    if (!(await confirmPrivateBackup())) {
+      setFeedback('已取消备份。')
+      return
+    }
+    setFeedback('正在创建完整备份（含私密内容），请再次选择保存位置…')
+    try {
+      const result = await backupWorkspace(true)
+      if (result === null) {
+        setFeedback('已取消备份。')
+        return
+      }
+      setFeedback(describeBackup(result, '备份'), 'success')
+    } catch (retryError) {
+      setFeedback(backupError(retryError), 'error')
+    }
+  } finally {
+    backupBusy.value = false
+  }
+}
+
+function backupError(error: unknown): string {
+  if (isWorkspaceError(error, 'BACKUP_PATH_INVALID')) {
+    return '请选择当前资料库目录以外的 ZIP 保存位置。'
+  }
+  if (isWorkspaceError(error, 'BACKUP_ORIGINAL_UNAVAILABLE')) {
+    return '备份失败。资料库中的原件缺失或校验失败。'
+  }
+  return '完整备份失败，请检查保存位置后重试。'
+}
+
+async function handleRestoreBackup(): Promise<void> {
+  if (!isReady.value || fileTransferBusy.value || libraryActionBusy.value) {
+    return
+  }
+
+  restoreBackupBusy.value = true
+  setFeedback('正在从备份恢复…')
+  try {
+    const result = await restoreWorkspaceBackup()
+    if (result === null) {
+      setFeedback('已取消恢复。')
+      return
+    }
+    setFeedback(describeBackup(result, '恢复'), 'success')
+    const openRestored = await askConfirmation(
+      '恢复完成',
+      `备份已恢复到：${result.path}\n\n原资料库仍然保留。选择「打开恢复的资料库」将切换到新资料库，未保存的修改会按提示处理；选择「取消」则留在当前资料库。`,
+      '打开恢复的资料库',
+    )
+    if (openRestored) {
+      await switchLibrary(true)
+    }
+  } catch (error) {
+    const message = isWorkspaceError(error, 'RESTORE_UNSUPPORTED_VERSION')
+      ? '当前版本无法打开此备份。'
+      : isWorkspaceError(error, 'RESTORE_INVALID')
+        ? '备份校验失败，或选择的恢复位置不可用。'
+        : '从备份恢复失败，请检查恢复位置和磁盘空间。'
+    setFeedback(message, 'error')
+  } finally {
+    restoreBackupBusy.value = false
+  }
+}
+
+async function handleOpenLibrary(): Promise<void> {
+  await switchLibrary(false)
+}
+
 watch(status, (next) => {
   if (next === 'ready') {
+    if (libraryActionBusy.value) {
+      return
+    }
     void loadInitialLibrary()
+    void loadLibraryPath()
   }
 })
 
@@ -1528,7 +1756,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app-shell">
-    <header class="commandbar" aria-label="工作区命令">
+    <header class="commandbar" aria-label="工作区命令" :inert="libraryActionBusy || backupBusy">
       <button
         ref="navigationButton"
         type="button"
@@ -1546,7 +1774,7 @@ onBeforeUnmount(() => {
       <WorkspaceMenu label="新建" :items="newEntryCommands" @select="runNewCommand" />
     </header>
 
-    <div class="workspace">
+    <div class="workspace" :inert="libraryActionBusy || backupBusy">
       <button
         v-if="compact && navigationOpen"
         class="navigation-scrim"
@@ -1934,11 +2162,29 @@ onBeforeUnmount(() => {
       @open-entry="openTimelineEntry"
     />
 
-    <footer class="statusbar" aria-label="工作区状态">
+    <footer class="statusbar" aria-label="工作区状态" :inert="libraryActionBusy">
       <span class="service-status" :title="guidance || message">
         <span class="status-dot" :class="'status-dot--' + status" aria-hidden="true"></span>
         <span role="status">{{ message }}</span>
       </span>
+      <span
+        v-if="libraryPath && !libraryPathError"
+        class="library-location"
+        :title="`当前资料库：${libraryPath}`"
+      >
+        <span class="symbol" aria-hidden="true">&#xE8B7;</span>
+        <span class="visually-hidden">当前资料库：</span>
+        <span class="library-location__name">{{ libraryName }}</span>
+      </span>
+      <button
+        v-else-if="libraryPathError && isReady"
+        type="button"
+        class="library-location library-location--retry"
+        title="无法获取当前资料库路径，点击重试"
+        @click="loadLibraryPath"
+      >
+        资料库路径不可用，重试
+      </button>
       <span
         class="status-feedback"
         :class="{ 'status-feedback--error': feedback?.tone === 'error' }"
@@ -1972,6 +2218,7 @@ onBeforeUnmount(() => {
     <div
       v-if="importDialogOpen && importResults"
       class="dialog-backdrop"
+      :inert="libraryActionBusy"
       @click.self="closeImportDialog"
     >
       <div
@@ -2049,6 +2296,17 @@ onBeforeUnmount(() => {
           </ul>
         </div>
       </div>
+    </div>
+
+    <div
+      v-if="libraryActionBusy"
+      ref="switchingOverlay"
+      class="switching-overlay"
+      role="status"
+      aria-live="polite"
+      tabindex="-1"
+    >
+      <p class="switching-overlay__card">{{ switchingMessage }}</p>
     </div>
   </div>
 </template>

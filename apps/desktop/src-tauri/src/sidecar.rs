@@ -16,6 +16,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const BACKEND_UNAVAILABLE: &str = "BACKEND_UNAVAILABLE";
 const REQUEST_FAILED: &str = "REQUEST_FAILED";
 const VALIDATION_FAILED: &str = "VALIDATION_FAILED";
@@ -162,6 +163,21 @@ impl Sidecar {
         session.request(Method::POST, "/exports", Some(&body))
     }
 
+    pub fn create_backup(&self, path: PathBuf, include_private: bool) -> Result<Value, String> {
+        let path = validated_path(path)?;
+        let body = json!({ "path": path, "include_private": include_private });
+        let session = self.session()?;
+        session.request_long(Method::POST, "/backups/create", Some(&body))
+    }
+
+    pub fn restore_backup(&self, path: PathBuf, parent: PathBuf) -> Result<Value, String> {
+        let path = validated_path(path)?;
+        let parent = validated_path(parent)?;
+        let body = json!({ "path": path, "parent": parent });
+        let session = self.session()?;
+        session.request_long(Method::POST, "/backups/restore", Some(&body))
+    }
+
     pub fn search(&self, data: &Value) -> Result<Value, String> {
         let session = self.session()?;
         session.request(Method::POST, "/search", Some(data))
@@ -206,10 +222,34 @@ impl Sidecar {
 
 impl Session {
     fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        self.send(method, path, body, Some(REQUEST_TIMEOUT))
+    }
+
+    /// Backups and restores may legitimately run for a long time. Only the
+    /// connection phase is bounded; ordinary requests keep their total timeout.
+    fn request_long(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, String> {
+        self.send(method, path, body, None)
+    }
+
+    fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        timeout: Option<Duration>,
+    ) -> Result<Value, String> {
         let mut request = self
             .client
             .request(method, format!("http://127.0.0.1:{}{}", self.port, path))
             .bearer_auth(&self.token);
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
         if let Some(body) = body {
             let bytes = serde_json::to_vec(body).map_err(|_| REQUEST_FAILED.to_string())?;
             request = request
@@ -435,7 +475,8 @@ fn supervise(
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(REQUEST_TIMEOUT)
+        .timeout(None::<Duration>)
+        .connect_timeout(CONNECT_TIMEOUT)
         .build()
         .map_err(|_| ())?;
     verify_health(&client, port, &token)?;

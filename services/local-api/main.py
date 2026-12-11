@@ -26,6 +26,7 @@ from memories import create_memory_router
 from relationships import create_relationship_router
 from search import create_search_router
 from timeline import create_timeline_router
+from workspace_backup import create_workspace_backup_router
 from workspace_files import create_workspace_files_router
 
 TOKEN_HEX_LENGTH = 64
@@ -143,6 +144,7 @@ def create_app(token: bytes, workspace: Workspace) -> FastAPI:
     app.include_router(create_relationship_router(workspace))
     app.include_router(create_timeline_router(workspace))
     app.include_router(create_workspace_files_router(workspace))
+    app.include_router(create_workspace_backup_router(workspace))
     app.include_router(create_search_router(workspace))
     return app
 

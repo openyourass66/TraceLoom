@@ -171,6 +171,16 @@ export interface ExportOutcome {
   relations: number
 }
 
+export interface BackupOutcome {
+  path: string
+  entries: number
+  originals: number
+}
+
+export interface OpenLibraryOutcome {
+  path: string
+}
+
 export function listEntries(deleted: boolean): Promise<EntrySummary[]> {
   return invoke<EntrySummary[]>('workspace_entries', { deleted })
 }
@@ -232,6 +242,30 @@ export function exportEntries(
   return invoke<ExportOutcome | null>('workspace_export', {
     include_private: includePrivate,
   })
+}
+
+export function backupWorkspace(
+  includePrivate: boolean,
+): Promise<BackupOutcome | null> {
+  return invoke<BackupOutcome | null>('workspace_backup', {
+    include_private: includePrivate,
+  })
+}
+
+export function restoreWorkspaceBackup(): Promise<BackupOutcome | null> {
+  return invoke<BackupOutcome | null>('workspace_restore_backup', {})
+}
+
+export function openWorkspaceLibrary(
+  restored: boolean,
+): Promise<OpenLibraryOutcome | null> {
+  return invoke<OpenLibraryOutcome | null>('workspace_open_library', {
+    restored,
+  })
+}
+
+export function workspaceLibraryPath(): Promise<string | null> {
+  return invoke<string | null>('workspace_library_path', {})
 }
 
 export function workspaceErrorText(error: unknown): string {
