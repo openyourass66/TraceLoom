@@ -13,14 +13,12 @@ import {
 
 const props = defineProps<{
   modelValue: string
-  documentKey?: string
+  mode: 'source' | 'preview'
 }>()
 
 const emit = defineEmits<{
   'update:modelValue': [value: string]
 }>()
-
-type EditorMode = 'source' | 'preview'
 
 const md = new MarkdownIt({
   html: false,
@@ -37,33 +35,24 @@ md.renderer.rules.image = (tokens, idx) => {
 md.renderer.rules.link_open = () => ''
 md.renderer.rules.link_close = () => ''
 
-const mode = ref<EditorMode>('source')
 const editorHost = ref<HTMLDivElement | null>(null)
 let view: EditorView | null = null
 let applyingExternal = false
 
 const previewHtml = computed(() => md.render(props.modelValue))
 
-function showSource(): void {
-  mode.value = 'source'
-  void nextTick(() => view?.requestMeasure())
+function focus(): void {
+  view?.focus()
 }
 
-function showPreview(): void {
-  mode.value = 'preview'
-}
+defineExpose({ focus })
 
 watch(
-  () => props.documentKey,
-  () => {
-    mode.value = 'source'
-    if (!view) {
-      return
+  () => props.mode,
+  (mode) => {
+    if (mode === 'source') {
+      void nextTick(() => view?.requestMeasure())
     }
-    view.dispatch({
-      selection: { anchor: 0 },
-      scrollIntoView: true,
-    })
   },
 )
 
@@ -103,6 +92,7 @@ onMounted(() => {
   view = new EditorView({
     doc: props.modelValue,
     extensions: [
+      EditorView.cspNonce.of(document.querySelector<HTMLStyleElement>('#editor-style-nonce')?.nonce ?? ''),
       minimalSetup,
       markdown(),
       EditorView.lineWrapping,
@@ -133,43 +123,10 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="markdown-editor">
-    <div class="markdown-editor__toolbar">
-      <div
-        class="markdown-editor__modes"
-        role="group"
-        aria-label="正文显示方式"
-      >
-        <button
-          type="button"
-          class="markdown-editor__mode"
-          :aria-pressed="mode === 'source'"
-          @click="showSource"
-        >
-          源码
-        </button>
-        <button
-          type="button"
-          class="markdown-editor__mode"
-          :aria-pressed="mode === 'preview'"
-          @click="showPreview"
-        >
-          预览
-        </button>
-      </div>
-    </div>
-
-    <div v-show="mode === 'source'" class="markdown-editor__source">
-      <div ref="editorHost" class="markdown-editor__host"></div>
-    </div>
-
-    <div
-      v-if="mode === 'preview'"
-      class="markdown-editor__preview"
-      role="region"
-      aria-label="Markdown 预览"
-    >
+    <div v-show="mode === 'source'" ref="editorHost" class="markdown-source"></div>
+    <div v-if="mode === 'preview'" class="markdown-preview" role="region" aria-label="Markdown 预览">
       <div v-if="previewHtml" class="md-preview" v-html="previewHtml"></div>
-      <p v-else class="markdown-editor__empty">正文为空。</p>
+      <p v-else class="empty-preview">正文为空</p>
     </div>
   </div>
 </template>

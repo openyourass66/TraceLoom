@@ -9,6 +9,7 @@ import {
   watch,
 } from 'vue'
 import MarkdownEditor from './MarkdownEditor.vue'
+import WorkspaceMenu from './WorkspaceMenu.vue'
 import {
   createEntry,
   exportEntries,
@@ -104,6 +105,7 @@ const guidance = computed(() =>
 const isReady = computed(() => status.value === 'ready')
 
 const view = ref<ViewMode>('active')
+const kindFilter = ref<EntryKind | 'all'>('all')
 const activeEntries = ref<EntrySummary[]>([])
 const trashedEntries = ref<EntrySummary[]>([])
 const listLoading = ref(false)
@@ -128,7 +130,19 @@ const restoredImportIds = ref<string[]>([])
 
 const feedback = ref<Feedback | null>(null)
 const titleInput = ref<HTMLInputElement | null>(null)
-const importButton = ref<HTMLButtonElement | null>(null)
+const bodyEditor = ref<InstanceType<typeof MarkdownEditor> | null>(null)
+const compactQuery = window.matchMedia('(max-width: 700px)')
+const compact = ref(compactQuery.matches)
+const navigationOpen = ref(false)
+const navigationButton = ref<HTMLButtonElement | null>(null)
+const sidebar = ref<HTMLElement | null>(null)
+const documentScroll = ref<HTMLElement | null>(null)
+const editorMode = ref<'source' | 'preview'>('source')
+const propertiesOpen = ref(false)
+const propertiesButton = ref<HTMLButtonElement | null>(null)
+const kindInput = ref<HTMLSelectElement | null>(null)
+const dateInput = ref<HTMLInputElement | null>(null)
+const trashTitle = ref<HTMLElement | null>(null)
 const importDialogOpen = ref(false)
 const importResults = ref<ImportOutcome[] | null>(null)
 const importDialogResults = computed(() => importResults.value ?? [])
@@ -148,6 +162,18 @@ let documentSequence = 0
 const visibleEntries = computed(() =>
   view.value === 'active' ? activeEntries.value : trashedEntries.value,
 )
+const filteredEntries = computed(() => {
+  if (view.value === 'trash' || kindFilter.value === 'all') {
+    return visibleEntries.value
+  }
+  return activeEntries.value.filter((entry) => entry.kind === kindFilter.value)
+})
+
+const kindFilters = [
+  { id: 'all', label: '全部' },
+  { id: 'note', label: '笔记' },
+  { id: 'journal', label: '日记' },
+] as const
 
 const hasConflict = computed(() => conflictMessage.value !== '')
 
@@ -171,7 +197,7 @@ const saveStateText = computed(() => {
   if (isDirty.value) {
     return '未保存'
   }
-  return draft.value.id ? '已保存' : '未填写'
+  return draft.value.id ? '已保存' : ''
 })
 
 const canSave = computed(
@@ -189,7 +215,8 @@ const canTrash = computed(
     draft.value?.version !== null &&
     isReady.value &&
     !saving.value &&
-    !trashing.value,
+    !trashing.value &&
+    !hasConflict.value,
 )
 
 const canRestoreSelected = computed(
@@ -199,6 +226,18 @@ const canRestoreSelected = computed(
     !saving.value &&
     !restoringId.value,
 )
+
+const fileCommands = computed(() => [
+  { id: 'save', label: '保存', shortcut: 'Ctrl+S', disabled: !canSave.value },
+  { id: 'import', label: '导入文本…', disabled: !isReady.value || importBusy.value, separatorBefore: true },
+  { id: 'export', label: '导出资料库…', disabled: !isReady.value || exportBusy.value },
+  { id: 'trash', label: '移至废纸篓…', disabled: !canTrash.value, separatorBefore: true },
+])
+
+const newEntryCommands = [
+  { id: 'note', label: '新建笔记', shortcut: 'Ctrl+N' },
+  { id: 'journal', label: '新建日记', shortcut: 'Ctrl+Shift+N' },
+]
 
 function isBackendStatus(value: unknown): value is BackendStatus {
   return (
@@ -249,22 +288,6 @@ function formatLocalDate(value: string): string {
   const month = String(parsed.getMonth() + 1).padStart(2, '0')
   const day = String(parsed.getDate()).padStart(2, '0')
   return `${year}-${month}-${day}`
-}
-
-function entryMeta(entry: EntrySummary): string {
-  const parts = [entry.kind === 'journal' ? '日记' : '笔记']
-  if (entry.event_date) {
-    parts.push(entry.event_date)
-  } else {
-    const created = formatLocalDate(entry.created_at)
-    if (created) {
-      parts.push(`创建于 ${created}`)
-    }
-  }
-  if (entry.private) {
-    parts.push('私密')
-  }
-  return parts.join(' · ')
 }
 
 function emptyDraft(kind: EntryKind): Draft {
@@ -438,6 +461,7 @@ function clearEditor(): void {
   conflictMessage.value = ''
   editorError.value = ''
   editorDocumentKey.value = ''
+  propertiesOpen.value = false
 }
 
 async function refreshLists(): Promise<void> {
@@ -468,6 +492,14 @@ async function refreshLists(): Promise<void> {
   }
   listError.value = failed ? '条目列表暂时无法更新。' : ''
   listLoading.value = false
+}
+
+async function loadInitialLibrary(): Promise<void> {
+  await refreshLists()
+  const first = activeEntries.value[0]
+  if (first && view.value === 'active' && !draft.value && !selectedId.value) {
+    await openActiveEntry(first.id)
+  }
 }
 
 async function openActiveEntry(id: string): Promise<void> {
@@ -544,11 +576,16 @@ function startNewDraft(kind: EntryKind): void {
   void nextTick(() => titleInput.value?.focus())
 }
 
-async function requestNewEntry(): Promise<void> {
-  if (!(await confirmDiscardIfNeeded('新建条目'))) {
+async function requestNewEntry(kind: EntryKind): Promise<void> {
+  const label = kind === 'journal' ? '新建日记' : '新建笔记'
+  if (!(await confirmDiscardIfNeeded(label))) {
     return
   }
-  startNewDraft('note')
+  navigationOpen.value = false
+  if (kindFilter.value !== 'all' && kindFilter.value !== kind) {
+    kindFilter.value = kind
+  }
+  startNewDraft(kind)
 }
 
 async function switchView(next: ViewMode): Promise<void> {
@@ -560,6 +597,7 @@ async function switchView(next: ViewMode): Promise<void> {
   }
   view.value = next
   clearEditor()
+  void nextTick(() => sidebar.value?.querySelector<HTMLButtonElement>('.library-heading button')?.focus())
   if (next === 'trash' && isReady.value) {
     void refreshLists()
   }
@@ -570,12 +608,20 @@ async function selectEntry(entry: EntrySummary): Promise<void> {
     return
   }
   if (draft.value?.id === entry.id) {
+    if (compact.value) {
+      navigationOpen.value = false
+      void nextTick(() => titleInput.value?.focus())
+    }
     return
   }
   if (!(await confirmDiscardIfNeeded('打开其他条目'))) {
     return
   }
-  void openActiveEntry(entry.id)
+  navigationOpen.value = false
+  await openActiveEntry(entry.id)
+  if (compact.value) {
+    titleInput.value?.focus()
+  }
 }
 
 async function selectTrashedEntry(entry: EntrySummary): Promise<void> {
@@ -583,12 +629,116 @@ async function selectTrashedEntry(entry: EntrySummary): Promise<void> {
     return
   }
   if (trashedEntry.value?.id === entry.id) {
+    if (compact.value) {
+      navigationOpen.value = false
+      void nextTick(() => trashTitle.value?.focus())
+    }
     return
   }
   if (!(await confirmDiscardIfNeeded('查看其他废纸篓条目'))) {
     return
   }
-  void openTrashedEntry(entry.id)
+  navigationOpen.value = false
+  await openTrashedEntry(entry.id)
+  if (compact.value) {
+    trashTitle.value?.focus()
+  }
+}
+
+function closeNavigation(): void {
+  navigationOpen.value = false
+  navigationButton.value?.focus()
+}
+
+function toggleNavigation(): void {
+  if (navigationOpen.value) {
+    closeNavigation()
+    return
+  }
+  propertiesOpen.value = false
+  navigationOpen.value = true
+  void nextTick(() => {
+    const target =
+      sidebar.value?.querySelector<HTMLElement>('[aria-current="true"]') ??
+      sidebar.value?.querySelector<HTMLElement>('.entry-open:not(:disabled)') ??
+      sidebar.value?.querySelector<HTMLElement>('.library-heading button')
+    target?.focus()
+  })
+}
+
+function handleLibraryKeys(event: KeyboardEvent): void {
+  if (!(event.target instanceof HTMLButtonElement) || !event.target.matches('.entry-open')) {
+    return
+  }
+  if (event.key === 'Enter' && !event.isComposing) {
+    event.preventDefault()
+    if (!event.repeat) {
+      event.target.click()
+    }
+    return
+  }
+  const rows = Array.from(sidebar.value?.querySelectorAll<HTMLButtonElement>('.entry-open:not(:disabled)') ?? [])
+  const index = rows.indexOf(event.target)
+  if (index < 0) {
+    return
+  }
+  const target = {
+    ArrowUp: rows[index - 1],
+    ArrowDown: rows[index + 1],
+    Home: rows[0],
+    End: rows[rows.length - 1],
+  }[event.key]
+  if (target) {
+    event.preventDefault()
+    target.focus()
+  }
+}
+
+function openProperties(focusDate = false): void {
+  propertiesOpen.value = true
+  void nextTick(() => (focusDate ? dateInput.value : kindInput.value)?.focus())
+}
+
+function closeProperties(): void {
+  propertiesOpen.value = false
+  propertiesButton.value?.focus()
+}
+
+function toggleProperties(): void {
+  if (propertiesOpen.value) {
+    closeProperties()
+  } else {
+    openProperties()
+  }
+}
+
+function focusBodyFromTitle(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) {
+    return
+  }
+  event.preventDefault()
+  editorMode.value = 'source'
+  void nextTick(() => bodyEditor.value?.focus())
+}
+
+function runFileCommand(command: string): void {
+  switch (command) {
+    case 'save': void saveDraft(); break
+    case 'import': void handleImport(); break
+    case 'export': void handleExport(); break
+    case 'trash': void trashCurrent(); break
+  }
+}
+
+function runNewCommand(command: string): void {
+  if (command === 'note' || command === 'journal') {
+    void requestNewEntry(command)
+  }
+}
+
+function updateCompactMode(event: MediaQueryListEvent): void {
+  compact.value = event.matches
+  navigationOpen.value = false
 }
 
 function handleKindChange(): void {
@@ -836,7 +986,7 @@ function closeImportDialog(): void {
     if (lastFocus?.isConnected) {
       lastFocus.focus()
     } else {
-      importButton.value?.focus()
+      document.querySelector<HTMLButtonElement>('.commandbar [aria-haspopup="menu"]')?.focus()
     }
   })
 }
@@ -869,8 +1019,40 @@ function trapDialogFocus(event: KeyboardEvent): void {
 }
 
 function handleWindowKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && importDialogOpen.value) {
-    closeImportDialog()
+  if (event.defaultPrevented || event.isComposing || confirmDialog.value?.open) {
+    return
+  }
+  if (event.key === 'Escape') {
+    if (importDialogOpen.value) {
+      event.preventDefault()
+      closeImportDialog()
+    } else if (navigationOpen.value) {
+      event.preventDefault()
+      closeNavigation()
+    } else if (propertiesOpen.value) {
+      event.preventDefault()
+      closeProperties()
+    }
+    return
+  }
+  if (importDialogOpen.value || !event.ctrlKey || event.altKey || event.metaKey) {
+    return
+  }
+  switch (event.key.toLowerCase()) {
+    case 'n':
+      event.preventDefault()
+      if (!event.repeat) {
+        void requestNewEntry(event.shiftKey ? 'journal' : 'note')
+      }
+      break
+    case 's':
+      if (!event.shiftKey) {
+        event.preventDefault()
+        if (!event.repeat && !navigationOpen.value) {
+          void saveDraft()
+        }
+      }
+      break
   }
 }
 
@@ -918,6 +1100,8 @@ async function handleOpenImportedEntry(result: ImportOutcome): Promise<void> {
   closeImportDialog()
   cancelEntryLoad()
   view.value = 'active'
+  kindFilter.value = 'all'
+  navigationOpen.value = false
   void openActiveEntry(result.id)
 }
 
@@ -1024,18 +1208,30 @@ async function handleExport(): Promise<void> {
 
 watch(status, (next) => {
   if (next === 'ready') {
-    void refreshLists()
+    void loadInitialLibrary()
   }
+})
+
+watch(editorDocumentKey, () => {
+  editorMode.value = 'source'
+  propertiesOpen.value = false
+  void nextTick(() => {
+    if (documentScroll.value) {
+      documentScroll.value.scrollTop = 0
+    }
+  })
 })
 
 onMounted(() => {
   window.addEventListener('keydown', handleWindowKeydown)
+  compactQuery.addEventListener('change', updateCompactMode)
   void pollStatus()
 })
 
 onBeforeUnmount(() => {
   disposed = true
   window.removeEventListener('keydown', handleWindowKeydown)
+  compactQuery.removeEventListener('change', updateCompactMode)
   if (timer !== undefined) {
     clearTimeout(timer)
     timer = undefined
@@ -1045,450 +1241,306 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app-shell">
-    <header class="topbar">
-      <div class="topbar__identity">
-        <h1 class="brand">知迹</h1>
-        <div
-          class="app-status"
-          role="status"
-          aria-live="polite"
-          aria-atomic="true"
-          :title="guidance || message"
-        >
-          <span
-            class="app-status__dot"
-            :class="`app-status__dot--${status}`"
-            aria-hidden="true"
-          ></span>
-          <span class="app-status__text">{{ message }}</span>
-        </div>
-      </div>
-
-      <div class="topbar__actions">
-        <button
-          ref="importButton"
-          type="button"
-          class="button"
-          :disabled="!isReady || importBusy"
-          :aria-busy="importBusy"
-          :title="!isReady ? '本地服务不可用' : undefined"
-          @click="handleImport"
-        >
-          导入文本
-        </button>
-        <button
-          type="button"
-          class="button"
-          :disabled="!isReady || exportBusy"
-          :aria-busy="exportBusy"
-          :title="!isReady ? '本地服务不可用' : undefined"
-          @click="handleExport"
-        >
-          导出资料库
-        </button>
-      </div>
+    <header class="commandbar" aria-label="工作区命令">
+      <button
+        ref="navigationButton"
+        type="button"
+        class="command-button compact-navigation"
+        aria-controls="library"
+        :aria-expanded="navigationOpen"
+        :disabled="importDialogOpen"
+        @click="toggleNavigation"
+      >
+        <span class="symbol" aria-hidden="true">&#xE700;</span>
+        <span class="visually-hidden">条目列表</span>
+      </button>
+      <WorkspaceMenu label="文件" :items="fileCommands" @select="runFileCommand" />
+      <span class="commandbar__divider" aria-hidden="true"></span>
+      <WorkspaceMenu label="新建" :items="newEntryCommands" @select="runNewCommand" />
     </header>
 
-    <div
-      class="feedback-region"
-      :class="{ 'feedback-region--active': feedback }"
-      role="status"
-      aria-live="polite"
-      aria-atomic="true"
-    >
-      <p
-        v-if="feedback"
-        class="feedback"
-        :class="`feedback--${feedback.tone}`"
-      >
-        {{ feedback.text }}
-      </p>
-    </div>
-
     <div class="workspace">
-      <aside class="sidebar" aria-label="条目导航">
-        <div class="sidebar__top">
-          <button
-            type="button"
-            class="button button--primary sidebar__new"
-            @click="requestNewEntry"
-          >
-            新建条目
-          </button>
+      <button
+        v-if="compact && navigationOpen"
+        class="navigation-scrim"
+        type="button"
+        tabindex="-1"
+        aria-label="关闭条目列表"
+        @click="closeNavigation"
+      ></button>
 
-          <div class="scope-tabs" role="group" aria-label="条目范围">
-            <button
-              type="button"
-              class="scope-tabs__button"
-              :aria-pressed="view === 'active'"
-              @click="switchView('active')"
-            >
-              活动
-            </button>
-            <button
-              type="button"
-              class="scope-tabs__button"
-              :aria-pressed="view === 'trash'"
-              @click="switchView('trash')"
-            >
-              废纸篓
-            </button>
-          </div>
+      <aside
+        id="library"
+        ref="sidebar"
+        class="library"
+        :class="{ 'library--open': navigationOpen }"
+        aria-label="条目列表"
+        @keydown="handleLibraryKeys"
+      >
+        <div class="library-heading">
+          <h1>{{ view === 'trash' ? '废纸篓' : '资料库' }}</h1>
+          <button
+            v-if="view === 'trash'"
+            type="button"
+            class="command-button"
+            @click="switchView('active')"
+          >
+            返回资料库
+          </button>
+          <button
+            v-else
+            type="button"
+            class="command-button library-add"
+            title="新建笔记 (Ctrl+N)"
+            aria-label="新建笔记"
+            @click="requestNewEntry('note')"
+          >
+            <span class="symbol" aria-hidden="true">&#xE710;</span>
+          </button>
         </div>
 
-        <div class="sidebar__list">
-          <div v-if="listError" class="sidebar__error" role="alert">
-            <span>{{ listError }}</span>
-            <button
-              type="button"
-              class="button button--small"
-              :disabled="!isReady || listLoading"
-              @click="refreshLists"
-            >
+        <div v-if="view === 'active'" class="library-filters" role="group" aria-label="条目类型筛选">
+          <button
+            v-for="filter in kindFilters"
+            :key="filter.id"
+            type="button"
+            :aria-pressed="kindFilter === filter.id"
+            @click="kindFilter = filter.id"
+          >
+            {{ filter.label }}
+          </button>
+        </div>
+
+        <div class="library-rows" :aria-busy="listLoading">
+          <div v-if="listError" class="library-message" role="alert">
+            <p>{{ listError }}</p>
+            <button type="button" class="button" :disabled="!isReady || listLoading" @click="refreshLists">
               重试
             </button>
           </div>
-
-          <p
-            v-if="listLoading && visibleEntries.length === 0"
-            class="sidebar__message"
-            aria-live="polite"
-          >
-            正在载入条目…
-          </p>
-          <p
-            v-else-if="!isReady && visibleEntries.length === 0"
-            class="sidebar__message"
-            aria-live="polite"
-          >
-            {{
-              status === 'starting'
-                ? '正在等待本地服务…'
-                : '本地服务不可用，条目列表暂不可用。'
-            }}
-          </p>
-          <p
-            v-else-if="!listLoading && visibleEntries.length === 0"
-            class="sidebar__message"
-          >
-            {{ view === 'active' ? '还没有活动条目。' : '废纸篓为空。' }}
+          <p v-else-if="listLoading && !filteredEntries.length" class="library-message">正在载入…</p>
+          <p v-else-if="!isReady && !filteredEntries.length" class="library-message">{{ message }}</p>
+          <p v-else-if="!filteredEntries.length" class="library-message">
+            {{ view === 'trash' ? '废纸篓为空' : kindFilter === 'all' ? '暂无条目' : '此类型暂无条目' }}
           </p>
 
           <ul class="entry-list">
-            <li
-              v-for="entry in visibleEntries"
-              :key="entry.id"
-              class="entry-item"
-            >
+            <li v-for="entry in filteredEntries" :key="entry.id" class="entry-row">
               <button
                 type="button"
-                class="entry-item__open"
+                class="entry-open"
                 :aria-current="selectedId === entry.id ? 'true' : undefined"
                 :disabled="!isReady"
-                :title="entry.title || '未命名条目'"
-                @click="
-                  view === 'active'
-                    ? selectEntry(entry)
-                    : selectTrashedEntry(entry)
-                "
+                :title="entry.title"
+                @click="view === 'active' ? selectEntry(entry) : selectTrashedEntry(entry)"
               >
-                <span class="entry-item__title">{{
-                  entry.title || '未命名条目'
-                }}</span>
-                <span class="entry-item__meta">{{ entryMeta(entry) }}</span>
-              </button>
-
-              <button
-                v-if="view === 'trash'"
-                type="button"
-                class="button button--small entry-item__restore"
-                :disabled="!isReady || restoringId !== null"
-                :aria-busy="restoringId === entry.id"
-                @click="handleRestoreEntry(entry)"
-              >
-                恢复
+                <span class="entry-glyph symbol" aria-hidden="true">
+                  {{ entry.kind === 'journal' ? '\uE787' : '\uE7C3' }}
+                </span>
+                <span class="entry-text">
+                  <span class="entry-title">{{ entry.title || '未命名条目' }}</span>
+                  <span class="entry-detail">
+                    <span>{{ entry.kind === 'journal' ? '日记' : '笔记' }}</span>
+                    <span>{{ entry.event_date || formatLocalDate(entry.created_at) }}</span>
+                    <span v-if="entry.private" class="entry-private">
+                      <span class="symbol" aria-hidden="true">&#xE72E;</span>
+                      <span class="visually-hidden">私密</span>
+                    </span>
+                  </span>
+                </span>
               </button>
             </li>
           </ul>
         </div>
+
+        <footer class="library-footer">
+          <button
+            v-if="view === 'active'"
+            type="button"
+            class="command-button"
+            @click="switchView('trash')"
+          >
+            <span class="symbol" aria-hidden="true">&#xE74D;</span>
+            废纸篓
+          </button>
+          <span class="library-count">{{ filteredEntries.length }} 项</span>
+        </footer>
       </aside>
 
-      <main class="editor-pane">
-        <template v-if="view === 'active'">
-          <div
-            v-if="entryLoading"
-            class="pane-state"
-            aria-busy="true"
-            aria-live="polite"
-          >
-            正在载入条目…
-          </div>
+      <main class="reading-area" :inert="compact && navigationOpen">
+        <div v-if="entryLoading" class="pane-message" role="status" aria-busy="true">
+          正在打开条目…
+        </div>
+        <div v-else-if="editorError" class="pane-message" role="alert">
+          <p>{{ editorError }}</p>
+          <button type="button" class="button" :disabled="!isReady" @click="view === 'active' ? retryActiveEntry() : retryTrashedEntry()">
+            重试
+          </button>
+        </div>
 
-          <div v-else-if="editorError" class="pane-state pane-state--error" role="alert">
-            <p>{{ editorError }}</p>
-            <button
-              type="button"
-              class="button"
-              :disabled="!isReady"
-              @click="retryActiveEntry"
-            >
-              重试
-            </button>
-          </div>
-
-          <div v-else-if="!draft" class="empty-state">
-            <h2 id="active-editor-heading">活动条目</h2>
-            <p>从左侧选择条目，或新建一条笔记或日记。</p>
-          </div>
-
-          <section v-else class="editor" aria-labelledby="active-editor-heading">
-            <div class="editor__header">
-              <div class="editor__heading">
-                <h2 id="active-editor-heading">
-                  {{ draft.id ? '编辑条目' : '新建条目' }}
-                </h2>
-                <p
-                  class="editor__state"
-                  :class="{ 'editor__state--warning': hasConflict }"
-                >
-                  {{ saveStateText }}
-                </p>
-              </div>
-              <div class="editor__actions">
-                <button
-                  v-if="draft.id"
-                  type="button"
-                  class="button button--danger"
-                  :disabled="!canTrash"
-                  :aria-busy="trashing"
-                  @click="trashCurrent"
-                >
-                  移至废纸篓
-                </button>
-                <button
-                  type="submit"
-                  form="entry-form"
-                  class="button button--primary"
-                  :disabled="!canSave"
-                  :aria-busy="saving"
-                >
-                  保存
-                </button>
-              </div>
+        <template v-else-if="draft && view === 'active'">
+          <div class="document-toolbar" aria-label="条目命令">
+            <div class="document-modes" role="group" aria-label="正文显示方式">
+              <button type="button" :aria-pressed="editorMode === 'source'" @click="editorMode = 'source'">编辑</button>
+              <button type="button" :aria-pressed="editorMode === 'preview'" @click="editorMode = 'preview'">预览</button>
             </div>
-
-            <p v-if="!isReady" class="notice notice--info" role="status">
-              本地服务当前不可用。你仍可在这里整理草稿，修改会保留在本页，服务恢复后再保存。
-            </p>
-
-            <div
-              v-if="conflictMessage"
-              class="notice notice--error"
-              role="alert"
-            >
-              <span>{{ conflictMessage }}</span>
+            <div class="document-actions">
               <button
+                ref="propertiesButton"
                 type="button"
-                class="button button--small"
-                :disabled="!isReady"
-                @click="reloadAfterConflict"
+                class="command-button"
+                aria-label="属性"
+                aria-controls="entry-properties"
+                :aria-expanded="propertiesOpen"
+                @click="toggleProperties"
               >
-                重新加载
+                <span class="symbol" aria-hidden="true">&#xE946;</span>属性
+              </button>
+              <button
+                type="submit"
+                form="entry-form"
+                class="button button--primary"
+                :disabled="!canSave"
+                :aria-busy="saving"
+                title="Ctrl+S"
+              >
+                保存
               </button>
             </div>
+          </div>
 
-            <form
-              id="entry-form"
-              class="entry-form"
-              @submit.prevent="saveDraft"
-            >
-              <div class="field field--title">
-                <label for="entry-title">标题</label>
-                <input
-                  id="entry-title"
-                  ref="titleInput"
-                  v-model="draft.title"
-                  type="text"
-                  maxlength="300"
-                  autocomplete="off"
-                />
-              </div>
+          <div v-if="conflictMessage" class="document-warning" role="alert">
+            <span>{{ conflictMessage }}</span>
+            <button type="button" class="button" :disabled="!isReady" @click="reloadAfterConflict">重新加载</button>
+          </div>
 
-              <div class="field field--kind">
+          <div class="document-main">
+            <aside v-if="propertiesOpen" id="entry-properties" class="properties" aria-labelledby="properties-heading">
+              <header class="properties-heading">
+                <h2 id="properties-heading">条目属性</h2>
+                <button type="button" class="command-button close-button" aria-label="关闭属性" title="关闭属性" @click="closeProperties">
+                  <span class="symbol" aria-hidden="true">&#xE711;</span>
+                </button>
+              </header>
+
+              <div class="property-field">
                 <label for="entry-kind">类型</label>
-                <select
-                  id="entry-kind"
-                  v-model="draft.kind"
-                  @change="handleKindChange"
-                >
+                <select id="entry-kind" ref="kindInput" v-model="draft.kind" @change="handleKindChange">
                   <option value="note">笔记</option>
                   <option value="journal">日记</option>
                 </select>
               </div>
-
-              <div class="field field--date">
+              <div class="property-field">
                 <label for="entry-event-date">事件日期</label>
-                <input
-                  id="entry-event-date"
-                  v-model="draft.eventDate"
-                  type="date"
-                />
-                <p class="field__hint">
-                  {{
-                    draft.kind === 'journal'
-                      ? '新日记默认今天，可修改。'
-                      : '笔记可以不填日期。'
-                  }}
-                </p>
+                <input id="entry-event-date" ref="dateInput" v-model="draft.eventDate" type="date" />
               </div>
-
-              <div class="field field--category">
+              <div class="property-field">
                 <label for="entry-category">分类</label>
-                <input
-                  id="entry-category"
-                  v-model="draft.category"
-                  type="text"
-                  maxlength="100"
-                  autocomplete="off"
-                />
+                <input id="entry-category" v-model="draft.category" type="text" maxlength="100" autocomplete="off" />
               </div>
-
-              <div class="field field--private">
-                <label class="checkbox-field" for="entry-private">
-                  <input
-                    id="entry-private"
-                    v-model="draft.private"
-                    type="checkbox"
-                    aria-describedby="entry-private-hint"
-                  />
-                  <span>私密</span>
-                </label>
-                <p id="entry-private-hint" class="field__hint">
-                  导出前会再次确认。
-                </p>
-              </div>
-
-              <div class="field field--tags">
+              <div class="property-field">
                 <label for="entry-tags">标签</label>
-                <input
-                  id="entry-tags"
-                  v-model="draft.tagsText"
-                  type="text"
-                  autocomplete="off"
-                  placeholder="用逗号或中文逗号分隔"
-                  aria-describedby="entry-tags-hint"
-                />
-                <p id="entry-tags-hint" class="field__hint">
-                  例如：阅读，项目
-                </p>
+                <input id="entry-tags" v-model="draft.tagsText" type="text" autocomplete="off" placeholder="用逗号分隔" />
               </div>
+              <label class="private-field" for="entry-private">
+                <input id="entry-private" v-model="draft.private" type="checkbox" />私密
+              </label>
+            </aside>
 
-              <div class="field field--body">
-                <span id="entry-body-label" class="field__label">正文</span>
-                <div
-                  class="body-editor"
-                  role="group"
-                  aria-labelledby="entry-body-label"
-                >
-                  <MarkdownEditor
-                    v-model="draft.body"
-                    :document-key="editorDocumentKey"
-                  />
+            <div ref="documentScroll" class="document-scroll" :inert="compact && propertiesOpen">
+              <form id="entry-form" class="document-sheet" aria-label="编辑条目" @submit.prevent="saveDraft">
+                <input
+                  id="entry-title"
+                  ref="titleInput"
+                  v-model="draft.title"
+                  class="document-title"
+                  type="text"
+                  maxlength="300"
+                  autocomplete="off"
+                  placeholder="无标题"
+                  aria-label="标题"
+                  @keydown.enter="focusBodyFromTitle"
+                />
+                <div class="document-meta">
+                  <span>{{ draft.kind === 'journal' ? '日记' : '笔记' }}</span>
+                  <button v-if="draft.eventDate" type="button" class="document-date" aria-label="更改事件日期" @click="openProperties(true)">
+                    {{ draft.eventDate }}
+                  </button>
+                  <span v-else-if="draft.createdAt">{{ formatLocalDate(draft.createdAt) }}</span>
+                  <span v-if="draft.private" class="document-private">
+                    <span class="symbol" aria-hidden="true">&#xE72E;</span>私密
+                  </span>
                 </div>
-              </div>
-            </form>
-          </section>
+                <MarkdownEditor
+                  :key="editorDocumentKey"
+                  ref="bodyEditor"
+                  v-model="draft.body"
+                  :mode="editorMode"
+                />
+              </form>
+            </div>
+          </div>
         </template>
 
-        <template v-else>
-          <div
-            v-if="entryLoading"
-            class="pane-state"
-            aria-busy="true"
-            aria-live="polite"
-          >
-            正在载入废纸篓条目…
-          </div>
-
-          <div v-else-if="editorError" class="pane-state pane-state--error" role="alert">
-            <p>{{ editorError }}</p>
-            <button
-              type="button"
-              class="button"
-              :disabled="!isReady"
-              @click="retryTrashedEntry"
-            >
-              重试
+        <template v-else-if="trashedEntry && view === 'trash'">
+          <div class="document-toolbar">
+            <span class="trash-context">废纸篓 · 只读</span>
+            <button type="button" class="button button--primary" :disabled="!canRestoreSelected" @click="restoreSelectedTrash">
+              恢复此条目
             </button>
           </div>
-
-          <div v-else-if="!trashedEntry" class="empty-state">
-            <h2>废纸篓</h2>
-            <p>从左侧选择条目查看，或在列表中选择恢复。</p>
+          <div class="document-scroll">
+            <article class="document-sheet" aria-labelledby="trash-heading">
+              <h2 id="trash-heading" ref="trashTitle" class="document-title" tabindex="-1">{{ trashedEntry.title }}</h2>
+              <div class="document-meta">
+                <span>{{ trashedEntry.kind === 'journal' ? '日记' : '笔记' }}</span>
+                <span v-if="trashedEntry.event_date">{{ trashedEntry.event_date }}</span>
+                <span v-if="trashedEntry.deleted_at">删除于 {{ formatLocalDate(trashedEntry.deleted_at) }}</span>
+                <span v-if="trashedEntry.private">私密</span>
+              </div>
+              <dl v-if="trashedEntry.category || trashedEntry.tags.length" class="trash-details">
+                <template v-if="trashedEntry.category">
+                  <dt>分类</dt><dd>{{ trashedEntry.category }}</dd>
+                </template>
+                <template v-if="trashedEntry.tags.length">
+                  <dt>标签</dt><dd>{{ trashedEntry.tags.join('、') }}</dd>
+                </template>
+              </dl>
+              <pre class="trash-body">{{ trashedEntry.body }}</pre>
+            </article>
           </div>
-
-          <section v-else class="editor trash-editor" aria-labelledby="trash-heading">
-            <div class="editor__header">
-              <div class="editor__heading">
-                <h2 id="trash-heading">{{ trashedEntry.title || '未命名条目' }}</h2>
-                <p class="editor__state">
-                  {{
-                    trashedEntry.deleted_at
-                      ? `删除于 ${formatLocalDate(trashedEntry.deleted_at)}`
-                      : '已移至废纸篓'
-                  }}
-                </p>
-              </div>
-              <div class="editor__actions">
-                <button
-                  type="button"
-                  class="button button--primary"
-                  :disabled="!canRestoreSelected"
-                  :aria-busy="restoringId === trashedEntry.id"
-                  @click="restoreSelectedTrash"
-                >
-                  恢复此条目
-                </button>
-              </div>
-            </div>
-
-            <p class="notice notice--info" role="status">
-              废纸篓中的条目不可编辑。恢复后可在编辑区继续修改。
-            </p>
-
-            <dl class="trash-meta">
-              <div>
-                <dt>类型</dt>
-                <dd>{{ trashedEntry.kind === 'journal' ? '日记' : '笔记' }}</dd>
-              </div>
-              <div>
-                <dt>事件日期</dt>
-                <dd>{{ trashedEntry.event_date || '未填写' }}</dd>
-              </div>
-              <div>
-                <dt>分类</dt>
-                <dd>{{ trashedEntry.category || '未填写' }}</dd>
-              </div>
-              <div>
-                <dt>标签</dt>
-                <dd>
-                  {{ trashedEntry.tags.length ? trashedEntry.tags.join('，') : '无' }}
-                </dd>
-              </div>
-              <div>
-                <dt>私密</dt>
-                <dd>{{ trashedEntry.private ? '是' : '否' }}</dd>
-              </div>
-            </dl>
-
-            <pre v-if="trashedEntry.body" class="trash-body">{{
-              trashedEntry.body
-            }}</pre>
-            <p v-else class="trash-body trash-body--empty">正文为空。</p>
-          </section>
         </template>
+
+        <div v-else-if="view === 'trash'" class="pane-message pane-message--empty">
+          <p>{{ trashedEntries.length ? '选择条目查看或恢复' : '废纸篓为空' }}</p>
+        </div>
+
+        <div v-else class="pane-message pane-message--empty">
+          <template v-if="activeEntries.length">
+            <p>选择一个条目</p>
+            <button v-if="compact" type="button" class="button" @click="toggleNavigation">打开条目列表</button>
+          </template>
+          <template v-else>
+            <button type="button" class="button button--primary" @click="requestNewEntry('note')">新建笔记</button>
+            <button type="button" class="button" @click="requestNewEntry('journal')">新建日记</button>
+          </template>
+        </div>
       </main>
     </div>
+
+    <footer class="statusbar" aria-label="工作区状态">
+      <span class="service-status" :title="guidance || message">
+        <span class="status-dot" :class="'status-dot--' + status" aria-hidden="true"></span>
+        <span role="status">{{ message }}</span>
+      </span>
+      <span
+        class="status-feedback"
+        :class="{ 'status-feedback--error': feedback?.tone === 'error' }"
+        :title="feedback?.text"
+        role="status"
+      >{{ feedback?.text }}</span>
+      <span v-if="draft && saveStateText" class="save-status" :class="{ 'save-status--changed': isDirty }">{{ saveStateText }}</span>
+    </footer>
 
     <dialog
       ref="confirmDialog"
