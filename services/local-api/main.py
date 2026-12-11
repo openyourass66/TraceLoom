@@ -25,6 +25,7 @@ from entries import Workspace, WorkspaceError, create_entry_router, open_workspa
 from memories import create_memory_router
 from relationships import create_relationship_router
 from search import create_search_router
+from summary import create_summary_router
 from timeline import create_timeline_router
 from workspace_backup import create_workspace_backup_router
 from workspace_files import create_workspace_files_router
@@ -123,7 +124,11 @@ def verify_fts5_trigram_support() -> None:
         raise StartupError("E_FTS5_UNAVAILABLE")
 
 
-def create_app(token: bytes, workspace: Workspace) -> FastAPI:
+def create_app(
+    token: bytes,
+    workspace: Workspace,
+    summary_usage_dir: Path | None = None,
+) -> FastAPI:
     """Create the authenticated application for one workspace."""
     expected_header = b"Bearer " + token
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
@@ -146,6 +151,7 @@ def create_app(token: bytes, workspace: Workspace) -> FastAPI:
     app.include_router(create_workspace_files_router(workspace))
     app.include_router(create_workspace_backup_router(workspace))
     app.include_router(create_search_router(workspace))
+    app.include_router(create_summary_router(workspace, summary_usage_dir))
     return app
 
 
@@ -248,6 +254,7 @@ async def run_server(app: FastAPI, sock: socket.socket, stdin: BinaryIO) -> None
 def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="local-api")
     parser.add_argument("--data-dir", required=True)
+    parser.add_argument("--summary-usage-dir")
     return parser
 
 
@@ -270,7 +277,10 @@ def main(argv: list[str] | None = None) -> int:
             except WorkspaceError as error:
                 raise StartupError(error.label) from None
             sock = bind_local_socket()
-            app = create_app(token, workspace)
+            summary_usage_dir = (
+                Path(args.summary_usage_dir) if args.summary_usage_dir else None
+            )
+            app = create_app(token, workspace, summary_usage_dir)
             asyncio.run(run_server(app, sock, stdin))
         return 0
     except StartupError as error:

@@ -50,7 +50,9 @@ struct Session {
 }
 
 impl Sidecar {
-    pub fn start(executable: PathBuf, data_dir: PathBuf) -> Self {
+    /// `usage_dir` is the application's single summary-drill ledger. It is not
+    /// the active library, so switching libraries keeps the same budget.
+    pub fn start(executable: PathBuf, data_dir: PathBuf, usage_dir: PathBuf) -> Self {
         let status = Arc::new(Mutex::new(BackendStatus::Starting));
         let session = Arc::new(Mutex::new(None));
         let worker_status = Arc::clone(&status);
@@ -61,6 +63,7 @@ impl Sidecar {
             let final_status = match supervise(
                 executable,
                 data_dir,
+                usage_dir,
                 &worker_status,
                 &worker_session,
                 &receiver,
@@ -198,6 +201,12 @@ impl Sidecar {
         let (method, path) = timeline_target();
         let session = self.session()?;
         session.request(method, path, Some(data))
+    }
+
+    pub fn summary(&self, action: &str, data: &Value) -> Result<Value, String> {
+        let path = summary_path(action)?;
+        let session = self.session()?;
+        session.request(Method::POST, path, Some(data))
     }
 
     pub fn memory(
@@ -389,6 +398,17 @@ fn timeline_target() -> (Method, &'static str) {
     (Method::POST, "/timeline")
 }
 
+/// Summary actions map onto fixed routes so IPC can never reach another path.
+fn summary_path(action: &str) -> Result<&'static str, String> {
+    match action {
+        "status" => Ok("/summary/status"),
+        "budget" => Ok("/summary/budget"),
+        "preview" => Ok("/summary/preview"),
+        "generate" => Ok("/summary/generate"),
+        _ => Err(VALIDATION_FAILED.to_string()),
+    }
+}
+
 fn validated_path(path: PathBuf) -> Result<String, String> {
     let path = path
         .into_os_string()
@@ -431,6 +451,7 @@ struct ReadyMessage {
 fn supervise(
     executable: PathBuf,
     data_dir: PathBuf,
+    usage_dir: PathBuf,
     status: &Mutex<BackendStatus>,
     session: &Mutex<Option<Session>>,
     shutdown: &mpsc::Receiver<()>,
@@ -445,6 +466,8 @@ fn supervise(
     let process = Command::new(executable)
         .arg("--data-dir")
         .arg(data_dir)
+        .arg("--summary-usage-dir")
+        .arg(usage_dir)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -541,7 +564,7 @@ fn verify_health(client: &reqwest::blocking::Client, port: u16, token: &str) -> 
 mod tests {
     use super::{
         is_entry_id, is_stable_error_code, memory_target, read_ready, relationship_target,
-        timeline_target, VALIDATION_FAILED,
+        summary_path, timeline_target, VALIDATION_FAILED,
     };
 
     const MEMORY_ID: &str = "123e4567-e89b-12d3-a456-426614174000";
@@ -703,5 +726,20 @@ mod tests {
         let (method, path) = timeline_target();
         assert_eq!(method.as_str(), "POST");
         assert_eq!(path, "/timeline");
+    }
+
+    #[test]
+    fn maps_summary_actions_to_fixed_routes() {
+        for (action, path) in [
+            ("status", "/summary/status"),
+            ("budget", "/summary/budget"),
+            ("preview", "/summary/preview"),
+            ("generate", "/summary/generate"),
+        ] {
+            assert_eq!(summary_path(action).unwrap(), path);
+        }
+        for action in ["unknown", "../entries", "status?x=1", "", "STATUS"] {
+            assert_eq!(summary_path(action).unwrap_err(), VALIDATION_FAILED);
+        }
     }
 }

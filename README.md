@@ -43,6 +43,12 @@
 - 在「文件 → 打开资料库」选择已有知迹资料库，可回到之前的库。下次启动会打开最近成功打开的资料库。默认库位于当前用户的本地应用数据目录。
 - 「导出资料库」仍生成用于阅读和迁移的 Markdown、原件和清单。需要以后恢复整库时，请使用「完整备份」。升级旧库前，知迹会在资料库的 `backups/` 目录中创建 SQLite 迁移副本，迁移失败时会回滚数据库事务。
 
+## 摘要演练
+
+- 打开一篇已保存的普通笔记或日记，点击「摘要演练」。预览会显示服务、模型、实际使用的原文片段和本次所需的演练点。确认前，知迹会复查原文版本和私密标记。
+- 模拟服务在本机从原文截取短文本。月度演练点默认是零，可在摘要窗口设置上限。显示的点数是本机演练用量，实际费用为零。账本按 UTC 自然月统计，切换或恢复资料库时继续使用同一份账本。
+- 确认生成后可选择「用作记忆草稿」。编辑器会带入摘要和原文出处，点击「保存」后才会添加到资料库。此后原文设为私密时，已保存的摘要记忆也会继承该标记。
+
 ## 桌面启动与打包
 
 Windows x64 构建环境需要 Node.js 22.12 或更新版本、64 位 Python 3.12、Rust 的 `x86_64-pc-windows-msvc` 工具链、MSVC C++ Build Tools 和 Windows SDK。开发机运行桌面窗口还需要 WebView2。
@@ -83,6 +89,8 @@ python -m venv .venv
 .\.venv\Scripts\python.exe timeline_test.py .\dist\zhiji-local-api\zhiji-local-api.exe
 .\.venv\Scripts\python.exe backup_test.py
 .\.venv\Scripts\python.exe backup_test.py .\dist\zhiji-local-api\zhiji-local-api.exe
+.\.venv\Scripts\python.exe summary_test.py
+.\.venv\Scripts\python.exe summary_test.py .\dist\zhiji-local-api\zhiji-local-api.exe
 Pop-Location
 ```
 
@@ -101,6 +109,8 @@ Pop-Location
 时间线自检使用独立样本库，覆盖日期来源、稳定分页、组合筛选、双向直接关系去重、归档与解除、正文和日期编辑、废纸篓恢复、记忆遗忘、输入校验以及重启后的顺序。
 
 备份恢复自检在独立资料库中执行，覆盖并发导入与备份、私密确认、原件缺失时保留已有备份、拒绝损坏备份、恢复后核对搜索和业务数据，以及旧库迁移失败后的回滚与重试。
+
+摘要演练自检覆盖预览与输入一致、确认前原文更新或变为私密的拦截、跨库并发额度、超时预留、失败释放，以及手动保存后的来源和私密继承。使用独立账本和模拟服务。
 
 在本机 Windows 桌面用原生文件对话框验证了完整备份、私密确认、新目录恢复、取消切换时保留草稿、打开失败后继续使用当前库，以及重启后打开上次选中的资料库。
 

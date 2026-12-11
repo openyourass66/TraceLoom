@@ -121,6 +121,29 @@ interface MemoryRevision extends MemoryRevisionSummary {
   snapshot: MemorySnapshot
 }
 
+export interface SummaryUsage {
+  month: string
+  monthly_limit: number
+  spent: number
+  reserved: number
+  available: number
+}
+
+export interface SummaryPreview {
+  preview_id: string
+  provider: string
+  model: string
+  source: MemorySource
+  estimated_points: number
+  usage: SummaryUsage
+}
+
+export interface SummaryResult {
+  text: string
+  source: MemorySource
+  usage: SummaryUsage
+}
+
 export function createMemory(data: MemoryWriteData): Promise<Entry> {
   return invoke('workspace_memory', { action: 'create', data })
 }
@@ -147,6 +170,31 @@ export function lockMemory(id: string, locked: boolean, expectedVersion: number)
 
 export function forgetMemory(id: string, expectedVersion: number): Promise<void> {
   return invoke('workspace_memory', { action: 'forget', id, data: { expected_version: expectedVersion } })
+}
+
+export function summaryStatus(): Promise<SummaryUsage> {
+  return invoke<SummaryUsage>('workspace_summary', { action: 'status', data: {} })
+}
+
+export function summaryBudget(monthlyLimit: number): Promise<SummaryUsage> {
+  return invoke<SummaryUsage>('workspace_summary', {
+    action: 'budget',
+    data: { monthly_limit: monthlyLimit },
+  })
+}
+
+export function summaryPreview(entryId: string, version: number): Promise<SummaryPreview> {
+  return invoke<SummaryPreview>('workspace_summary', {
+    action: 'preview',
+    data: { entry_id: entryId, version },
+  })
+}
+
+export function summaryGenerate(previewId: string): Promise<SummaryResult> {
+  return invoke<SummaryResult>('workspace_summary', {
+    action: 'generate',
+    data: { preview_id: previewId },
+  })
 }
 
 export type ImportStatus =

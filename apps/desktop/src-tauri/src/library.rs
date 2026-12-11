@@ -43,18 +43,23 @@ impl Library {
     /// Start the initial sidecar, preferring the persisted library selection.
     ///
     /// A persisted path without a database is reported as failed instead of
-    /// creating an empty database there.
+    /// creating an empty database there. The summary-drill ledger always lives
+    /// under `root`, independent of the selected library.
     pub fn start(executable: PathBuf, root: PathBuf) -> Self {
         let (workspace, sidecar) = match read_library_selection(&root) {
             LibrarySelection::Default => (
                 root.clone(),
-                Some(Sidecar::start(executable.clone(), root.clone())),
+                Some(Sidecar::start(
+                    executable.clone(),
+                    root.clone(),
+                    root.clone(),
+                )),
             ),
             LibrarySelection::Configured(path) => {
                 if is_library_dir(&path) {
                     (
                         path.clone(),
-                        Some(Sidecar::start(executable.clone(), path)),
+                        Some(Sidecar::start(executable.clone(), path, root.clone())),
                     )
                 } else {
                     (path, None)
@@ -173,7 +178,8 @@ impl Library {
             }
         }
 
-        let candidate_sidecar = Sidecar::start(self.executable.clone(), display.clone());
+        let candidate_sidecar =
+            Sidecar::start(self.executable.clone(), display.clone(), self.root.clone());
         if !await_ready(&candidate_sidecar) {
             candidate_sidecar.stop();
             return Err(LIBRARY_OPEN_FAILED.to_string());

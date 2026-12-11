@@ -12,6 +12,7 @@ import MarkdownEditor from './MarkdownEditor.vue'
 import MemoryHistory from './MemoryHistory.vue'
 import MemorySources from './MemorySources.vue'
 import RelationshipsWorkspace from './RelationshipsWorkspace.vue'
+import SummaryWorkspace from './SummaryWorkspace.vue'
 import TimelineWorkspace from './TimelineWorkspace.vue'
 import WorkspaceMenu from './WorkspaceMenu.vue'
 import type { NamedEndpoint } from './relationships'
@@ -51,6 +52,7 @@ import {
   type MemorySource,
   type MemorySourceRequest,
   type MemoryWriteData,
+  type SummaryResult,
 } from './workspace'
 
 const BACKEND_STATUSES = ['starting', 'ready', 'failed', 'stopped'] as const
@@ -170,6 +172,7 @@ const memoryBusy = ref(false)
 const historyTarget = ref<{ id: string; version: number } | null>(null)
 const relationshipTarget = ref<{ entry: NamedEndpoint | null } | null>(null)
 const timelineOpen = ref(false)
+const summaryTarget = ref<{ entryId: string; version: number } | null>(null)
 const trashing = ref(false)
 const restoringId = ref<string | null>(null)
 const importBusy = ref(false)
@@ -306,6 +309,32 @@ const canRestoreSelected = computed(
     !saving.value &&
     !restoringId.value,
 )
+
+const summaryUnavailableReason = computed(() => {
+  const current = draft.value
+  if (!current || current.kind === 'memory') {
+    return '仅已保存的笔记或日记可以演练摘要。'
+  }
+  if (!isReady.value) {
+    return '本地服务尚未就绪。'
+  }
+  if (current.id === null || current.version === null) {
+    return '请先保存条目，再演练摘要。'
+  }
+  if (current.private) {
+    return '私密条目不能演练摘要。'
+  }
+  if (hasConflict.value) {
+    return '请先重新加载服务器版本，再演练摘要。'
+  }
+  if (libraryWriteBusy.value || fileTransferBusy.value || libraryActionBusy.value) {
+    return '有正在进行的写入或文件操作，请稍后再试。'
+  }
+  if (isDirty.value) {
+    return '请先保存当前修改，再演练摘要。'
+  }
+  return ''
+})
 
 const fileCommands = computed(() => [
   { id: 'save', label: '保存', shortcut: 'Ctrl+S', disabled: !canSave.value },
@@ -1163,6 +1192,44 @@ async function openTimelineEntry(id: string): Promise<void> {
   await selectEntry(entry)
 }
 
+function openSummaryWorkspace(): void {
+  const current = draft.value
+  if (!current?.id || current.version === null || summaryUnavailableReason.value) {
+    return
+  }
+  summaryTarget.value = { entryId: current.id, version: current.version }
+}
+
+function summaryDraftTitle(result: SummaryResult): string {
+  const text = result.text.trim().replace(/\s+/g, ' ') ||
+    result.source.title.trim() || '摘要'
+  return Array.from(text.normalize('NFC')).slice(0, 300).join('')
+}
+
+async function useSummaryAsDraft(result: SummaryResult): Promise<void> {
+  summaryTarget.value = null
+  if (!(await confirmDiscardIfNeeded('使用摘要作为记忆草稿'))) {
+    return
+  }
+  if (!isReady.value) {
+    setFeedback('本地服务暂不可用，未能创建记忆草稿。', 'error')
+    return
+  }
+  startNewDraft('memory')
+  if (kindFilter.value !== 'all' && kindFilter.value !== 'memory') {
+    kindFilter.value = 'memory'
+  }
+  const next = draft.value
+  if (!next) {
+    return
+  }
+  next.title = summaryDraftTitle(result)
+  next.body = result.text
+  next.nature = 'inference'
+  next.sources = [result.source]
+  setFeedback('已根据摘要创建记忆草稿，请确认内容后保存。', 'success')
+}
+
 async function trashCurrent(): Promise<void> {
   const target = draft.value
   if (!target || target.id === null || target.version === null || trashing.value) {
@@ -1573,6 +1640,7 @@ function resetLibraryState(): void {
   historyTarget.value = null
   relationshipTarget.value = null
   timelineOpen.value = false
+  summaryTarget.value = null
   importDialogOpen.value = false
   importResults.value = null
   restoredImportIds.value = []
@@ -1969,6 +2037,17 @@ onBeforeUnmount(() => {
             </div>
             <div class="document-actions">
               <button v-if="draft.id" type="button" class="command-button" :disabled="!isReady || saving" @click="showEntryRelationships(draft.id)">关系</button>
+              <button
+                v-if="draft.kind !== 'memory'"
+                type="button"
+                class="command-button"
+                :disabled="summaryUnavailableReason !== ''"
+                :title="summaryUnavailableReason || '在当前已保存版本上演练摘要（本地模拟）'"
+                :aria-label="summaryUnavailableReason ? `摘要演练不可用：${summaryUnavailableReason}` : '摘要演练'"
+                @click="openSummaryWorkspace"
+              >
+                摘要演练
+              </button>
               <button v-if="draft.kind === 'memory' && draft.id" type="button" class="command-button" @click="showMemoryHistory(draft)">历史</button>
               <button
                 ref="propertiesButton"
@@ -2160,6 +2239,14 @@ onBeforeUnmount(() => {
       v-if="timelineOpen"
       @close="timelineOpen = false"
       @open-entry="openTimelineEntry"
+    />
+
+    <SummaryWorkspace
+      v-if="summaryTarget"
+      :entry-id="summaryTarget.entryId"
+      :version="summaryTarget.version"
+      @close="summaryTarget = null"
+      @use-draft="useSummaryAsDraft"
     />
 
     <footer class="statusbar" aria-label="工作区状态" :inert="libraryActionBusy">
