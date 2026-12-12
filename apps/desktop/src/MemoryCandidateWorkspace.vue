@@ -327,7 +327,7 @@ function describeCandidateError(
     CANDIDATE_FORGOTTEN: '选段与同一原文版本中已遗忘记忆的出处重叠，不能再次生成记忆候选。',
     CANDIDATE_INVALID_RANGE: '选段范围无效，或超过 2,000 个字符，请重新选择原文。',
     CANDIDATE_INVALID_RESPONSE: '服务商返回了无法识别的候选格式，请重新预览。',
-    SUMMARY_BUDGET_EXCEEDED: '本月可用美元额度不足以覆盖本次预留，请调整月度预算后重新预览。',
+    SUMMARY_BUDGET_EXCEEDED: '可用额度不足，请在「文件 → 模型设置 → 预算与费用」核对每日和本月限额，然后重新预览。',
     SUMMARY_BUDGET_INVALID: '美元预算必须保留两位小数，且不超过 10,000 美元。',
     SUMMARY_BUSY: '这次云端预览已提交，请刷新用量后重新预览。',
     SUMMARY_UNCERTAIN: '云端请求状态待核对，本次预留继续占用月度美元额度。',
@@ -723,7 +723,7 @@ onBeforeUnmount(() => {
               当前选段尚未形成可发送预览，请调整选段后重新预览。
             </p>
             <p v-if="insufficient" class="candidate-warning" role="alert">
-              可用美元额度不足以覆盖本次费用预留上限，请先调整月度预算。
+              可用额度不足，请在「文件 → 模型设置 → 预算与费用」核对每日和本月限额，然后重新预览。
             </p>
 
             <div class="candidate-source">

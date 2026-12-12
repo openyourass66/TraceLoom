@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from cloud_workflow import open_cloud_ledger, run_cloud_request
 from entries import Workspace, read_connection, utc_now, write_transaction
 from model_settings import ModelSettings
+from reports import ReportRequest, run_report
 from summary_deepseek import DeepSeekConfigError, DeepSeekProfile, organize
 from summary_usage import SummaryUsageUnavailable
 
@@ -349,5 +350,9 @@ def create_auto_organizer_router(organizer: AutoOrganizer) -> APIRouter:
     def edit(payload: EditOrganization):
         organizer.edit(payload)
         return {"ok": True}
+
+    @router.post("/reports")
+    def reports(payload: ReportRequest):
+        return run_report(organizer.workspace, payload)
 
     return router

@@ -22,7 +22,7 @@ from markdown_projection import create_markdown_schema, queue_markdown_repair
 from privacy import PrivacyLevel, create_privacy_schema, entry_privacy, set_entry_privacy, strongest_privacy
 from search import rebuild_search_index, sync_search_entry
 
-DATA_VERSION = 14
+DATA_VERSION = 15
 DATABASE_FILENAME = "zhiji.sqlite3"
 ORIGINALS_DIRNAME = "originals"
 STAGING_DIRNAME = "staging"
@@ -88,6 +88,14 @@ ENTRY_REVISIONS_SCHEMA = """
         updated_at TEXT NOT NULL,
         PRIMARY KEY (entry_id, version),
         CHECK (kind <> 'journal' OR event_date IS NOT NULL)
+    )
+"""
+
+REPORT_DECISIONS_SCHEMA = """
+    CREATE TABLE report_decisions (
+        fingerprint TEXT PRIMARY KEY NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('saved', 'ignored')),
+        updated_at TEXT NOT NULL
     )
 """
 
@@ -268,6 +276,8 @@ def _initialize_database(workspace: Workspace) -> None:
                 from relation_suggestions import create_dismissals
 
                 create_dismissals(connection)
+            if version < 15:
+                connection.execute(REPORT_DECISIONS_SCHEMA)
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise WorkspaceError("E_DB_UNREADABLE")
             connection.execute(f"PRAGMA user_version = {DATA_VERSION}")
@@ -393,6 +403,8 @@ def _verify_schema(workspace: Workspace, version: int) -> None:
         required.update(("memory_types", "memory_reviews"))
     if version >= 14:
         required.add("relation_dismissals")
+    if version >= 15:
+        required.add("report_decisions")
     if not required <= names:
         raise WorkspaceError("E_DB_UNREADABLE")
 

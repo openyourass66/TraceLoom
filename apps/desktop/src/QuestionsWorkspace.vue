@@ -143,7 +143,7 @@ function describeQuestionError(
     SUMMARY_SOURCE_CHANGED: '原文已更新，请重新查找资料后再发送。',
     SUMMARY_SOURCE_UNAVAILABLE: '原文已不可用，请重新查找资料。',
     SUMMARY_SOURCE_EMPTY: '没有可供问答使用的原文内容。',
-    SUMMARY_BUDGET_EXCEEDED: '本月可用美元额度不足以覆盖本次预留，请调整月度预算后重新查找资料。',
+    SUMMARY_BUDGET_EXCEEDED: '可用额度不足，请在「文件 → 模型设置 → 预算与费用」核对每日和本月限额，然后重新查找资料。',
     SUMMARY_BUDGET_INVALID: '美元预算必须保留两位小数，且不超过 10,000 美元。',
     SUMMARY_PREVIEW_EXPIRED: '问答预览已失效，请重新查找资料。',
     SUMMARY_BUSY: '这次问答请求已提交，请刷新用量后重试。',
@@ -569,7 +569,7 @@ onBeforeUnmount(() => {
               本机候选尚未形成可发送预览，请调整问题后重新查找资料。
             </p>
             <p v-if="budgetShort" class="questions-warning" role="alert">
-              可用美元额度不足以覆盖本次费用预留上限，请先调整月度预算。
+              可用额度不足，请在「文件 → 模型设置 → 预算与费用」核对每日和本月限额，然后重新查找资料。
             </p>
 
             <div class="questions-send">

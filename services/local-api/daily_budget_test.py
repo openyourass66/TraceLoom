@@ -30,6 +30,7 @@ from summary_usage import (
     SummaryBudgetExceeded,
     SummaryReservationConflict,
     SummaryUsageStore,
+    utc_day,
 )
 
 OLD_SCHEMA = (
@@ -88,6 +89,18 @@ def verify_legacy_ledger(root: Path) -> None:
         {"name": UNCATEGORIZED_NAME, "spent": 7, "reserved": 3}
     ]
     assert usage["by_model"] == usage["by_task"]
+    assert usage["tokens_month"] == {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cached_input_tokens": 0,
+        "missing": 1,
+    }
+    assert usage["tokens_day"] == {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cached_input_tokens": 0,
+        "missing": 0,
+    }
     migrated = store.reserve(
         "legacy-followup", 1, "2030-01", workflow="summary", model="deepseek-flash"
     )
@@ -99,7 +112,13 @@ def verify_legacy_ledger(root: Path) -> None:
         columns = {
             row[1] for row in connection.execute("PRAGMA table_info(summary_usage)")
         }
-    assert {"workflow", "model"} <= columns
+    assert {
+        "workflow",
+        "model",
+        "input_tokens",
+        "output_tokens",
+        "cached_input_tokens",
+    } <= columns
     print("PASS an old ledger migrates in place and reports old rows as uncategorized", flush=True)
 
 
@@ -190,6 +209,113 @@ def verify_cross_month(root: Path) -> None:
     # The same UTC day still counts the retroactive settlement against today.
     assert current["daily_spent"] == 3
     print("PASS settlement keeps the reservation's month while daily usage follows created_at", flush=True)
+
+
+def verify_token_rollup(root: Path) -> None:
+    store = SummaryUsageStore(root / "Token汇总")
+    month = "2030-01"
+    store.set_monthly_limit(10_000, month)
+
+    store.reserve("token-a", 10, month, workflow="summary", model="m1")
+    with closing(sqlite3.connect(store.database_path)) as connection:
+        pending = connection.execute(
+            "SELECT input_tokens, output_tokens, cached_input_tokens "
+            "FROM summary_usage WHERE request_id = 'token-a'"
+        ).fetchone()
+    assert pending == (None, None, None)
+    store.settle(
+        "token-a", 10, input_tokens=100, output_tokens=20, cached_input_tokens=25
+    )
+    store.reserve("token-b", 5, month, workflow="summary", model="m1")
+    store.settle(
+        "token-b", 5, input_tokens=50, output_tokens=10, cached_input_tokens=0
+    )
+
+    same_day = {
+        "input_tokens": 150,
+        "output_tokens": 30,
+        "cached_input_tokens": 25,
+        "missing": 0,
+    }
+    usage = store.get_usage(month)
+    assert usage["tokens_month"] == same_day
+    assert usage["tokens_day"] == same_day
+    assert usage["spent"] == 15 and usage["reserved"] == 0
+
+    # Legacy settlements without token details stay valid and count as missing.
+    store.reserve("token-legacy", 3, month)
+    store.settle("token-legacy", 3)
+    missing_once = {**same_day, "missing": 1}
+    usage = store.get_usage(month)
+    assert usage["tokens_month"] == missing_once
+    assert usage["tokens_day"] == missing_once
+
+    # Released and uncertain reservations never contribute token totals.
+    store.reserve("token-released", 2, month)
+    store.release("token-released")
+    store.reserve("token-uncertain", 2, month)
+    store.mark_uncertain("token-uncertain")
+    usage = store.get_usage(month)
+    assert usage["tokens_month"] == missing_once
+    assert usage["tokens_day"] == missing_once
+    with closing(sqlite3.connect(store.database_path)) as connection:
+        pending_rows = connection.execute(
+            "SELECT input_tokens, output_tokens, cached_input_tokens "
+            "FROM summary_usage WHERE request_id IN "
+            "('token-released', 'token-uncertain') ORDER BY request_id"
+        ).fetchall()
+    assert pending_rows == [(None, None, None), (None, None, None)]
+
+    # The monthly bucket follows the reservation month while the daily bucket
+    # follows the reservation's UTC day.
+    store.reserve("token-yesterday", 4, month)
+    store.settle(
+        "token-yesterday", 4,
+        input_tokens=200, output_tokens=40, cached_input_tokens=10,
+    )
+    yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).strftime(
+        "%Y-%m-%dT%H:%M:%S.%fZ"
+    )
+    with closing(sqlite3.connect(store.database_path)) as connection, connection:
+        connection.execute(
+            "UPDATE summary_usage SET created_at = ? WHERE request_id = ?",
+            (yesterday, "token-yesterday"),
+        )
+    usage = store.get_usage(month)
+    assert usage["tokens_month"] == {
+        "input_tokens": 350,
+        "output_tokens": 70,
+        "cached_input_tokens": 35,
+        "missing": 1,
+    }
+    assert usage["tokens_day"] == missing_once
+    assert usage["day"] == utc_day()
+
+    # A new store instance sees the same persisted rollup after a restart.
+    restarted = SummaryUsageStore(store.directory)
+    reopened = restarted.get_usage(month)
+    assert reopened["tokens_month"] == usage["tokens_month"]
+    assert reopened["tokens_day"] == usage["tokens_day"]
+
+    store.reserve("token-invalid", 1, month)
+    for invalid in (
+        {"input_tokens": 1},
+        {"input_tokens": 2, "output_tokens": 1, "cached_input_tokens": 3},
+        {"input_tokens": True, "output_tokens": 0, "cached_input_tokens": 0},
+        {"input_tokens": 2, "output_tokens": -1, "cached_input_tokens": 0},
+    ):
+        try:
+            store.settle("token-invalid", 1, **invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted an invalid token triplet")
+    store.release("token-invalid")
+    print(
+        "PASS token totals cover same-day settlements, legacy missing details, "
+        "released and uncertain rows, UTC day rollover, and restart",
+        flush=True,
+    )
 
 
 def verify_concurrency(root: Path) -> None:
@@ -400,6 +526,7 @@ if __name__ == "__main__":
         verify_daily_and_monthly(root)
         verify_day_rollover(root)
         verify_cross_month(root)
+        verify_token_rollup(root)
         verify_concurrency(root)
         verify_isolation(root)
         verify_breakdown(root)

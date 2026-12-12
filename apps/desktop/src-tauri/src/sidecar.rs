@@ -305,6 +305,7 @@ impl Sidecar {
             "enable" if data.is_some() => (Method::POST, "/automatic-organization/enable".to_string(), data),
             "disable" if data.is_none() => (Method::POST, "/automatic-organization/disable".to_string(), None),
             "result" if data.is_some() => (Method::POST, "/automatic-organization/result".to_string(), data),
+            "reports" if data.is_some() => (Method::POST, "/automatic-organization/reports".to_string(), data),
             _ => return Err(VALIDATION_FAILED.to_string()),
         };
         self.session()?.request(method, &path, body)

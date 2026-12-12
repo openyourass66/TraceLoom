@@ -56,6 +56,12 @@ const effectiveAvailable = computed(() => {
     ? current.available
     : Math.min(current.available, dailyAvailable.value)
 })
+const tokensMonth = computed(() =>
+  usage.value?.tokens_month ?? null,
+)
+const tokensDay = computed(() =>
+  usage.value?.tokens_day ?? null,
+)
 
 function formatUsd(value: number): string {
   return new Intl.NumberFormat('zh-CN', {
@@ -69,6 +75,10 @@ function formatUsd(value: number): string {
 
 function formatUsdInput(value: number): string {
   return (value / USD_MICRO_UNIT).toFixed(2)
+}
+
+function formatTokens(value: number): string {
+  return new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 0 }).format(value)
 }
 
 function parseUsdInput(value: string): number | null {
@@ -85,7 +95,7 @@ function taskLabel(name: string | null): string {
 }
 
 function modelLabel(name: string | null): string {
-  return name?.trim() ? name : '未分类'
+  return name?.trim() && name !== 'uncategorized' ? name : '未分类'
 }
 
 function applyUsage(next: SummaryUsage): void {
@@ -199,8 +209,16 @@ onBeforeUnmount(() => {
             <div><dt>已结算</dt><dd>{{ formatUsd(usage.spent) }}</dd></div>
             <div><dt>占用与待核对</dt><dd>{{ formatUsd(usage.reserved) }}</dd></div>
             <div><dt>月度限额</dt><dd>{{ formatUsd(usage.monthly_limit) }}</dd></div>
-            <div><dt>月度可用</dt><dd>{{ formatUsd(usage.available) }}</dd></div>
+            <div><dt>月度可用</dt><dd>{{ formatUsd(Math.max(0, usage.monthly_limit - usage.spent - usage.reserved)) }}</dd></div>
+            <template v-if="tokensMonth">
+              <div><dt>输入 Token</dt><dd>{{ formatTokens(tokensMonth.input_tokens) }}</dd></div>
+              <div><dt>输出 Token</dt><dd>{{ formatTokens(tokensMonth.output_tokens) }}</dd></div>
+              <div><dt>缓存命中输入</dt><dd>{{ formatTokens(tokensMonth.cached_input_tokens) }}</dd></div>
+            </template>
           </dl>
+          <p v-if="tokensMonth?.missing" class="usage-budget__hint">
+            本月有 {{ tokensMonth.missing }} 条已结算记录缺少 Token 明细，其余记录已正常汇总。
+          </p>
         </section>
 
         <section aria-labelledby="usage-budget-day">
@@ -216,9 +234,17 @@ onBeforeUnmount(() => {
               <dt>每日可用</dt>
               <dd>{{ dailyAvailable === null ? '按月控制' : formatUsd(dailyAvailable) }}</dd>
             </div>
+            <template v-if="tokensDay">
+              <div><dt>输入 Token</dt><dd>{{ formatTokens(tokensDay.input_tokens) }}</dd></div>
+              <div><dt>输出 Token</dt><dd>{{ formatTokens(tokensDay.output_tokens) }}</dd></div>
+              <div><dt>缓存命中输入</dt><dd>{{ formatTokens(tokensDay.cached_input_tokens) }}</dd></div>
+            </template>
           </dl>
-          <p v-else class="usage-budget__hint">
+          <p v-if="!dailySupported" class="usage-budget__hint">
             当前后端未提供每日预算数据，仍只按月度限额控制。
+          </p>
+          <p v-else-if="tokensDay?.missing" class="usage-budget__hint">
+            今日有 {{ tokensDay.missing }} 条已结算记录缺少 Token 明细，其余记录已正常汇总。
           </p>
         </section>
 

@@ -98,12 +98,43 @@ def _release(store: SummaryUsageStore, preview_id: str) -> None:
 
 
 def _settle(
-    store: SummaryUsageStore, preview_id: str, points: int
+    store: SummaryUsageStore,
+    preview_id: str,
+    points: int,
+    tokens: tuple[int, int, int] | None = None,
 ) -> dict[str, Any]:
     try:
-        return store.settle(preview_id, points)
+        if tokens is None:
+            return store.settle(preview_id, points)
+        input_tokens, output_tokens, cached_input_tokens = tokens
+        return store.settle(
+            preview_id,
+            points,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_input_tokens=cached_input_tokens,
+        )
     except (SummaryUsageUnavailable, SummaryReservationStateError):
         _fail(409, "SUMMARY_UNCERTAIN")
+
+
+def _token_counts(result: Any) -> tuple[int, int, int] | None:
+    """Return the provider's token triplet only when it is internally valid."""
+
+    values = (
+        getattr(result, "input_tokens", None),
+        getattr(result, "output_tokens", None),
+        getattr(result, "cached_input_tokens", None),
+    )
+    if any(
+        isinstance(value, bool) or not isinstance(value, int) or value < 0
+        for value in values
+    ):
+        return None
+    input_tokens, output_tokens, cached_input_tokens = values
+    if cached_input_tokens > input_tokens:
+        return None
+    return input_tokens, output_tokens, cached_input_tokens
 
 
 def cloud_rejection_label(error: DeepSeekRejected) -> str:
@@ -199,5 +230,11 @@ def run_cloud_request(
         _keep_uncertain(store, preview_id)
         _fail(409, "SUMMARY_UNCERTAIN")
 
+    tokens = _token_counts(result)
+    if tokens is None:
+        mark("uncertain")
+        _keep_uncertain(store, preview_id)
+        _fail(409, "SUMMARY_UNCERTAIN")
+
     mark("responded")
-    return result, _settle(store, preview_id, estimated)
+    return result, _settle(store, preview_id, estimated, tokens)

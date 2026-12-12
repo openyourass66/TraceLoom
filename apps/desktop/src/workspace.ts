@@ -111,6 +111,45 @@ export function updateAutomaticResult(record: AutomaticResult, action: 'edit' | 
     id: record.id, expected_updated_at: record.updated_at, action, content,
   } })
 }
+
+export type ReviewReportStatus = 'new' | 'saved' | 'ignored'
+export type ReviewReportAction = 'view' | 'save' | 'ignore' | 'reset'
+
+export interface ReviewReportQuery {
+  date_from: string
+  date_to: string
+  q?: string
+  action?: ReviewReportAction
+  fingerprint?: string
+}
+
+export interface ReviewReportTopic {
+  name: string
+  count: number
+}
+
+export interface ReviewReportItem {
+  entry_id: string
+  version: number
+  title: string
+  day: string
+  summary: string
+  category: string | null
+  keywords: string[]
+  tags: string[]
+}
+
+export interface ReviewReport {
+  fingerprint: string
+  status: ReviewReportStatus
+  total: number
+  topics: ReviewReportTopic[]
+  items: ReviewReportItem[]
+}
+
+export function reviewReports(data: ReviewReportQuery): Promise<ReviewReport> {
+  return invoke<ReviewReport>('workspace_auto_organization', { action: 'reports', data })
+}
 export type PrivacyLevel = 'normal' | 'private' | 'local_only'
 
 export const privacyLabels: Record<PrivacyLevel, string> = {
@@ -375,6 +414,8 @@ export interface SummaryUsage {
   daily_reserved?: number
   by_model?: UsageBreakdown[]
   by_task?: UsageBreakdown[]
+  tokens_month?: SummaryTokenUsage & { missing: number }
+  tokens_day?: SummaryTokenUsage & { missing: number }
 }
 
 export interface SummaryTokenUsage {

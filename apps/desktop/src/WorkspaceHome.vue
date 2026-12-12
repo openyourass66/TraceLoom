@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import ReviewReports from './ReviewReports.vue'
 import type { EntrySummary } from './workspace'
 
 const props = defineProps<{ entries: EntrySummary[]; ready: boolean; loading: boolean; error: string }>()
@@ -34,6 +35,7 @@ const dateFormatter = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium' })
           <div><dt>知识资料</dt><dd>{{ counts.note }}</dd></div>
           <div><dt>个人记忆</dt><dd>{{ counts.memory }}</dd></div>
         </dl>
+        <ReviewReports :entries="entries" :ready="ready" @open-entry="emit('openEntry', $event)" />
         <h3>最近记录</h3>
         <p v-if="!recent.length">资料库暂无记录。</p>
         <ul v-else class="home-recent">

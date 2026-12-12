@@ -68,6 +68,7 @@ BUSINESS_TABLES = frozenset(
         "memory_types",
         "memory_reviews",
         "relation_dismissals",
+        "report_decisions",
         "memory_revisions",
         "memory_source_history",
         "entities",
@@ -684,6 +685,8 @@ def _validate_restored_database(
     data_version: int,
 ) -> tuple[int, int]:
     reference_schema = _reference_schema(data_version)
+    if data_version < 15:
+        reference_schema = {row for row in reference_schema if row[2] != "report_decisions"}
     if data_version < 14:
         reference_schema = {row for row in reference_schema if row[2] != "relation_dismissals"}
     if data_version < 13:

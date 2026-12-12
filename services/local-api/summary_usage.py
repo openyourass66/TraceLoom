@@ -72,6 +72,9 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
 USAGE_OPTIONAL_COLUMNS: tuple[tuple[str, str], ...] = (
     ("workflow", "TEXT"),
     ("model", "TEXT"),
+    ("input_tokens", "INTEGER"),
+    ("output_tokens", "INTEGER"),
+    ("cached_input_tokens", "INTEGER"),
 )
 
 
@@ -158,8 +161,31 @@ def _validate_name(name: str | None, label: str) -> str | None:
     return name
 
 
+def _validate_tokens(
+    input_tokens: int | None,
+    output_tokens: int | None,
+    cached_input_tokens: int | None,
+) -> tuple[int, int, int] | None:
+    """Validate an all-or-nothing token triplet recorded at settlement."""
+
+    values = (input_tokens, output_tokens, cached_input_tokens)
+    if all(value is None for value in values):
+        return None
+    if any(value is None for value in values):
+        raise ValueError("token counts must be provided together")
+    input_value, output_value, cached_value = values
+    for value in (input_value, output_value, cached_value):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("token counts must be non-negative integers")
+    assert input_value is not None and output_value is not None
+    assert cached_value is not None
+    if cached_value > input_value:
+        raise ValueError("cached_input_tokens must not exceed input_tokens")
+    return input_value, output_value, cached_value
+
+
 def _migrate_usage_columns(connection: sqlite3.Connection) -> None:
-    """Add workflow and model columns to a ledger created before P1-B."""
+    """Add optional grouping and token columns to an older ledger."""
 
     columns = {
         str(row["name"]) for row in connection.execute("PRAGMA table_info(summary_usage)")
@@ -251,6 +277,35 @@ class SummaryUsageStore:
             for row in rows
         ]
 
+    def _tokens_in_transaction(
+        self, connection: sqlite3.Connection, where: str, value: str
+    ) -> dict[str, int]:
+        """Aggregate settled token counts around one month or one UTC day."""
+
+        row = connection.execute(
+            "SELECT "
+            "COALESCE(SUM(CASE WHEN status = 'settled' "
+            "THEN COALESCE(input_tokens, 0) ELSE 0 END), 0) AS input_tokens, "
+            "COALESCE(SUM(CASE WHEN status = 'settled' "
+            "THEN COALESCE(output_tokens, 0) ELSE 0 END), 0) AS output_tokens, "
+            "COALESCE(SUM(CASE WHEN status = 'settled' "
+            "THEN COALESCE(cached_input_tokens, 0) ELSE 0 END), 0) "
+            "AS cached_input_tokens, "
+            "COALESCE(SUM(CASE WHEN status = 'settled' AND ("
+            "input_tokens IS NULL OR output_tokens IS NULL "
+            "OR cached_input_tokens IS NULL) THEN 1 ELSE 0 END), 0) AS missing "
+            f"FROM summary_usage WHERE {where}",
+            (value,),
+        ).fetchone()
+        return {
+            "input_tokens": int(row["input_tokens"]) if row is not None else 0,
+            "output_tokens": int(row["output_tokens"]) if row is not None else 0,
+            "cached_input_tokens": (
+                int(row["cached_input_tokens"]) if row is not None else 0
+            ),
+            "missing": int(row["missing"]) if row is not None else 0,
+        }
+
     def _usage_in_transaction(
         self, connection: sqlite3.Connection, month: str, day: str | None = None
     ) -> dict[str, Any]:
@@ -305,6 +360,12 @@ class SummaryUsageStore:
             "daily_reserved": daily_reserved,
             "by_model": self._breakdown_in_transaction(connection, "model", month),
             "by_task": self._breakdown_in_transaction(connection, "workflow", month),
+            "tokens_month": self._tokens_in_transaction(
+                connection, "month = ?", month
+            ),
+            "tokens_day": self._tokens_in_transaction(
+                connection, "substr(created_at, 1, 10) = ?", day
+            ),
         }
 
     def _reservation(
@@ -411,21 +472,42 @@ class SummaryUsageStore:
             )
             return self._usage_in_transaction(connection, normalized, now[:10])
 
-    def settle(self, request_id: str, points: int) -> dict[str, Any]:
-        """Settle a reservation at no more than the reserved point cost."""
+    def settle(
+        self,
+        request_id: str,
+        points: int,
+        *,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        cached_input_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        """Settle a reservation and atomically record optional token counts."""
 
         request_id = _validate_request_id(request_id)
         points = _validate_points(points)
+        tokens = _validate_tokens(
+            input_tokens, output_tokens, cached_input_tokens
+        )
         with self._transaction() as connection:
             row = self._reservation(connection, request_id)
             if row is None or row["status"] != "reserved":
                 raise SummaryReservationStateError("SUMMARY_UNCERTAIN")
             if points > int(row["points"]):
                 raise SummaryReservationStateError("SUMMARY_UNCERTAIN")
+            input_value, output_value, cached_value = tokens or (None, None, None)
             updated = connection.execute(
                 "UPDATE summary_usage SET points = ?, status = 'settled', "
-                "updated_at = ? WHERE request_id = ? AND status = 'reserved'",
-                (points, utc_now(), request_id),
+                "updated_at = ?, input_tokens = ?, output_tokens = ?, "
+                "cached_input_tokens = ? "
+                "WHERE request_id = ? AND status = 'reserved'",
+                (
+                    points,
+                    utc_now(),
+                    input_value,
+                    output_value,
+                    cached_value,
+                    request_id,
+                ),
             )
             if updated.rowcount != 1:
                 raise SummaryReservationStateError("SUMMARY_UNCERTAIN")

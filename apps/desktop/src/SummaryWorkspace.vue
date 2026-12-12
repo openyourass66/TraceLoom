@@ -144,7 +144,7 @@ function describeSummaryError(
     SUMMARY_SOURCE_UNAVAILABLE: '原文已不可用，请选择其他条目。',
     SUMMARY_SOURCE_EMPTY: cloud ? '原文开头没有可发送的内容。' : '原文开头没有可供演练的内容。',
     SUMMARY_BUDGET_EXCEEDED: cloud
-      ? '本月可用美元额度不足以覆盖本次预留，请调整月度预算后重新预览。'
+      ? '可用额度不足，请在「文件 → 模型设置 → 预算与费用」核对每日和本月限额，然后重新预览。'
       : '本月可用演练点不足，请调整额度后重新预览。',
     SUMMARY_BUDGET_INVALID: cloud
       ? '美元预算必须保留两位小数，且不超过 10,000 美元。'
@@ -544,7 +544,7 @@ onBeforeUnmount(() => {
             </p>
             <p v-if="insufficient" class="summary-warning" role="alert">
               {{ isCloud
-                ? '可用美元额度不足以覆盖本次费用预留上限，请先调整月度预算。'
+                ? '可用额度不足，请在「文件 → 模型设置 → 预算与费用」核对每日和本月限额，然后重新预览。'
                 : '可用演练点不足以覆盖本次上限，请先调整额度。' }}
             </p>
             <p v-if="isCloud" class="summary-consent" role="note">
