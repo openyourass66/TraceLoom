@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import type { EntrySummary } from './workspace'
 
 const props = defineProps<{ entries: EntrySummary[]; ready: boolean; loading: boolean; error: string }>()
-const emit = defineEmits<{ openEntry: [EntrySummary]; newJournal: []; newNote: []; retry: [] }>()
+const emit = defineEmits<{ openEntry: [EntrySummary]; newJournal: []; newNote: []; review: []; retry: [] }>()
 
 const counts = computed(() => {
   const total = { journal: 0, note: 0, memory: 0 }
@@ -22,6 +22,7 @@ const dateFormatter = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium' })
       <div class="home-actions">
         <button type="button" class="button button--primary" @click="emit('newJournal')">记录今天</button>
         <button type="button" class="button" @click="emit('newNote')">新建笔记</button>
+        <button type="button" class="button" :disabled="!ready" @click="emit('review')">待审核记忆</button>
       </div>
       <p v-if="error" role="alert">
         {{ error }} <button type="button" class="button" :disabled="!ready || loading" @click="emit('retry')">重试</button>

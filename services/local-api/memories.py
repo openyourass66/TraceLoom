@@ -40,6 +40,7 @@ from entries import (
     write_transaction,
 )
 from privacy import PrivacyLevel, entry_privacy, set_entry_privacy, strongest_privacy
+from memory_types import MemoryType, set_memory_type
 from search import sync_search_entry
 
 if TYPE_CHECKING:
@@ -114,6 +115,8 @@ class MemoryWrite(EntryCreate):
     """Create payload for a memory entry, including its sources."""
 
     kind: Literal["memory"]
+    memory_type: MemoryType | None = None
+    review_id: StrictStr | None = Field(default=None, min_length=36, max_length=36)
     nature: Literal["fact", "opinion", "inference"]
     sources: list[MemorySourceRequest] = Field(
         min_length=1, max_length=MEMORY_SOURCE_MAX_COUNT
@@ -227,8 +230,9 @@ def _load_state(
 ) -> sqlite3.Row:
     row = connection.execute(
         "SELECT e.id, e.version, e.deleted_at, e.is_private, "
-        "m.nature, m.locked, m.forgotten_at, m.sources "
+        "t.memory_type, m.nature, m.locked, m.forgotten_at, m.sources "
         "FROM entries e LEFT JOIN memory_state m ON m.entry_id = e.id "
+        "LEFT JOIN memory_types t ON t.entry_id = e.id "
         "WHERE e.id = ?",
         (memory_id,),
     ).fetchone()
@@ -341,6 +345,7 @@ def _snapshot_from_payload(
         "private": privacy != "normal",
         "privacy_level": privacy,
         "nature": payload.nature,
+        "memory_type": payload.memory_type,
         "sources": [_copy_source(source) for source in sources],
     }
 
@@ -443,6 +448,7 @@ def _memory_payload(
 ) -> dict[str, Any]:
     return {
         "nature": state["nature"],
+        "memory_type": state["memory_type"],
         "locked": bool(state["locked"]),
         "sources": _decorate_sources(connection, _load_sources(state["sources"])),
     }
@@ -456,12 +462,7 @@ def _entry_with_memory(
     ).fetchone()
     if row is None:
         _not_found()
-    state = connection.execute(
-        "SELECT nature, locked, sources FROM memory_state WHERE entry_id = ?",
-        (memory_id,),
-    ).fetchone()
-    if state is None:
-        _not_found()
+    state = _load_state(connection, memory_id, allow_deleted=True)
     entry = row_to_entry(row)
     entry["privacy_level"] = entry_privacy(connection, memory_id, entry["private"])
     entry["memory"] = _memory_payload(connection, state)
@@ -548,7 +549,12 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
                     (memory_id, payload.nature, _dump_sources(sources)),
                 )
                 set_entry_privacy(connection, memory_id, privacy)
+                set_memory_type(connection, memory_id, payload.memory_type)
                 snapshot = _snapshot_from_payload(payload, sources, privacy)
+                if payload.review_id:
+                    from memory_reviews import consume_review
+
+                    snapshot["review"] = consume_review(connection, payload, sources)
                 _save_revision(connection, memory_id, 1, now, snapshot)
                 _register_sources(connection, memory_id, sources)
                 sync_search_entry(connection, memory_id)
@@ -567,11 +573,14 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
                 state = _load_state(connection, memory_id, allow_deleted=False)
                 if int(state["version"]) != payload.expected_version:
                     _version_conflict()
-                sources, inherited = _resolve_sources(
-                    connection,
-                    payload.sources,
-                    _load_sources(state["sources"]),
-                )
+                previous = _load_sources(state["sources"])
+                if payload.review_id:
+                    if state["locked"]:
+                        raise HTTPException(409, "MEMORY_LOCKED")
+                    requested = {_source_key(source.model_dump()) for source in payload.sources}
+                    if any(_source_key(source) not in requested for source in previous):
+                        raise HTTPException(409, "REVIEW_SOURCE_MISMATCH")
+                sources, inherited = _resolve_sources(connection, payload.sources, previous)
                 current = entry_privacy(connection, memory_id, bool(state["is_private"]))
                 chosen = "local_only" if payload.private and current == "normal" else current
                 privacy = strongest_privacy(chosen, inherited)
@@ -593,6 +602,14 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
                 )
                 set_entry_privacy(connection, memory_id, privacy)
                 snapshot = _snapshot_from_payload(payload, sources, privacy)
+                if payload.review_id:
+                    from memory_reviews import consume_review
+
+                    snapshot["review"] = consume_review(connection, payload, sources)
+                if "memory_type" in payload.model_fields_set:
+                    set_memory_type(connection, memory_id, payload.memory_type)
+                else:
+                    snapshot["memory_type"] = state["memory_type"]
                 _save_revision(connection, memory_id, version, now, snapshot)
                 _register_sources(connection, memory_id, sources)
                 sync_search_entry(connection, memory_id)
@@ -608,7 +625,8 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
             with read_connection(workspace) as connection:
                 _load_state(connection, memory_id, allow_deleted=True)
                 rows = connection.execute(
-                    "SELECT version, saved_at FROM memory_revisions "
+                    "SELECT version, saved_at, json_extract(snapshot, '$.event_date') AS event_date, "
+                    "json_extract(snapshot, '$.review.id') IS NOT NULL AS reviewed FROM memory_revisions "
                     "WHERE memory_id = ? ORDER BY version DESC",
                     (memory_id,),
                 ).fetchall()
@@ -617,7 +635,8 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
                 status_code=500, detail="MEMORY_READ_FAILED"
             ) from None
         return [
-            {"version": int(row["version"]), "saved_at": row["saved_at"]}
+            {"version": int(row["version"]), "saved_at": row["saved_at"],
+             "event_date": row["event_date"], "reviewed": bool(row["reviewed"])}
             for row in rows
         ]
 
@@ -708,6 +727,8 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
                 )
                 set_entry_privacy(connection, memory_id, privacy)
                 restored = _saved_snapshot(values, nature, sources, privacy)
+                restored["memory_type"] = snapshot.get("memory_type")
+                set_memory_type(connection, memory_id, restored["memory_type"])
                 _save_revision(connection, memory_id, version, now, restored)
                 _register_sources(connection, memory_id, sources)
                 sync_search_entry(connection, memory_id)

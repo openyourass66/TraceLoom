@@ -75,7 +75,7 @@ def verify(command, root):
             return call(port, "POST", "/exports", {"path": str(export_path), "include_private": private}, expect=expect)
 
         (backup,) = (data_dir / "backups").glob("pre-v4-*.sqlite3")
-        for path, version in ((backup, 3), (database, 12)):
+        for path, version in ((backup, 3), (database, 13)):
             with closing(sqlite3.connect(path)) as connection:
                 assert connection.execute("PRAGMA user_version").fetchone() == (version,)
                 assert connection.execute("PRAGMA foreign_key_check").fetchall() == []

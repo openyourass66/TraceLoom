@@ -65,6 +65,8 @@ BUSINESS_TABLES = frozenset(
         "entries",
         "entry_originals",
         "memory_state",
+        "memory_types",
+        "memory_reviews",
         "memory_revisions",
         "memory_source_history",
         "entities",
@@ -273,6 +275,7 @@ def _has_private_content(workspace: Workspace) -> bool:
             "(SELECT COUNT(*) FROM cloud_audit WHERE is_private = 1) + "
             "(SELECT COUNT(*) FROM automatic_results WHERE is_private = 1) + "
             "(SELECT COUNT(*) FROM entities WHERE is_private = 1) + "
+            "(SELECT COUNT(*) FROM memory_reviews WHERE is_private = 1) + "
             "(SELECT COUNT(*) FROM relations WHERE is_private = 1)"
         ).fetchone()
     return bool(row and int(row[0]) > 0)
@@ -680,6 +683,8 @@ def _validate_restored_database(
     data_version: int,
 ) -> tuple[int, int]:
     reference_schema = _reference_schema(data_version)
+    if data_version < 13:
+        reference_schema = {row for row in reference_schema if row[2] not in {"memory_types", "memory_reviews"}}
     if data_version == 4:
         reference_schema = {row for row in reference_schema if row[2] != "entry_revisions"}
     if data_version < 6:

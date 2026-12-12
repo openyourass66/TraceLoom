@@ -380,6 +380,8 @@ def create_memory_candidates_router(
 ) -> APIRouter:
     """Create the fixed memory-candidate routes for one workspace."""
 
+    from memory_reviews import review_router
+
     router = APIRouter()
     ledger_dir = Path(usage_dir) if usage_dir is not None else workspace.data_dir
     cloud_store: SummaryUsageStore = open_cloud_ledger(ledger_dir)
@@ -476,4 +478,5 @@ def create_memory_candidates_router(
     def memory_candidate_cancel(payload: MemoryCandidateGenerateRequest) -> dict[str, bool]:
         return {"canceled": previews.take(payload.preview_id) is not None}
 
+    router.include_router(review_router(workspace))
     return router

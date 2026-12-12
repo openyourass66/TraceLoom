@@ -7,6 +7,7 @@ import {
   isWorkspaceError,
   memoryHistory,
   memoryNatureLabels,
+  memoryTypeLabels,
   memoryRevision,
   restoreEntryRevision,
   restoreMemoryRevision,
@@ -31,10 +32,18 @@ const memory = computed(() => props.entryKind === 'memory')
 const canUseRevision = computed(() => props.canRestore && !loading.value && !restoring.value &&
   revision.value && revision.value.version !== versions.value[0]?.version)
 
+const byEvent = ref(false)
+const orderedVersions = computed(() => {
+  if (!byEvent.value) return versions.value
+  return [...versions.value].sort((a, b) =>
+    (a.event_date || a.saved_at.slice(0, 10)).localeCompare(b.event_date || b.saved_at.slice(0, 10))
+    || a.version - b.version)
+})
+
 const comparison = computed(() => {
   if (!current.value || !revision.value) return []
   const { memory, ...entry } = current.value
-  const active = memory ? { ...entry, nature: memory.nature, sources: memory.sources } : entry
+  const active = memory ? { ...entry, memory_type: memory.memory_type, nature: memory.nature, sources: memory.sources } : entry
   return [
     { label: '所选版本', content: revision.value.snapshot, time: revision.value.saved_at },
     { label: '当前已保存版本', content: active, time: entry.updated_at },
@@ -123,6 +132,9 @@ onBeforeUnmount(() => { request += 1 })
       <div class="dialog__body">
         <p v-if="error" class="history-error" role="alert">{{ error }}</p>
         <button v-if="error && !current" type="button" class="button" @click="load">重试</button>
+        <label v-if="memory && versions.length > 1" class="private-field">
+          <input v-model="byEvent" type="checkbox" /> 按事件日期从早到晚排列，缺失时用保存日期
+        </label>
         <div v-if="versions.length" class="property-field">
           <label for="entry-history-version">要查看的版本</label>
           <select
@@ -131,8 +143,8 @@ onBeforeUnmount(() => { request += 1 })
             :disabled="restoring"
             @change="selectVersion(Number(($event.target as HTMLSelectElement).value))"
           >
-            <option v-for="item in versions" :key="item.version" :value="item.version">
-              第 {{ item.version }} 版 · {{ formatTime(item.saved_at) }}
+            <option v-for="item in orderedVersions" :key="item.version" :value="item.version">
+              第 {{ item.version }} 版 · {{ item.event_date ? '事件 ' + item.event_date + ' · ' : '' }}{{ item.reviewed ? '已审核 · ' : '' }}保存于 {{ formatTime(item.saved_at) }}
             </option>
           </select>
         </div>
@@ -145,10 +157,11 @@ onBeforeUnmount(() => { request += 1 })
             <small>{{ formatTime(side.time) }}</small>
             <p><strong>{{ side.content.title }}</strong></p>
             <p>
-              <span v-if="'nature' in side.content">{{ memoryNatureLabels[side.content.nature] }} · </span>
+              <span v-if="'nature' in side.content">{{ side.content.memory_type ? memoryTypeLabels[side.content.memory_type] : '未分类' }} · {{ memoryNatureLabels[side.content.nature] }} · </span>
               事件日期 {{ side.content.event_date || '未填写' }}
               <span v-if="side.content.private"> · 私密</span>
             </p>
+            <p v-if="'review' in side.content && side.content.review">已审核 · 提交于 {{ formatTime(side.content.review.queued_at) }}</p>
             <p v-if="side.content.category">分类 · {{ side.content.category }}</p>
             <p v-if="side.content.tags.length">标签 · {{ side.content.tags.join('、') }}</p>
             <pre class="history-text">{{ side.content.body }}</pre>

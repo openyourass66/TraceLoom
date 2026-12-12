@@ -549,6 +549,10 @@ fn memory_candidate_path(action: &str) -> Result<&'static str, String> {
         "preview" => Ok("/memory-candidates/preview"),
         "generate" => Ok("/memory-candidates/generate"),
         "cancel" => Ok("/memory-candidates/cancel"),
+        "queue" => Ok("/memory-candidates/queue"),
+        "reviews" => Ok("/memory-candidates/reviews"),
+        "compare" => Ok("/memory-candidates/compare"),
+        "dismiss" => Ok("/memory-candidates/dismiss"),
         _ => Err(VALIDATION_FAILED.to_string()),
     }
 }
@@ -877,6 +881,10 @@ mod tests {
         for (action, path) in [
             ("preview", "/memory-candidates/preview"),
             ("generate", "/memory-candidates/generate"),
+            ("queue", "/memory-candidates/queue"),
+            ("reviews", "/memory-candidates/reviews"),
+            ("compare", "/memory-candidates/compare"),
+            ("dismiss", "/memory-candidates/dismiss"),
         ] {
             assert_eq!(memory_candidate_path(action).unwrap(), path);
         }

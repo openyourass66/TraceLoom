@@ -25,6 +25,7 @@ import RelationshipsWorkspace from './RelationshipsWorkspace.vue'
 import SummaryWorkspace from './SummaryWorkspace.vue'
 import TimelineWorkspace from './TimelineWorkspace.vue'
 import WorkspaceHome from './WorkspaceHome.vue'
+import MemoryReview from './MemoryReview.vue'
 import WorkspaceMenu from './WorkspaceMenu.vue'
 import type { NamedEndpoint } from './relationships'
 import { useEntrySearch } from './useEntrySearch'
@@ -41,6 +42,8 @@ import {
   listEntries,
   lockMemory,
   memoryNatureLabels,
+  memoryTypeLabels,
+  type MemoryType,
   openWorkspaceLibrary,
   privacyLabels,
   rebuildSearchIndex,
@@ -96,6 +99,7 @@ interface Draft {
   deletedAt: string | null
   createdAt: string | null
   updatedAt: string | null
+  memoryType: MemoryType | ''
   nature: MemoryNature | ''
   locked: boolean
   sources: MemorySource[]
@@ -110,6 +114,7 @@ interface DraftSnapshot {
   tagsText: string
   private: boolean
   privacyLevel: PrivacyLevel
+  memoryType: MemoryType | ''
   nature: MemoryNature | ''
   sources: MemorySourceRequest[]
 }
@@ -169,7 +174,9 @@ const organizationOpen = ref(false)
 const organizationBusy = ref(false)
 const organization = ref<Organization>({ categories: [], entries: {} })
 const organizationView = ref<OrganizationView>('active')
+const reviewOpen = ref(false)
 const categoryFilter = ref('')
+const memoryTypeFilter = ref<MemoryType | ''>('')
 const kindFilter = ref<EntryKind | 'all'>('all')
 const activeEntries = ref<EntrySummary[]>([])
 const trashedEntries = ref<EntrySummary[]>([])
@@ -192,7 +199,7 @@ const {
   firstPage: runSearch,
   loadMore: loadMoreSearchResults,
   resetFilters: resetSearchFilters,
-} = useEntrySearch(() => view.value === 'active', () => isReady.value, kindFilter, organizationView, categoryFilter)
+} = useEntrySearch(() => view.value === 'active', () => isReady.value, kindFilter, organizationView, categoryFilter, memoryTypeFilter)
 
 const selectedId = ref<string | null>(null)
 const draft = ref<Draft | null>(null)
@@ -296,6 +303,7 @@ const filteredEntries = computed<Array<EntrySummary & Partial<Pick<EntrySearchRe
     return (kindFilter.value === 'all' || entry.kind === kindFilter.value)
       && (Boolean(state?.archived) === (organizationView.value === 'archived'))
       && (organizationView.value !== 'favorite' || state?.favorite)
+      && (kindFilter.value !== 'memory' || !memoryTypeFilter.value || entry.memory_type === memoryTypeFilter.value)
       && (!categoryFilter.value || entry.category === categoryFilter.value || state?.categories.includes(categoryFilter.value))
   })
 })
@@ -499,6 +507,7 @@ function emptyDraft(kind: EntryKind): Draft {
     deletedAt: null,
     createdAt: null,
     updatedAt: null,
+    memoryType: '',
     nature: '',
     locked: false,
     sources: [],
@@ -520,6 +529,7 @@ function draftFromEntry(entry: Entry): Draft {
     deletedAt: entry.deleted_at,
     createdAt: entry.created_at,
     updatedAt: entry.updated_at,
+    memoryType: entry.memory?.memory_type ?? '',
     nature: entry.memory?.nature ?? '',
     locked: entry.memory?.locked ?? false,
     sources: entry.memory?.sources ?? [],
@@ -536,6 +546,7 @@ function snapshotDraft(current: Draft): DraftSnapshot {
     tagsText: current.tagsText,
     private: current.private,
     privacyLevel: current.privacyLevel ?? (current.private ? 'local_only' : 'normal'),
+    memoryType: current.memoryType,
     nature: current.nature,
     sources: current.sources.map(({ entry_id, version, start, end }) => ({ entry_id, version, start, end })),
   }
@@ -551,6 +562,7 @@ function snapshotsEqual(left: DraftSnapshot, right: DraftSnapshot): boolean {
     left.tagsText === right.tagsText &&
     left.private === right.private &&
     left.privacyLevel === (right.privacyLevel ?? (right.private ? 'local_only' : 'normal')) &&
+    left.memoryType === right.memoryType &&
     left.nature === right.nature &&
     left.sources.length === right.sources.length &&
     left.sources.every((source, index) => {
@@ -1138,7 +1150,7 @@ function openProperties(focusDate = false): void {
   propertiesOpen.value = true
   void nextTick(() => {
     const field = focusDate ? dateInput.value : draft.value?.kind === 'memory'
-      ? document.getElementById('memory-nature') : kindInput.value
+      ? document.getElementById(draft.value.memoryType ? 'memory-nature' : 'memory-type') : kindInput.value
     field?.focus()
   })
 }
@@ -1245,6 +1257,7 @@ function applySavedEntry(
     target.tagsText = entry.tags.join('，')
     target.private = entry.private
     target.privacyLevel = entry.privacy_level ?? (entry.private ? 'local_only' : 'normal')
+    target.memoryType = entry.memory?.memory_type ?? ''
     target.nature = entry.memory?.nature ?? ''
     target.locked = entry.memory?.locked ?? false
     target.sources = entry.memory?.sources ?? []
@@ -1296,13 +1309,18 @@ async function saveDraft(): Promise<void> {
       return
     }
     if (target.kind === 'memory') {
+      if (!savedSnapshot.memoryType && !target.id) {
+        setFeedback('请选择记忆类型。', 'error')
+        openProperties()
+        return
+      }
       if (!savedSnapshot.nature) {
         setFeedback('请选择记忆的信息性质。', 'error')
         openProperties()
         return
       }
       const memory: MemoryWriteData = {
-        ...writeData(target), kind: 'memory', nature: savedSnapshot.nature, sources: savedSnapshot.sources,
+        ...writeData(target), kind: 'memory', memory_type: savedSnapshot.memoryType || null, nature: savedSnapshot.nature, sources: savedSnapshot.sources,
       }
       saved = target.id === null || target.version === null
         ? await createMemory(memory)
@@ -2025,6 +2043,7 @@ function resetLibraryState(): void {
   organization.value = { categories: [], entries: {} }
   organizationView.value = 'active'
   categoryFilter.value = ''
+  memoryTypeFilter.value = ''
   organizationOpen.value = false
   clearEditor()
   view.value = 'active'
@@ -2372,6 +2391,10 @@ onBeforeUnmount(() => {
             <option value="favorite">收藏</option>
             <option value="archived">已归档</option>
           </select>
+          <select v-if="kindFilter === 'memory'" v-model="memoryTypeFilter" aria-label="筛选记忆类型">
+            <option value="">全部记忆类型</option>
+            <option v-for="(label, value) in memoryTypeLabels" :key="value" :value="value">{{ label }}</option>
+          </select>
           <select v-model="categoryFilter" aria-label="资料分类">
             <option value="">全部分类</option>
             <option v-for="name in organization.categories" :key="name" :value="name">{{ name }}</option>
@@ -2425,7 +2448,7 @@ onBeforeUnmount(() => {
                 <span class="entry-text">
                   <span class="entry-title">{{ entry.title || '未命名条目' }}</span>
                   <span class="entry-detail">
-                    <span>{{ entryKindLabels[entry.kind] }}</span>
+                    <span>{{ entry.memory_type ? memoryTypeLabels[entry.memory_type] + '记忆' : entryKindLabels[entry.kind] }}</span>
                     <span>{{ entry.event_date || formatLocalDate(entry.created_at) }}</span>
                     <span v-if="entry.private" class="entry-private">
                       <span class="symbol" aria-hidden="true">&#xE72E;</span>
@@ -2475,6 +2498,7 @@ onBeforeUnmount(() => {
           :loading="listLoading"
           :error="listError"
           @open-entry="selectEntry"
+          @review="reviewOpen = true"
           @new-journal="requestNewEntry('journal')"
           @new-note="requestNewEntry('note')"
           @retry="refreshLists"
@@ -2590,6 +2614,13 @@ onBeforeUnmount(() => {
                 </select>
               </div>
               <template v-if="draft.kind === 'memory'">
+                <div class="property-field">
+                  <label for="memory-type">记忆类型</label>
+                  <select id="memory-type" v-model="draft.memoryType">
+                    <option value="" disabled>{{ draft.id ? '未分类' : '选择记忆类型' }}</option>
+                    <option v-for="(label, value) in memoryTypeLabels" :key="value" :value="value">{{ label }}</option>
+                  </select>
+                </div>
                 <div class="property-field memory-nature-field">
                   <label for="memory-nature">信息性质</label>
                   <select id="memory-nature" v-model="draft.nature">
@@ -2619,6 +2650,7 @@ onBeforeUnmount(() => {
                 />
                 <div class="document-meta">
                   <span>{{ entryKindLabels[draft.kind] }}</span>
+                  <span v-if="draft.kind === 'memory'">{{ draft.memoryType ? memoryTypeLabels[draft.memoryType] : '未分类' }}</span>
                   <span v-if="draft.kind === 'memory' && draft.nature">{{ memoryNatureLabels[draft.nature] }}</span>
                   <span v-if="draft.kind === 'memory' && draft.locked">已锁定</span>
                   <button v-if="draft.eventDate" type="button" class="document-date" aria-label="更改事件日期" @click="openProperties(true)">
@@ -2781,6 +2813,7 @@ onBeforeUnmount(() => {
       @use-draft="useSummaryAsDraft"
     />
 
+    <MemoryReview v-if="reviewOpen" :entries="activeEntries" @close="reviewOpen = false" @saved="refreshLists" />
     <MemoryCandidateWorkspace
       v-if="memoryCandidateTarget"
       :entry-id="memoryCandidateTarget.entryId"

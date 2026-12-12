@@ -6,6 +6,7 @@ import {
   memoryCandidateGenerate,
   memoryCandidatePreview,
   memoryCandidateCancel,
+  queueMemory,
   summaryBudget,
   summaryStatus,
   workspaceErrorText,
@@ -64,6 +65,8 @@ const statusLoading = ref(false)
 const previewLoading = ref(false)
 const budgetSaving = ref(false)
 const generating = ref(false)
+const queueing = ref(false)
+const queueNotice = ref('')
 
 const statusError = ref('')
 const previewError = ref('')
@@ -79,7 +82,7 @@ let budgetRequest = 0
 let generateRequest = 0
 
 const busy = computed(() =>
-  statusLoading.value || previewLoading.value || budgetSaving.value || generating.value,
+  statusLoading.value || previewLoading.value || budgetSaving.value || generating.value || queueing.value,
 )
 const pendingLimit = computed(() => parseUsdInput(String(limitInput.value)))
 const budgetPending = computed(() =>
@@ -238,6 +241,7 @@ function clearOutput(notice = ''): void {
   if (ticket) void memoryCandidateCancel(ticket).catch(() => undefined)
   preview.value = null
   result.value = null
+  queueNotice.value = ''
   frozenSelection.value = null
   requestedSelection.value = null
   generateError.value = ''
@@ -493,6 +497,7 @@ async function generate(): Promise<void> {
       generateError.value = '服务返回的来源与当前选段不一致，请重新预览。'
       return
     }
+    queueNotice.value = ''
     result.value = next
     usage.value = next.usage
   } catch (error) {
@@ -502,6 +507,21 @@ async function generate(): Promise<void> {
     }
   } finally {
     if (ticket === generateRequest) generating.value = false
+  }
+}
+
+async function enqueue(): Promise<void> {
+  const source = result.value?.source ?? preview.value?.source
+  if (!source?.excerpt || busy.value) return
+  const candidate = result.value?.candidate
+  queueing.value = true
+  try {
+    await queueMemory(source, candidate?.title || source.title || '原文选段', candidate?.body || source.excerpt)
+    queueNotice.value = '已加入首页的待审核记忆。'
+  } catch {
+    queueNotice.value = '无法加入待审核，请重新核对来源。'
+  } finally {
+    queueing.value = false
   }
 }
 
@@ -757,8 +777,11 @@ onBeforeUnmount(() => {
 
       <footer class="candidate-footer">
         <p class="candidate-hint">
-          记忆草稿在编辑器中保存后才会写入资料库。
+          {{ queueNotice || '加入待审核仅保存在本机，确认后才会成为记忆。' }}
         </p>
+        <button v-if="result?.candidate || preview?.source" type="button" class="button" :disabled="busy" @click="enqueue">
+          {{ result?.candidate ? '候选待审核' : '选段待审核' }}
+        </button>
         <button
           v-if="!result"
           type="button"

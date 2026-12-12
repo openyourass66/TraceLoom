@@ -58,7 +58,7 @@ def verify(command, root):
         with closing(sqlite3.connect(backup)) as connection:
             assert connection.execute("PRAGMA user_version").fetchone() == (2,)
         with closing(sqlite3.connect(database)) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone() == (12,)
+            assert connection.execute("PRAGMA user_version").fetchone() == (13,)
             assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
             assert connection.execute("SELECT entry_id FROM entry_originals").fetchone() == (source_id,)
         assert blob.read_bytes() == raw
@@ -72,14 +72,22 @@ def verify(command, root):
         whole_source = {"entry_id": journal["id"], "version": 1, "start": None, "end": None}
         data_v1 = {
             "kind": "memory", "title": "长期手记", "body": "较早的记忆",
-            "nature": "opinion", "event_date": "2026-11-03", "tags": ["旅行"],
+            "memory_type": "idea", "nature": "opinion", "event_date": "2026-11-03", "tags": ["旅行"],
             "sources": [old_source, whole_source],
         }
         call(port, "POST", "/memories", data_v1, expect=401, authorized=False)
         call(port, "POST", "/memories", {**data_v1, "sources": []}, expect=422)
         call(port, "POST", "/memories", {**data_v1, "sources": [{**old_source, "version": 2}]}, expect=409)
         call(port, "POST", "/memories", {**data_v1, "sources": [{**old_source, "end": 200}]}, expect=422)
+        call(port, "POST", "/memories", {**data_v1, "memory_type": "invalid"}, expect=422)
         first = call(port, "POST", "/memories", data_v1, expect=201)
+        assert first["memory"]["memory_type"] == "idea"
+        for endpoint in ("/search", "/timeline"):
+            query = {"memory_type": "idea", "date_from": "2026-11-03", "kind": "memory"}
+            matches = call(port, "POST", endpoint, query)["results"]
+            assert [(item["id"], item["memory_type"]) for item in matches] == [(first["id"], "idea")]
+            assert not call(port, "POST", endpoint, {**query, "memory_type": "person"})["results"]
+        assert next(item for item in call(port, "GET", "/entries") if item["id"] == first["id"])["memory_type"] == "idea"
         memory_id = first["id"]
         path = f"/memories/{memory_id}"
         entry_path = f"/entries/{memory_id}"
@@ -115,13 +123,15 @@ def verify(command, root):
         locked = call(port, "POST", path + "/lock", {"locked": True, "expected_version": promoted["version"]})
         assert locked["memory"]["locked"]
         next_input = {**data_v1, "body": "手工修订内容", "event_date": "2026-12-11",
-                      "nature": "fact", "expected_version": locked["version"]}
+                      "memory_type": "state", "nature": "fact", "expected_version": locked["version"]}
         second = call(port, "PUT", path, next_input)
+        assert second["memory"]["memory_type"] == "state"
         assert second["memory"]["locked"] and second["private"]
         assert find(port, "手工修订内容") == [memory_id] and find(port, "较早的记忆") == []
         history = call(port, "GET", path + "/history")
         assert [row["version"] for row in history] == [second["version"], first["version"]]
         old = call(port, "POST", path + "/revision", {"version": first["version"]})
+        assert old["snapshot"]["memory_type"] == "idea"
         assert old["snapshot"]["body"] == first["body"]
         assert old["snapshot"]["privacy_level"] == "local_only"
         assert old["snapshot"]["sources"][0]["excerpt"] == "😀乙"
@@ -143,6 +153,7 @@ def verify(command, root):
         })
         assert restored["id"] == memory_id and restored["version"] > second["version"]
         assert restored["body"] == first["body"] and restored["event_date"] == first["event_date"]
+        assert restored["memory"]["memory_type"] == "idea"
         assert restored["private"] and restored["memory"]["locked"]
         assert len(call(port, "GET", path + "/history")) == 3
         print("PASS Unicode fragments, source changes, privacy, lock, history, conflict and rollback", flush=True)
@@ -154,6 +165,7 @@ def verify(command, root):
             exported = next(row for row in manifest["entries"] if row["id"] == memory_id)
             assert exported["memory"]["sources"][0]["entry_id"] == source_id
             assert exported["memory"]["sources"][0]["version"] == 1
+            assert exported["memory"]["memory_type"] == "idea"
             assert "history" not in exported["memory"]
 
         deleted = call(port, "POST", entry_path + "/trash", {"expected_version": restored["version"]})

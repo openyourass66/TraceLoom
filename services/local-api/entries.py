@@ -22,7 +22,7 @@ from markdown_projection import create_markdown_schema, queue_markdown_repair
 from privacy import PrivacyLevel, create_privacy_schema, entry_privacy, set_entry_privacy, strongest_privacy
 from search import rebuild_search_index, sync_search_entry
 
-DATA_VERSION = 12
+DATA_VERSION = 13
 DATABASE_FILENAME = "zhiji.sqlite3"
 ORIGINALS_DIRNAME = "originals"
 STAGING_DIRNAME = "staging"
@@ -257,6 +257,13 @@ def _initialize_database(workspace: Workspace) -> None:
                 from relationships import migrate_relationship_privacy
 
                 migrate_relationship_privacy(connection)
+            if version < 13:
+                from memory_types import create_memory_types
+
+                from memory_reviews import create_review_schema
+
+                create_memory_types(connection)
+                create_review_schema(connection)
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise WorkspaceError("E_DB_UNREADABLE")
             connection.execute(f"PRAGMA user_version = {DATA_VERSION}")
@@ -378,6 +385,8 @@ def _verify_schema(workspace: Workspace, version: int) -> None:
         required.update(("automatic_consent", "automatic_results"))
     if version >= 11:
         required.add("markdown_pending")
+    if version >= 13:
+        required.update(("memory_types", "memory_reviews"))
     if not required <= names:
         raise WorkspaceError("E_DB_UNREADABLE")
 
@@ -513,6 +522,8 @@ def row_to_entry(row: sqlite3.Row) -> dict[str, Any]:
         "updated_at": row["updated_at"],
         "deleted_at": row["deleted_at"],
     }
+    if row["kind"] == "memory" and "memory_type" in row.keys():
+        entry["memory_type"] = row["memory_type"]
     if "body" in row.keys():
         entry["body"] = row["body"]
     return entry
@@ -643,7 +654,8 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
         condition = "deleted_at IS NOT NULL" if deleted else "deleted_at IS NULL"
         columns = ENTRY_SUMMARY_COLUMNS if summary else ENTRY_COLUMNS
         statement = (
-            f"SELECT {columns} FROM entries WHERE {condition} AND {VISIBLE_ENTRY} "
+            f"SELECT {columns}, (SELECT memory_type FROM memory_types WHERE entry_id = entries.id) AS memory_type "
+            f"FROM entries WHERE {condition} AND {VISIBLE_ENTRY} "
             "ORDER BY updated_at DESC, id ASC"
         )
         with read_connection(workspace) as connection:

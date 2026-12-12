@@ -17,6 +17,7 @@ from bisect import bisect_left
 from datetime import date
 from typing import TYPE_CHECKING, Any, Literal
 
+from memory_types import MemoryType
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -215,6 +216,7 @@ class SearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     q: str = Field(default="", max_length=256)
+    memory_type: MemoryType | None = None
     kind: Literal["note", "journal", "memory"] | None = None
     date_from: str | None = None
     date_to: str | None = None
@@ -271,6 +273,9 @@ def create_search_router(workspace: Workspace) -> APIRouter:
         }
         clauses = ["e.deleted_at IS NULL"]
         uses_fts = len(query_norm) >= 3 and "\0" not in query_norm
+        if payload.memory_type is not None:
+            clauses.append("EXISTS (SELECT 1 FROM memory_types t WHERE t.entry_id = e.id AND t.memory_type = :memory_type)")
+            params["memory_type"] = payload.memory_type
         if payload.kind is not None:
             clauses.append("e.kind = :kind")
             params["kind"] = payload.kind
@@ -325,6 +330,7 @@ def create_search_router(workspace: Workspace) -> APIRouter:
             "ORDER BY title_hit DESC, e.updated_at DESC, e.id ASC "
             "LIMIT :limit OFFSET :offset) "
             f"SELECT {summary_columns}, "
+            "(SELECT memory_type FROM memory_types WHERE entry_id = e.id) AS memory_type, "
             "CASE WHEN hits.title_hit = 1 OR :q = '' THEN 0 "
             "ELSE instr(s.body_norm, :q) - 1 END AS body_position, "
             "CASE WHEN (hits.title_hit = 1 OR :q = '') AND s.has_nul = 0 "

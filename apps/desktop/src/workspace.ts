@@ -119,6 +119,11 @@ export const privacyLabels: Record<PrivacyLevel, string> = {
   local_only: '高度私密',
 }
 
+export const memoryTypeLabels = {
+  person: '人物', event: '事件', idea: '想法', state: '状态', knowledge: '知识',
+} as const
+export type MemoryType = keyof typeof memoryTypeLabels
+
 export type MemoryNature = 'fact' | 'opinion' | 'inference'
 
 export const memoryNatureLabels: Record<MemoryNature, string> = {
@@ -142,17 +147,21 @@ export interface MemorySource extends MemorySourceRequest {
 }
 
 export interface MemoryDetails {
+  memory_type: MemoryType | null
   nature: MemoryNature
   locked: boolean
   sources: MemorySource[]
 }
 
 export interface MemorySnapshot extends Omit<EntryWriteData, 'kind'> {
+  review?: { id: string; queued_at: string; source_id: string }
+  memory_type: MemoryType | null
   nature: MemoryNature
   sources: MemorySource[]
 }
 
 export interface EntrySummary {
+  memory_type?: MemoryType | null
   id: string
   kind: EntryKind
   title: string
@@ -206,6 +215,7 @@ export function saveAttachment(id: string, attachment: EntryAttachment): Promise
 
 export interface EntrySearchQuery {
   q: string
+  memory_type?: MemoryType | null
   kind: EntryKind | null
   date_from: string | null
   date_to: string | null
@@ -260,6 +270,7 @@ export interface EntrySearchPage {
 }
 
 export interface TimelineQuery {
+  memory_type?: MemoryType | null
   kind: EntryKind | null
   entity_id: string | null
   date_from: string | null
@@ -295,12 +306,16 @@ export interface EntryUpdateData extends EntryWriteData {
 }
 
 export interface MemoryWriteData extends EntryWriteData {
+  review_id?: string
   kind: 'memory'
+  memory_type: MemoryType | null
   nature: MemoryNature
   sources: MemorySourceRequest[]
 }
 
 interface MemoryRevisionSummary {
+  event_date?: string | null
+  reviewed?: boolean
   version: number
   saved_at: string
 }
@@ -449,6 +464,39 @@ export interface CandidateResult {
   candidate: { title: string; body: string } | null
   source: MemorySource
   usage: SummaryUsage
+}
+
+export type PendingReview = { id: string; created_at: string } & (
+  | { blocked: string; source?: never }
+  | { blocked?: never; source: MemorySource; title: string; body: string; private: boolean }
+)
+
+export function queueMemory(source: MemorySource, title: string, body: string): Promise<{ id: string }> {
+  const { entry_id, version, start, end } = source
+  return invoke('workspace_memory_candidate', { action: 'queue', data: { entry_id, version, start, end, title, body } })
+}
+
+export function pendingReviews(): Promise<PendingReview[]> {
+  return invoke('workspace_memory_candidate', { action: 'reviews', data: {} })
+}
+
+export interface ReviewMatch {
+  id: string
+  title: string
+  excerpt: string
+  event_date: string | null
+  created_at: string
+  same_body: boolean
+  locked: boolean
+  privacy_level: PrivacyLevel
+}
+
+export function compareReview(id: string): Promise<ReviewMatch[]> {
+  return invoke('workspace_memory_candidate', { action: 'compare', data: { id } })
+}
+
+export function dismissReview(id: string): Promise<{ dismissed: boolean }> {
+  return invoke('workspace_memory_candidate', { action: 'dismiss', data: { id } })
 }
 
 export function memoryCandidatePreview(

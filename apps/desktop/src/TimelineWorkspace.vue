@@ -4,7 +4,7 @@ import {
   entityKinds, itemKinds, listEntities, relationshipError, type Entity,
 } from './relationships'
 import {
-  timelineEntries, type EntryKind, type TimelineItem, type TimelineQuery,
+  memoryTypeLabels, type MemoryType, timelineEntries, type EntryKind, type TimelineItem, type TimelineQuery,
 } from './workspace'
 
 const emit = defineEmits<{ close: []; openEntry: [id: string] }>()
@@ -13,6 +13,7 @@ const dialog = ref<HTMLDialogElement | null>(null)
 const dateToInput = ref<HTMLInputElement | null>(null)
 
 const entityId = ref('')
+const memoryType = ref<MemoryType | ''>('')
 const kind = ref<EntryKind | 'all'>('all')
 const dateFrom = ref('')
 const dateTo = ref('')
@@ -30,7 +31,7 @@ const rangeError = ref('')
 const entryKinds: EntryKind[] = ['note', 'journal', 'memory']
 const hasAppliedFilters = computed(() => Boolean(
   applied.value &&
-  (applied.value.kind || applied.value.entity_id || applied.value.date_from || applied.value.date_to),
+  (applied.value.memory_type || applied.value.kind || applied.value.entity_id || applied.value.date_from || applied.value.date_to),
 ))
 const entityUnavailable = computed(() => !entityLoading.value && !entities.value.length && Boolean(entityError.value))
 
@@ -48,6 +49,7 @@ function dateSourceLabel(item: TimelineItem): string {
 function currentQuery(): Omit<TimelineQuery, 'offset'> {
   return {
     kind: kind.value === 'all' ? null : kind.value,
+    memory_type: kind.value === 'memory' ? memoryType.value || null : null,
     entity_id: entityId.value || null,
     date_from: dateFrom.value || null,
     date_to: dateTo.value || null,
@@ -127,6 +129,7 @@ function applyFilters(): void {
 function resetFilters(): void {
   entityId.value = ''
   kind.value = 'all'
+  memoryType.value = ''
   dateFrom.value = ''
   dateTo.value = ''
   rangeError.value = ''
@@ -201,6 +204,13 @@ onBeforeUnmount(() => {
                 </option>
               </select>
             </label>
+            <label v-if="kind === 'memory'" class="timeline-field">
+              <span>记忆类型</span>
+              <select v-model="memoryType">
+                <option value="">全部记忆类型</option>
+                <option v-for="(label, value) in memoryTypeLabels" :key="value" :value="value">{{ label }}</option>
+              </select>
+            </label>
             <label class="timeline-field">
               <span>开始日期</span>
               <input
@@ -260,7 +270,7 @@ onBeforeUnmount(() => {
                   <span class="timeline-title">{{ item.title || '未命名条目' }}</span>
                   <span class="timeline-meta">
                     <span>{{ dateSourceLabel(item) }}</span>
-                    <span>{{ itemKinds[item.kind] }}</span>
+                    <span>{{ item.memory_type ? memoryTypeLabels[item.memory_type] + '记忆' : itemKinds[item.kind] }}</span>
                     <span v-if="item.private">私密</span>
                   </span>
                 </span>

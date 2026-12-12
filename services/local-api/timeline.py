@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 from typing import TYPE_CHECKING, Any, Literal
 
+from memory_types import MemoryType
 from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -32,6 +33,7 @@ class TimelineRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    memory_type: MemoryType | None = None
     kind: Literal["note", "journal", "memory"] | None = None
     entity_id: str | None = None
     date_from: str | None = None
@@ -99,6 +101,9 @@ def create_timeline_router(workspace: Workspace) -> APIRouter:
             "limit": payload.limit + 1,
             "offset": payload.offset,
         }
+        if payload.memory_type is not None:
+            clauses.append("EXISTS (SELECT 1 FROM memory_types t WHERE t.entry_id = entries.id AND t.memory_type = :memory_type)")
+            parameters["memory_type"] = payload.memory_type
         if payload.kind is not None:
             clauses.append("entries.kind = :kind")
             parameters["kind"] = payload.kind
@@ -114,6 +119,7 @@ def create_timeline_router(workspace: Workspace) -> APIRouter:
 
         statement = (
             f"SELECT {ENTRY_SUMMARY_COLUMNS}, "
+            "(SELECT memory_type FROM memory_types WHERE entry_id = entries.id) AS memory_type, "
             f"{TIMELINE_DATE} AS timeline_date, "
             f"{TIMELINE_SOURCE} AS date_source "
             "FROM entries "
