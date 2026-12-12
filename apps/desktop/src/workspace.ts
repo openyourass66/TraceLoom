@@ -388,6 +388,34 @@ export function updateMemory(id: string, data: MemoryWriteData & { expected_vers
   return invoke('workspace_memory', { action: 'update', id, data })
 }
 
+export interface EvolutionItem {
+  id: string
+  title: string
+  event_date: string | null
+  created_at: string
+  excerpt: string
+  truncated: boolean
+  nature: MemoryNature
+  memory_type: MemoryType | null
+  privacy_level: PrivacyLevel
+  locked: boolean
+  signal: 'anchor' | 'same' | 'opposite' | 'quantity' | 'different'
+  timing: 'unknown' | 'same_day' | 'different_day'
+}
+
+export interface EvolutionPage {
+  title: string
+  event_date: string | null
+  excerpt: string
+  tags: string[]
+  results: EvolutionItem[]
+  next_offset: number | null
+}
+
+export function memoryEvolution(id: string, tag: string | null, offset: number): Promise<EvolutionPage> {
+  return invoke('workspace_memory', { action: 'evolution', id, data: { tag, offset } })
+}
+
 export function memoryHistory(id: string): Promise<MemoryRevisionSummary[]> {
   return invoke('workspace_memory', { action: 'history', id })
 }

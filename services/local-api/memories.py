@@ -40,6 +40,7 @@ from entries import (
     write_transaction,
 )
 from privacy import PrivacyLevel, entry_privacy, set_entry_privacy, strongest_privacy
+from memory_evolution import EvolutionRequest, evolution
 from memory_types import MemoryType, set_memory_type
 from search import sync_search_entry
 
@@ -618,6 +619,12 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
             raise HTTPException(
                 status_code=500, detail="MEMORY_WRITE_FAILED"
             ) from None
+
+    @router.post("/memories/{memory_id}/evolution")
+    def memory_evolution(memory_id: str, payload: EvolutionRequest) -> dict[str, Any]:
+        with read_connection(workspace) as connection:
+            _load_state(connection, memory_id, allow_deleted=False)
+            return evolution(connection, memory_id, payload)
 
     @router.get("/memories/{memory_id}/history")
     def memory_history(memory_id: str) -> list[dict[str, Any]]:

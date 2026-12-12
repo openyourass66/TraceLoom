@@ -26,6 +26,7 @@ import SummaryWorkspace from './SummaryWorkspace.vue'
 import TimelineWorkspace from './TimelineWorkspace.vue'
 import WorkspaceHome from './WorkspaceHome.vue'
 import MemoryReview from './MemoryReview.vue'
+import MemoryEvolution from './MemoryEvolution.vue'
 import WorkspaceMenu from './WorkspaceMenu.vue'
 import type { NamedEndpoint } from './relationships'
 import { useEntrySearch } from './useEntrySearch'
@@ -175,6 +176,7 @@ const organizationBusy = ref(false)
 const organization = ref<Organization>({ categories: [], entries: {} })
 const organizationView = ref<OrganizationView>('active')
 const reviewOpen = ref(false)
+const evolutionId = ref<string | null>(null)
 const categoryFilter = ref('')
 const memoryTypeFilter = ref<MemoryType | ''>('')
 const kindFilter = ref<EntryKind | 'all'>('all')
@@ -1425,6 +1427,12 @@ async function forgetSelectedMemory(entry: { id: string | null; version: number 
   }
 }
 
+async function openEvolutionEntry(id: string): Promise<void> {
+  evolutionId.value = null
+  await nextTick()
+  openMemorySource(id)
+}
+
 function openMemorySource(id: string): void {
   const entry = activeEntries.value.find((item) => item.id === id)
   if (entry) {
@@ -2055,6 +2063,7 @@ function resetLibraryState(): void {
   navigationOpen.value = false
   propertiesOpen.value = false
   historyTarget.value = null
+  evolutionId.value = null
   relationshipTarget.value = null
   timelineOpen.value = false
   journalCalendarOpen.value = false
@@ -2544,6 +2553,7 @@ onBeforeUnmount(() => {
               >
                 记忆候选
               </button>
+              <button v-if="draft.id && draft.kind === 'memory'" type="button" class="command-button" :disabled="!isReady || saving || memoryBusy" @click="evolutionId = draft.id">演变</button>
               <button v-if="draft.id" type="button" class="command-button" :disabled="!isReady || saving || memoryBusy" @click="showEntryHistory(draft)">历史</button>
               <button
                 ref="propertiesButton"
@@ -2813,6 +2823,7 @@ onBeforeUnmount(() => {
       @use-draft="useSummaryAsDraft"
     />
 
+    <MemoryEvolution v-if="evolutionId" :id="evolutionId" @close="evolutionId = null" @open="openEvolutionEntry" />
     <MemoryReview v-if="reviewOpen" :entries="activeEntries" @close="reviewOpen = false" @saved="refreshLists" />
     <MemoryCandidateWorkspace
       v-if="memoryCandidateTarget"

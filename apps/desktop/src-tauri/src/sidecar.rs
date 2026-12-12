@@ -464,6 +464,11 @@ fn memory_target<'a>(
             }
             Ok((Method::GET, memory_path(id, "/history")?, None))
         }
+        "evolution" => Ok((
+            Method::POST,
+            memory_path(id, "/evolution")?,
+            Some(memory_body(data)?),
+        )),
         "revision" => Ok((
             Method::POST,
             memory_path(id, "/revision")?,
@@ -763,6 +768,7 @@ mod tests {
         for (action, suffix) in [
             ("update", ""),
             ("revision", "/revision"),
+            ("evolution", "/evolution"),
             ("restore_revision", "/restore-revision"),
             ("lock", "/lock"),
             ("forget", "/forget"),
