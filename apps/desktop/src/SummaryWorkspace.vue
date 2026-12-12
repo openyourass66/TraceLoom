@@ -560,7 +560,7 @@ onBeforeUnmount(() => {
               <p v-else class="summary-hint">将发送整条原文（未截取片段）。</p>
             </div>
             <p v-if="isCloud && preview.source.start !== null && preview.source.end !== null" class="summary-hint">
-              片段范围：第 {{ preview.source.start }}–{{ preview.source.end }} 个 Unicode 字符。
+              片段范围为第 {{ preview.source.start + 1 }}–{{ preview.source.end }} 个字符。
             </p>
             <div v-if="cachedText" class="summary-cache">
               <p class="summary-source__label">本机缓存摘要</p>

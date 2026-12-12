@@ -599,7 +599,7 @@ onBeforeUnmount(() => {
                       </span>
                       <span class="questions-source__excerpt">{{ source.excerpt || '（空片段）' }}</span>
                       <span class="questions-source__range">
-                        第 {{ source.start }}–{{ source.end }} 个 Unicode 字符
+                        第 {{ source.start + 1 }}–{{ source.end }} 个字符
                       </span>
                     </span>
                   </label>

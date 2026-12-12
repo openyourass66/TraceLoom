@@ -14,7 +14,10 @@ from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictInt, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel, ConfigDict, Field, SecretStr, StrictBool, StrictInt, ValidationError, field_validator,
+    model_validator,
+)
 
 from entries import Workspace
 from summary_deepseek import DEEPSEEK_URL, DeepSeekConfigError, DeepSeekProfile, load_deepseek
@@ -23,6 +26,8 @@ from windows_credentials import CredentialUnavailable, WindowsCredentials
 Task = Literal["summary", "question", "memory_candidate", "organization"]
 Provider = Literal["GPT", "DeepSeek", "兼容 API"]
 CC_SWITCH = "cc-switch"
+FALLBACK_PREFIX = "fallback:"
+FALLBACK_TASKS = frozenset({"summary", "question", "memory_candidate"})
 GPT_URL = "https://api.openai.com/v1/responses"
 DATABASE_NAME = "model-settings.sqlite3"
 
@@ -90,6 +95,13 @@ class Assignment(BaseModel):
     model_config = ConfigDict(extra="forbid")
     task: Task
     id: uuid.UUID | Literal["cc-switch"]
+    fallback: StrictBool = False
+
+    @model_validator(mode="after")
+    def validate_fallback(self) -> Assignment:
+        if self.fallback and self.task not in FALLBACK_TASKS:
+            raise ValueError("task has no fallback")
+        return self
 
 
 class ModelSettings:
@@ -125,8 +137,15 @@ class ModelSettings:
                 {**json.loads(row["metadata"]), "id": row["id"], "revision": row["revision"]}
                 for row in connection.execute("SELECT * FROM profiles ORDER BY id")
             ]
-            assignments = dict(connection.execute("SELECT task, profile_id FROM assignments"))
-        return {"profiles": profiles, "assignments": assignments}
+            assignments: dict[str, str] = {}
+            fallbacks: dict[str, str] = {}
+            for row in connection.execute("SELECT task, profile_id FROM assignments"):
+                task, profile_id = row["task"], row["profile_id"]
+                if task.startswith(FALLBACK_PREFIX):
+                    fallbacks[task.removeprefix(FALLBACK_PREFIX)] = profile_id
+                else:
+                    assignments[task] = profile_id
+        return {"profiles": profiles, "assignments": assignments, "fallbacks": fallbacks}
 
     def save(self, request: SaveProfile) -> dict[str, Any]:
         profile_id = str(request.id or uuid.uuid4())
@@ -173,17 +192,29 @@ class ModelSettings:
                 self.credentials.delete(row[0])
 
     def assign(self, request: Assignment) -> None:
+        task = f"{FALLBACK_PREFIX}{request.task}" if request.fallback else request.task
         with self._transaction(write=True) as connection:
             if request.id == CC_SWITCH:
-                connection.execute("DELETE FROM assignments WHERE task = ?", (request.task,))
+                connection.execute("DELETE FROM assignments WHERE task = ?", (task,))
             else:
                 identifier = str(request.id)
                 if connection.execute("SELECT 1 FROM profiles WHERE id = ?", (identifier,)).fetchone() is None:
                     raise HTTPException(404, "MODEL_NOT_FOUND")
+                if request.fallback:
+                    chosen = connection.execute(
+                        "SELECT profile_id FROM assignments WHERE task = ?", (request.task,)
+                    ).fetchone()
+                    if chosen is not None and chosen[0] == identifier:
+                        raise HTTPException(409, "MODEL_FALLBACK_CONFLICT")
+                else:
+                    connection.execute(
+                        "DELETE FROM assignments WHERE task = ? AND profile_id = ?",
+                        (f"{FALLBACK_PREFIX}{request.task}", identifier),
+                    )
                 connection.execute(
                     "INSERT INTO assignments VALUES (?, ?) "
                     "ON CONFLICT(task) DO UPDATE SET profile_id = excluded.profile_id",
-                    (request.task, identifier),
+                    (task, identifier),
                 )
 
     def load(self, task: Task, selection: str | None = None, legacy=load_deepseek) -> DeepSeekProfile:

@@ -19,6 +19,7 @@ export interface ModelProfile {
 export interface ModelSettings {
   profiles: ModelProfile[]
   assignments: Partial<Record<ModelTask, string>>
+  fallbacks?: Partial<Record<ModelTask, string>>
 }
 
 export function getModelSettings(): Promise<ModelSettings> {
@@ -33,8 +34,8 @@ export function saveModelProfile(data: Omit<ModelProfile, 'id' | 'revision'> & {
   return invoke('workspace_model_settings', { action: 'save', data })
 }
 
-export function assignModel(task: ModelTask, id: string): Promise<void> {
-  return invoke('workspace_model_settings', { action: 'assign', data: { task, id } })
+export function assignModel(task: ModelTask, id: string, fallback = false): Promise<void> {
+  return invoke('workspace_model_settings', { action: 'assign', data: { task, id, fallback } })
 }
 
 export function deleteModel(id: string): Promise<void> {

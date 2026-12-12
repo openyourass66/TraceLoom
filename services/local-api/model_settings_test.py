@@ -95,6 +95,30 @@ def verify_workflow(root: Path) -> None:
         assert settings.load("summary", gpt["id"]).provider == "GPT"
         assert KEY.encode() not in settings.path.read_bytes()
         assert KEY not in json.dumps(settings.list())
+        settings.assign(Assignment(task="summary", id=gpt["id"], fallback=True))
+        state = settings.list()
+        assert state["assignments"] == {"summary": first["id"], "question": gpt["id"]}
+        assert state["fallbacks"] == {"summary": gpt["id"]}
+        assert settings.load("summary").token == KEY
+        assert ModelSettings(root / "settings").list()["fallbacks"] == {"summary": gpt["id"]}
+        expect(
+            lambda: settings.assign(Assignment(task="summary", id=first["id"], fallback=True)),
+            "MODEL_FALLBACK_CONFLICT",
+        )
+        settings.assign(Assignment(task="summary", id="cc-switch", fallback=True))
+        assert settings.list()["fallbacks"] == {}
+        settings.assign(Assignment(task="summary", id=gpt["id"], fallback=True))
+        settings.assign(Assignment(task="summary", id=gpt["id"]))
+        assert settings.list()["fallbacks"] == {}
+        assert settings.load("summary").model == "gpt-fixture"
+        settings.assign(Assignment(task="summary", id=first["id"]))
+        assert settings.load("summary").token == KEY
+        try:
+            Assignment(task="organization", id=gpt["id"], fallback=True)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Expected fallback task validation")
         expect(lambda: settings.save(SaveProfile(
             **{**first, "endpoint": "https://other.invalid/v1/responses"},
         )), "MODEL_KEY_REQUIRED")
@@ -141,9 +165,13 @@ def verify_workflow(root: Path) -> None:
         detail = audit["/cloud-audit/{request_id}"](row["id"])
         assert detail["provider"] == "兼容 API" and detail["model"] == updated["model"]
         assert detail["request_body"].encode() == requests[-1][4] and KEY not in detail["request_body"]
+        settings.assign(Assignment(task="memory_candidate", id=gpt["id"], fallback=True))
+        settings.delete(ProfileId(id=gpt["id"]))
+        state = settings.list()
+        assert "question" not in state["assignments"] and state["fallbacks"] == {}
         settings.delete(ProfileId(id=first["id"]))
         assert "summary" not in settings.list()["assignments"]
-        print("PASS Windows credentials, model selection, connection probe, reservation, stale preview and audit")
+        print("PASS Windows credentials, model and fallback selection, connection probe, reservation, stale preview and audit")
     finally:
         for profile in profiles:
             settings.delete(ProfileId(id=profile["id"]))
@@ -158,6 +186,8 @@ def verify_sidecar(command, root: Path) -> None:
         created = call(port, "POST", "/model-settings/save", {**CUSTOM, "api_key": KEY})
         try:
             assert "api_key" not in created
+            listed = call(port, "GET", "/model-settings")
+            assert listed["assignments"] == {} and listed["fallbacks"] == {}
             with closing(sqlite3.connect(data / "model-settings.sqlite3")) as conn:
                 alias = conn.execute("SELECT credential FROM profiles").fetchone()[0]
             assert ModelSettings(data).credentials.read(alias) == KEY
@@ -166,10 +196,43 @@ def verify_sidecar(command, root: Path) -> None:
             with ZipFile(backup) as archive:
                 assert "model-settings.sqlite3" not in archive.namelist()
                 assert KEY.encode() not in archive.read("zhiji.sqlite3")
+            second = call(port, "POST", "/model-settings/save", {
+                **CUSTOM, "name": "备用模型", "model": "backup-model", "api_key": KEY + "-fallback",
+            })
+            try:
+                call(port, "POST", "/model-settings/assign", {"task": "summary", "id": created["id"]})
+                conflict = call(port, "POST", "/model-settings/assign", {
+                    "task": "summary", "id": created["id"], "fallback": True,
+                }, expect=409)
+                assert conflict == {"detail": "MODEL_FALLBACK_CONFLICT"}
+                invalid = call(port, "POST", "/model-settings/assign", {
+                    "task": "organization", "id": second["id"], "fallback": True,
+                }, expect=422)
+                assert invalid == {"detail": "MODEL_SETTINGS_INVALID"}
+                call(port, "POST", "/model-settings/assign", {
+                    "task": "summary", "id": second["id"], "fallback": True,
+                })
+                listed = call(port, "GET", "/model-settings")
+                assert listed["assignments"] == {"summary": created["id"]}
+                assert listed["fallbacks"] == {"summary": second["id"]}
+                assert ModelSettings(data).list()["fallbacks"] == {"summary": second["id"]}
+                call(port, "POST", "/model-settings/assign", {
+                    "task": "summary", "id": "cc-switch", "fallback": True,
+                })
+                assert call(port, "GET", "/model-settings")["fallbacks"] == {}
+                call(port, "POST", "/model-settings/assign", {
+                    "task": "summary", "id": second["id"], "fallback": True,
+                })
+                call(port, "POST", "/model-settings/assign", {"task": "summary", "id": second["id"]})
+                listed = call(port, "GET", "/model-settings")
+                assert listed["assignments"] == {"summary": second["id"]}
+                assert listed["fallbacks"] == {}
+            finally:
+                call(port, "POST", "/model-settings/delete", {"id": second["id"]})
         finally:
             call(port, "POST", "/model-settings/delete", {"id": created["id"]})
         assert ModelSettings(data).credentials.read(alias) is None
-    print("PASS authenticated configuration API, key-free responses and backup exclusion")
+    print("PASS authenticated configuration API, default and fallback assignments, key-free responses and backup exclusion")
 
 
 if __name__ == "__main__":

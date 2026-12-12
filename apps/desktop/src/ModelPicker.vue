@@ -1,10 +1,17 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { getModelSettings, type ModelSettings, type ModelTask } from './workspace'
 
-defineProps<{ modelValue: string; task: ModelTask; disabled: boolean }>()
+const props = defineProps<{ modelValue: string; task: ModelTask; disabled: boolean }>()
 const emit = defineEmits<{ 'update:modelValue': [string] }>()
 const settings = ref<ModelSettings | null>(null)
+
+const fallback = computed(() => {
+  const config = settings.value
+  const id = config?.fallbacks?.[props.task]
+  if (!config || !id || id === (props.modelValue || config.assignments[props.task])) return null
+  return config.profiles.find(profile => profile.id === id)
+})
 
 onMounted(async () => {
   try {
@@ -24,6 +31,10 @@ onMounted(async () => {
       <option v-for="profile in settings.profiles" :key="profile.id" :value="profile.id">{{ profile.name }}</option>
     </select>
   </label>
+  <button v-if="fallback" class="button" type="button" :disabled="disabled"
+    @click="emit('update:modelValue', fallback.id)">
+    切换到备用模型 · {{ fallback.name }}
+  </button>
 </template>
 
 <style scoped>

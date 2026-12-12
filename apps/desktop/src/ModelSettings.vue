@@ -10,6 +10,7 @@ const emit = defineEmits<{ close: [] }>()
 const dialog = ref<HTMLDialogElement | null>(null)
 const profiles = ref<ModelProfile[]>([])
 const assignments = ref<Partial<Record<ModelTask, string>>>({})
+const fallbacks = ref<Partial<Record<ModelTask, string>>>({})
 const selected = ref<ModelProfile | null>(null)
 const editing = ref(false)
 const deleting = ref(false)
@@ -18,7 +19,7 @@ const message = ref('')
 const error = ref('')
 const requests = [
   { task: 'summary', title: '摘要' },
-  { task: 'question', title: '资料库问答' },
+  { task: 'question', title: '问答与对话' },
   { task: 'memory_candidate', title: '记忆候选' },
   { task: 'organization', title: '自动整理' },
 ] as const
@@ -60,6 +61,7 @@ function providerChanged(): void {
 
 function describe(error: unknown): string {
   for (const [code, label] of Object.entries({
+    MODEL_FALLBACK_CONFLICT: '备用模型和默认模型相同，请重新选择。',
     MODEL_KEY_REQUIRED: '新配置或接收地址发生变化时需要输入 API 密钥。',
     MODEL_KEY_INVALID: 'API 密钥格式无效。',
     MODEL_SETTINGS_CHANGED: '配置已变更，请重新打开并编辑。',
@@ -91,6 +93,7 @@ async function reload(): Promise<void> {
   const result = await getModelSettings()
   profiles.value = result.profiles
   assignments.value = result.assignments
+  fallbacks.value = result.fallbacks ?? {}
 }
 
 function save(): void {
@@ -116,14 +119,14 @@ function save(): void {
   })
 }
 
-function changeAssignment(task: ModelTask, event: Event): void {
+function changeAssignment(task: ModelTask, event: Event, fallback = false): void {
   const select = event.target as HTMLSelectElement
   const id = select.value
-  select.value = assignments.value[task] || 'cc-switch'
+  select.value = (fallback ? fallbacks : assignments).value[task] || 'cc-switch'
   void perform(async () => {
-    await assignModel(task, id)
+    await assignModel(task, id, fallback)
     await reload()
-    message.value = '默认模型已更新。'
+    message.value = fallback ? '备用模型已更新。' : '默认模型已更新。'
   })
 }
 
@@ -191,6 +194,19 @@ onMounted(() => {
               <select :value="assignments[item.task] || 'cc-switch'" :disabled="busy" @change="changeAssignment(item.task, $event)">
                 <option value="cc-switch">{{ item.task === 'organization' ? '在自动整理中选择' : 'CC Switch · DeepSeek' }}</option>
                 <option v-for="profile in profiles" :key="profile.id" :value="profile.id">{{ profile.name }}</option>
+              </select>
+            </label>
+          </section>
+          <section aria-labelledby="model-fallbacks-title">
+            <h3 id="model-fallbacks-title">备用模型</h3>
+            <small>失败后可手动切换。请重新预览并确认发送，系统不会自动重发。</small>
+            <label v-for="item in requests.filter(row => row.task !== 'organization')" :key="item.task" class="model-row">
+              <span>{{ item.title }}</span>
+              <select :value="fallbacks[item.task] || 'cc-switch'" :disabled="busy"
+                @change="changeAssignment(item.task, $event, true)">
+                <option value="cc-switch">不设置</option>
+                <option v-for="profile in profiles.filter(p => p.id !== assignments[item.task])"
+                  :key="profile.id" :value="profile.id">{{ profile.name }}</option>
               </select>
             </label>
           </section>

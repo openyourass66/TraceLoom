@@ -7,6 +7,7 @@ sources, audit and shared fees, one-time/expired tickets, concurrent thread
 changes, explicit deletion and restart persistence.
 """
 
+from contextlib import closing
 from inspect import signature
 import json
 from pathlib import Path
@@ -16,6 +17,14 @@ from tempfile import TemporaryDirectory
 import threading
 from typing import get_type_hints
 
+from chat_transport_test import (
+    FakeConnection,
+    FakeStreamResponse,
+    PROFILE,
+    USAGE,
+    completed_response,
+    sse,
+)
 import conversations
 from cloud_workflow import open_cloud_ledger
 from entries import (
@@ -28,7 +37,12 @@ from entries import (
 from memories import MemoryWrite, create_memory_router
 from questions import create_questions_router
 from questions_test import expect_error, operation
-from summary_deepseek import DeepSeekConfigError, DeepSeekProfile, DeepSeekResult
+from summary_deepseek import (
+    DeepSeekConfigError,
+    DeepSeekProfile,
+    DeepSeekResult,
+    chat_reply,
+)
 from workspace_test import backend, call
 
 
@@ -487,6 +501,68 @@ def verify_sidecar(command, root):
     print("PASS bundled HTTP router exposes authenticated chat listing", flush=True)
 
 
+def verify_stream_accounting(root):
+    """Stream one synthetic reply through the real router and transport.
+
+    The mock connection exercises the actual SSE parser, workspace storage,
+    private audit row and shared daily token ledger in one end-to-end turn.
+    """
+
+    with TemporaryDirectory(dir=root, prefix="stream-accounting-") as directory:
+        base = Path(directory)
+        workspace = open_workspace(base / "lib")
+        ledger = open_cloud_ledger(base)
+        ledger.set_monthly_limit(1_000_000, daily_limit=1_000_000)
+        connection = FakeConnection(FakeStreamResponse([
+            sse(
+                "response.output_text.delta",
+                {"type": "response.output_text.delta", "delta": delta},
+            )
+            for delta in ("测试", "🪴")
+        ] + [
+            sse(
+                "response.completed",
+                {
+                    "type": "response.completed",
+                    "response": completed_response("测试🪴"),
+                },
+            ),
+        ]))
+
+        def reply(*args, **kwargs):
+            return chat_reply(
+                *args,
+                connection_factory=lambda *factory_args, **factory_kwargs: connection,
+                **kwargs,
+            )
+
+        router = create_questions_router(
+            workspace, base, load_cloud=lambda: PROFILE, chat_reply=reply,
+        )
+        ticket = chat(router, op="preview", mode="plain", question="合成文本", history=False)
+        result = chat(
+            router,
+            op="generate",
+            preview_id=ticket["preview_id"],
+            source_ids=[],
+            stream=True,
+        )
+        assert result["turns"][0]["answer"] == "测试🪴"
+        assert connection.requests == 1
+        with closing(workspace.connect()) as db:
+            audit = db.execute(
+                "SELECT is_private, request_body FROM cloud_audit",
+            ).fetchone()
+            assert audit[0] == 1 and audit[1] == connection.request_args[2].decode()
+        usage = ledger.get_usage()
+        assert usage["tokens_day"]["input_tokens"] == USAGE["input_tokens"]
+    print(
+        "PASS end-to-end mock SSE, private audit, daily tokens, "
+        "actual stored UTF-8 reply",
+        flush=True,
+    )
+
+
 if __name__ == "__main__":
     target = Path(sys.argv[1]).resolve(strict=True) if len(sys.argv) == 2 else Path(__file__).with_name("main.py")
     command = [sys.executable, str(target)] if target.suffix == ".py" else [str(target)]
@@ -494,3 +570,4 @@ if __name__ == "__main__":
         root = Path(directory)
         verify_workflow(root)
         verify_sidecar(command, root)
+        verify_stream_accounting(root)
