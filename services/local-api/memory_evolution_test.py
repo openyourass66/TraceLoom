@@ -4,10 +4,43 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
+from memory_evolution import _signal
 from workspace_test import backend, call
 
 
+def check_short_signals():
+    cases = (
+        ("我喜欢阅读", "我喜爱阅读", "same"),
+        ("我居住在杭州", "我住在杭州", "same"),
+        ("我打算周末去爬山", "我计划周末去爬山", "same"),
+        ("我喜欢阅读", "我不喜欢阅读", "opposite"),
+        ("我支持这个方案", "我反对这个方案", "opposite"),
+        ("我同意这个方案", "我拒绝这个方案", "opposite"),
+        ("我喜欢咖啡", "我讨厌咖啡", "opposite"),
+        ("我支持这个方案", "她反对这个方案", "different"),
+        ("我支持这个方案", "我反对那个方案", "different"),
+        ("我不支持这个方案", "我不反对这个方案", "different"),
+        ("我不喜欢不喜欢阅读", "我喜欢阅读", "different"),
+        ("你支持这个方案吗？", "你反对这个方案吗？", "different"),
+        ("你不喜欢阅读吗", "我喜欢阅读", "different"),
+        ("每天跑3公里", "每天跑3.0公里", "same"),
+        ("每天跑3公里", "每天跑3000米", "same"),
+        ("每天跑1.5小时", "每天跑90分钟", "same"),
+        ("每天喝2000毫升水", "每天喝2升水", "same"),
+        ("每天吃2000克", "每天吃2公斤", "same"),
+        ("每天跑3公里", "每天跑4米", "quantity"),
+        ("我跑3公里", "他跑3000米", "different"),
+        ("每天跑3公里", "每天跑4小时", "different"),
+        ("每天跑3公里", "每天走3000米", "different"),
+    )
+    for left, right, expected in cases:
+        actual = _signal(left, right)
+        assert actual == expected, (left, right, actual, expected)
+    print("PASS synonym rewrites, constrained opposites, unit conversions and rejected counterexamples")
+
+
 def verify(command, directory):
+    check_short_signals()
     with backend(command, directory) as port:
         def post(path, data, expect=200):
             return call(port, "POST", path, data, expect=expect)
@@ -87,16 +120,22 @@ def verify(command, directory):
         assert [row["id"] for page in pages for row in page["results"]] == ids
 
         quantity = record("每天跑３公里", day, "运动")
-        for text in ("每天跑4公里", "每天跑3.0公里", "每天走4公里", "每天跑4米"):
+        for text in ("每天跑4公里", "每天跑3.0公里", "每天走4公里", "每天跑4米",
+                     "每天跑3000米", "每天跑4小时"):
             record(text, day, "运动")
         amounts = post("/memories/" + quantity["id"] + "/evolution", {})["results"]
-        assert [item["excerpt"] for item in amounts if item["signal"] == "quantity"] == ["每天跑4公里"]
-        # A different unit or equal decimal amount must not create a conflict.
+        assert [item["excerpt"] for item in amounts if item["signal"] == "quantity"] == [
+            "每天跑4公里", "每天跑4米"]
+        assert [item["excerpt"] for item in amounts if item["signal"] == "same"] == [
+            "每天跑3.0公里", "每天跑3000米"]
+        # Equivalent converted amounts stay same, same-dimension changes are
+        # quantities, and other dimensions or contexts are not compared.
         assert not any(row["signal"] == "opposite" for row in amounts)
         cross_amounts = post("/memories/" + quantity["id"] + "/evolution",
                              {"cross_source": True})["results"]
-        assert {row["signal"] for row in cross_amounts} == {"anchor", "quantity"}
-        assert [row["excerpt"] for row in cross_amounts if row["signal"] == "quantity"] == ["每天跑4公里"]
+        assert {row["signal"] for row in cross_amounts} == {"anchor", "same", "quantity"}
+        assert [row["excerpt"] for row in cross_amounts if row["signal"] == "quantity"] == [
+            "每天跑4公里", "每天跑4米"]
         many = record("我喜欢阅读", day, "多页", tags=["ＡＢＣ"])
         for index in range(21):
             record(f"样例 {index}", day, "多页", tags=["abc"])

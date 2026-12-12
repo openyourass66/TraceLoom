@@ -2,6 +2,8 @@ import { computed, onScopeDispose, ref, watch, type Ref } from 'vue'
 import { searchEntries, type EntryKind, type MemoryType, type EntrySearchQuery, type EntrySearchResult, type OrganizationView } from './workspace'
 
 const TYPE_DELAY_MS = 75
+const SEMANTIC_DELAY_MS = 350
+const INDEXING_POLL_MS = 80
 
 export function useEntrySearch(
   active: () => boolean,
@@ -16,12 +18,15 @@ export function useEntrySearch(
   const dateFrom = ref('')
   const dateTo = ref('')
   const related = ref(false)
+  const semantic = ref(false)
   const entries = ref<EntrySearchResult[]>([])
   const nextOffset = ref<number | null>(null)
+  const indexing = ref<{ done: number; total: number } | null>(null)
   const busy = ref(false)
-  const error = ref<'' | 'query' | 'date-range'>('')
+  const error = ref<'' | 'query' | 'date-range' | 'semantic'>('')
 
-  const hasFilters = computed(() => Boolean(tag.value.trim() || dateFrom.value || dateTo.value || related.value))
+  const hasFilters = computed(() =>
+    Boolean(tag.value.trim() || dateFrom.value || dateTo.value || related.value || semantic.value))
   const showing = computed(() => active() && Boolean(text.value || tag.value.trim() || dateFrom.value || dateTo.value))
   const query = computed<Omit<EntrySearchQuery, 'offset'> | null>(() => {
     if (!showing.value || !ready()) {
@@ -37,17 +42,24 @@ export function useEntrySearch(
       organization: organization.value,
       category: category.value || null,
       related: related.value,
+      semantic: semantic.value && Boolean(text.value.trim()),
     }
   })
 
   let revision = 0
   let timer: ReturnType<typeof setTimeout> | undefined
+  let pollTimer: ReturnType<typeof setTimeout> | undefined
 
   function invalidate(): number {
     if (timer !== undefined) {
       clearTimeout(timer)
       timer = undefined
     }
+    if (pollTimer !== undefined) {
+      clearTimeout(pollTimer)
+      pollTimer = undefined
+    }
+    indexing.value = null
     return ++revision
   }
 
@@ -59,14 +71,24 @@ export function useEntrySearch(
       if (request === revision) {
         entries.value = offset === 0 ? page.results : [...entries.value, ...page.results]
         nextOffset.value = page.next_offset
+        if (page.indexing && offset === 0) {
+          indexing.value = { done: page.indexing.done, total: page.indexing.total }
+          pollTimer = setTimeout(() => {
+            pollTimer = undefined
+            void load(pageQuery, 0, request)
+          }, INDEXING_POLL_MS)
+          return true
+        }
+        indexing.value = null
         return true
       }
     } catch {
       if (request === revision) {
-        error.value = 'query'
+        indexing.value = null
+        error.value = pageQuery.semantic ? 'semantic' : 'query'
       }
     } finally {
-      if (request === revision) {
+      if (request === revision && pollTimer === undefined) {
         busy.value = false
       }
     }
@@ -112,10 +134,25 @@ export function useEntrySearch(
     dateFrom.value = ''
     dateTo.value = ''
     related.value = false
+    semantic.value = false
   }
 
-  watch(query, () => firstPage(TYPE_DELAY_MS), { flush: 'sync' })
+  // Semantic comparison and related-entry recall are alternative search modes.
+  watch(semantic, (enabled) => {
+    if (enabled) {
+      related.value = false
+    }
+  })
+  watch(related, (enabled) => {
+    if (enabled) {
+      semantic.value = false
+    }
+  })
+  watch(query, () => firstPage(semantic.value && text.value.trim() ? SEMANTIC_DELAY_MS : TYPE_DELAY_MS), { flush: 'sync' })
   onScopeDispose(invalidate)
 
-  return { text, tag, dateFrom, dateTo, related, hasFilters, showing, entries, nextOffset, busy, error, firstPage, loadMore, resetFilters }
+  return {
+    text, tag, dateFrom, dateTo, related, semantic, hasFilters, showing, entries, nextOffset, indexing, busy, error,
+    firstPage, loadMore, resetFilters,
+  }
 }

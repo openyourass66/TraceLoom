@@ -62,6 +62,7 @@ PREVIEW_TTL_SECONDS = 300.0
 
 SUMMARY_BUDGET_MAX_MICROUSD = 10_000_000_000
 SUMMARY_CLOUD_OUTPUT_MAX_LENGTH = 4_000
+SUMMARY_USAGE_FIELDS = ("month", "monthly_limit", "spent", "reserved", "available")
 
 SummaryMode = Literal["simulation", "deepseek"]
 GenerateCallable = Callable[[str, str], str]
@@ -126,6 +127,9 @@ class SummaryBudgetRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     monthly_limit: StrictInt = Field(ge=0, le=SUMMARY_BUDGET_MAX_MICROUSD)
+    daily_limit: StrictInt | None = Field(
+        default=None, ge=0, le=SUMMARY_BUDGET_MAX_MICROUSD
+    )
     mode: SummaryMode = "simulation"
 
 
@@ -254,13 +258,18 @@ def create_summary_router(
     cloud_store = open_cloud_ledger(ledger_dir)
     previews = _PreviewCache()
 
-    def usage_for(mode: SummaryMode) -> dict[str, Any]:
+    def usage_for(mode: SummaryMode, *, breakdown: bool = False) -> dict[str, Any]:
         store = cloud_store if mode == "deepseek" else usage_store
         try:
             usage = store.get_usage()
         except SummaryUsageUnavailable:
             _fail(409, "SUMMARY_USAGE_UNAVAILABLE")
-        return {"mode": mode, **usage}
+        if mode == "deepseek" and breakdown:
+            return {"mode": mode, **usage}
+        return {
+            "mode": mode,
+            **{key: usage[key] for key in SUMMARY_USAGE_FIELDS},
+        }
 
     def load_cloud_profile(profile_id: str | None) -> DeepSeekProfile:
         try:
@@ -378,23 +387,40 @@ def create_summary_router(
     def summary_status(
         payload: SummaryStatusRequest | None = None,
     ) -> dict[str, Any]:
-        return usage_for(payload.mode if payload is not None else "simulation")
+        mode = payload.mode if payload is not None else "simulation"
+        return usage_for(mode, breakdown=True)
 
     @router.post("/summary/budget")
     def summary_budget(payload: SummaryBudgetRequest) -> dict[str, Any]:
+        daily_provided = "daily_limit" in payload.model_fields_set
         if payload.mode == "deepseek":
             if payload.monthly_limit % SUMMARY_CLOUD_LIMIT_SCALE != 0:
                 _fail(422, "SUMMARY_BUDGET_INVALID")
             store = cloud_store
         else:
-            if payload.monthly_limit > MONTHLY_LIMIT_MAX:
+            if payload.monthly_limit > MONTHLY_LIMIT_MAX or daily_provided:
                 _fail(422, "SUMMARY_BUDGET_INVALID")
             store = usage_store
+        kwargs: dict[str, Any] = {}
+        if daily_provided:
+            if (
+                payload.daily_limit is not None
+                and payload.daily_limit % SUMMARY_CLOUD_LIMIT_SCALE != 0
+            ):
+                _fail(422, "SUMMARY_BUDGET_INVALID")
+            kwargs["daily_limit"] = payload.daily_limit
         try:
-            usage = store.set_monthly_limit(payload.monthly_limit)
+            usage = store.set_monthly_limit(payload.monthly_limit, **kwargs)
         except SummaryUsageUnavailable:
             _fail(409, "SUMMARY_USAGE_UNAVAILABLE")
-        return {"mode": payload.mode, **usage}
+        except ValueError:
+            _fail(422, "SUMMARY_BUDGET_INVALID")
+        if payload.mode == "deepseek":
+            return {"mode": payload.mode, **usage}
+        return {
+            "mode": payload.mode,
+            **{key: usage[key] for key in SUMMARY_USAGE_FIELDS},
+        }
 
     @router.post("/summary/preview")
     def summary_preview(payload: SummaryPreviewRequest) -> dict[str, Any]:

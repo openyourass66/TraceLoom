@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import UsageBudget from './UsageBudget.vue'
 import {
   assignModel, deleteModel, getModelSettings, isWorkspaceError, saveModelProfile, testModel,
   type ModelProfile, type ModelProvider, type ModelTask,
@@ -193,6 +194,7 @@ onMounted(() => {
               </select>
             </label>
           </section>
+          <UsageBudget />
         </template>
         <form v-else class="model-fields" @submit.prevent="save">
           <label>显示名称 <input v-model="form.name" required maxlength="80" /></label>

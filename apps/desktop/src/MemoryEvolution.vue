@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import {
-  getEntry, memoryEvolution, memoryNatureLabels, memoryTypeLabels, privacyLabels,
-  type Entry, type EvolutionItem, type EvolutionPage,
+  getEntry, isWorkspaceError, memoryEvolution, memoryNatureLabels, memoryTypeLabels, mergeMemory,
+  privacyLabels, workspaceErrorText,
+  type Entry, type EvolutionItem, type EvolutionPage, type MemorySource,
 } from './workspace'
 
-const props = defineProps<{ id: string }>()
-const emit = defineEmits<{ close: []; open: [id: string] }>()
+const props = defineProps<{ id: string; canMerge: boolean; targetVersion: number | null }>()
+const emit = defineEmits<{ close: []; open: [id: string]; merged: [entry: Entry] }>()
 const dialog = ref<HTMLDialogElement>()
 const page = ref<EvolutionPage>()
 const rows = ref<EvolutionItem[]>([])
@@ -18,16 +19,139 @@ const detail = ref<Entry>()
 const checking = ref('')
 const detailError = ref('')
 const onlyConflicts = ref(false)
+const mergeTarget = ref('')
+const mergeCurrent = ref<Entry>()
+const mergeOther = ref<Entry>()
+const mergeLoading = ref(false)
+const mergeSubmitting = ref(false)
+const mergeError = ref('')
+const trashOther = ref(false)
+let mergeRequest = 0
 const conflict = (item: EvolutionItem) => item.timing === 'same_day' &&
   (item.signal === 'opposite' || item.signal === 'quantity')
 const flagged = computed(() => rows.value.filter(conflict))
 const visible = computed(() => onlyConflicts.value ? flagged.value : rows.value)
+const mergeBlockReason = computed(() => {
+  if (!props.canMerge) return '编辑器中有未保存修改、版本冲突或正在保存，不能合并。'
+  const current = mergeCurrent.value
+  const other = mergeOther.value
+  if (!current || !other) return ''
+  if (current.id !== props.id) return '当前记忆已切换，请关闭后重试。'
+  if (props.targetVersion === null || current.version !== props.targetVersion) {
+    return '编辑器中的版本与已保存记忆不一致，请刷新两边内容后重试。'
+  }
+  if (current.deleted_at || other.deleted_at || !current.memory || !other.memory) {
+    return '其中一条记忆已不可用，请刷新。'
+  }
+  if (current.memory.locked || other.memory.locked) return '已锁定的记忆不能合并。'
+  if (hasChangedSource(current) || hasChangedSource(other)) {
+    return '引用的原文已改版或不可用，不能合并。'
+  }
+  return ''
+})
+const canSubmitMerge = computed(() => Boolean(mergeTarget.value) &&
+  Boolean(mergeCurrent.value) && Boolean(mergeOther.value) &&
+  mergeBlockReason.value === '' && !mergeLoading.value && !mergeSubmitting.value)
+const mergeButtonTitle = computed(() => props.canMerge ? '' : '请先保存当前修改或处理版本冲突后再合并。')
+
+function entryDate(entry: Entry | undefined): string {
+  if (!entry) return ''
+  return entry.event_date || entry.created_at.slice(0, 10) + ' 记录'
+}
+
+function entryMeta(entry: Entry | undefined): string {
+  if (!entry) return ''
+  const type = entry.memory?.memory_type ? memoryTypeLabels[entry.memory.memory_type] : '未分类'
+  const nature = entry.memory ? memoryNatureLabels[entry.memory.nature] : ''
+  const privacy = privacyLabels[entry.privacy_level ?? (entry.private ? 'local_only' : 'normal')]
+  return [type, nature, privacy].filter(Boolean).join(' · ')
+}
+
+function sourceList(entry: Entry | undefined): MemorySource[] {
+  return entry?.memory?.sources ?? []
+}
+
+function sourceState(source: MemorySource): string {
+  if (source.status === 'changed') return '已改版，引用保留原版本'
+  if (source.status === 'unavailable') return '原文不可用'
+  return '原文可用'
+}
+
+function hasChangedSource(entry: Entry): boolean {
+  return (entry.memory?.sources ?? []).some((source) => source.status !== 'current')
+}
+
+async function prepareMerge(item: EvolutionItem): Promise<void> {
+  if (!props.canMerge || mergeSubmitting.value) return
+  const request = ++mergeRequest
+  mergeTarget.value = item.id
+  mergeCurrent.value = undefined
+  mergeOther.value = undefined
+  mergeLoading.value = true
+  mergeError.value = ''
+  trashOther.value = false
+  try {
+    const [current, other] = await Promise.all([getEntry(props.id), getEntry(item.id)])
+    if (request !== mergeRequest) return
+    if (current.deleted_at || other.deleted_at || !current.memory || !other.memory) {
+      mergeError.value = '其中一条记忆已不可用，请刷新。'
+      return
+    }
+    mergeCurrent.value = current
+    mergeOther.value = other
+  } catch {
+    if (request === mergeRequest) mergeError.value = '无法读取两边完整内容，请刷新后重试。'
+  } finally {
+    if (request === mergeRequest) mergeLoading.value = false
+  }
+}
+
+function cancelMerge(): void {
+  mergeRequest += 1
+  mergeTarget.value = ''
+  mergeCurrent.value = undefined
+  mergeOther.value = undefined
+  mergeLoading.value = false
+  mergeError.value = ''
+  trashOther.value = false
+}
+
+async function confirmMerge(): Promise<void> {
+  const current = mergeCurrent.value
+  const other = mergeOther.value
+  if (!current || !other || !canSubmitMerge.value) return
+  mergeSubmitting.value = true
+  mergeError.value = ''
+  try {
+    const merged = await mergeMemory(props.id, {
+      expected_version: current.version,
+      other_id: other.id,
+      other_version: other.version,
+      trash_other: trashOther.value,
+    })
+    mergeTarget.value = ''
+    emit('merged', merged)
+  } catch (error) {
+    if (isWorkspaceError(error, 'VERSION_CONFLICT')) {
+      mergeCurrent.value = undefined
+      mergeOther.value = undefined
+      mergeError.value = '其中一条记忆已有更新，请刷新两边内容后重试。'
+    } else {
+      const text = workspaceErrorText(error)
+      mergeError.value = text && /^[A-Z][A-Z_]+$/.test(text)
+        ? `合并失败（${text}），请刷新后重试。`
+        : '合并失败，请刷新后重试。'
+    }
+  } finally {
+    mergeSubmitting.value = false
+  }
+}
 
 function clue(item: EvolutionItem) {
   if (item.signal === 'anchor') return '当前记忆'
-  if (item.signal === 'same') return '表述相同'
+  if (item.signal === 'same') return '表述相同或等价'
   if (item.signal === 'different') return ''
-  const reason = item.signal === 'quantity' ? '数值不同' : '肯定与否定'
+  const reason = item.signal === 'quantity' ? '数值不同' : '倾向相反'
   if (item.timing === 'unknown') return '日期待核对 · ' + reason
   return (conflict(item) ? '可能冲突 · ' : '变化线索 · ') + reason
 }
@@ -41,6 +165,7 @@ async function load(offset = 0) {
     onlyConflicts.value = false
     checking.value = ''
     detail.value = undefined
+    if (!mergeSubmitting.value) cancelMerge()
   }
   try {
     const result = await memoryEvolution(
@@ -109,7 +234,7 @@ onMounted(() => {
         </div>
         <small v-if="crossSource">跨来源对照不限标题和标签，只比较引用了不同原文、且原文仍可用的记忆。同来源的记忆不会重复对照。</small>
         <small v-else>按同名标题或标签对照。</small>
-        <small>按事件日期从早到晚排列，缺失时用记录日期。提示仅比较短文本中明显的否定和数值差异，请结合出处判断。</small>
+        <small>按事件日期从早到晚排列，缺失时用记录日期。提示只比较短文本中的同义改写、倾向相反（如支持与反对）和数值差异（含同维度单位换算），不判断更多语义细节，请结合出处判断。同日出现倾向相反或数值不同时列为可能冲突。</small>
         <p v-if="error" role="alert">{{ error }} <button class="button" @click="load()">重试</button></p>
         <p v-else-if="!busy && !visible.length">已加载的记录中没有匹配项。</p>
         <p v-else-if="!busy && rows.length === 1 && !onlyConflicts">
@@ -129,12 +254,73 @@ onMounted(() => {
             <p>{{ detail?.id === item.id ? detail.body : item.excerpt + (item.truncated ? '…' : '') }}</p>
             <div class="controls">
               <button class="button" @click="inspect(item.id)">{{ checking === item.id ? '收起出处' : '核对出处' }}</button>
+              <button
+                v-if="item.id !== id"
+                class="button"
+                :disabled="!canMerge || mergeSubmitting"
+                :title="mergeButtonTitle"
+                @click="prepareMerge(item)"
+              >
+                合并到当前
+              </button>
               <button v-if="item.id !== id" class="button" @click="emit('open', item.id)">打开记忆</button>
             </div>
+            <section v-if="mergeTarget === item.id" class="merge" aria-label="合并记忆确认">
+              <p v-if="mergeLoading" role="status">正在读取两边完整内容…</p>
+              <template v-else-if="mergeCurrent && mergeOther">
+                <div class="merge-compare">
+                  <article>
+                    <strong>当前记忆 · 保留属性</strong>
+                    <small>{{ entryDate(mergeCurrent) }} · {{ entryMeta(mergeCurrent) }}</small>
+                    <h4>{{ mergeCurrent.title }}</h4>
+                    <p>{{ mergeCurrent.body }}</p>
+                    <div v-for="source in sourceList(mergeCurrent)" :key="[source.entry_id, source.version, source.start, source.end].join(':')" class="merge-source">
+                      <strong>{{ source.title }} · 第 {{ source.version }} 版</strong>
+                      <small>{{ sourceState(source) }}</small>
+                      <p v-if="source.excerpt">{{ source.excerpt }}</p>
+                    </div>
+                  </article>
+                  <article>
+                    <strong>另一条记忆 · 默认保留</strong>
+                    <small>{{ entryDate(mergeOther) }} · {{ entryMeta(mergeOther) }}</small>
+                    <h4>{{ mergeOther.title }}</h4>
+                    <p>{{ mergeOther.body }}</p>
+                    <div v-for="source in sourceList(mergeOther)" :key="[source.entry_id, source.version, source.start, source.end].join(':')" class="merge-source">
+                      <strong>{{ source.title }} · 第 {{ source.version }} 版</strong>
+                      <small>{{ sourceState(source) }}</small>
+                      <p v-if="source.excerpt">{{ source.excerpt }}</p>
+                    </div>
+                  </article>
+                </div>
+                <p>
+                  保留当前记忆的标题、类型和日期，合并两边的出处，隐私按双方及原文中最严格的等级处理。相同正文只留一份，不同正文分段追加。
+                </p>
+                <label>
+                  <input v-model="trashOther" type="checkbox" :disabled="mergeSubmitting" />
+                  合并后将另一条记忆移入废纸篓
+                </label>
+                <p v-if="mergeError" role="alert">{{ mergeError }}</p>
+                <p v-else-if="mergeBlockReason" role="alert">{{ mergeBlockReason }}</p>
+                <div class="controls">
+                  <button class="button button--primary" :disabled="!canSubmitMerge" @click="confirmMerge">
+                    {{ mergeSubmitting ? '正在合并…' : '确认合并' }}
+                  </button>
+                  <button class="button" :disabled="mergeSubmitting" @click="cancelMerge">取消</button>
+                  <button class="button" :disabled="mergeSubmitting" @click="prepareMerge(item)">刷新两边内容</button>
+                </div>
+              </template>
+              <template v-else>
+                <p role="alert">{{ mergeError || '无法读取两边完整内容，请刷新后重试。' }}</p>
+                <div class="controls">
+                  <button class="button" :disabled="mergeSubmitting" @click="prepareMerge(item)">刷新</button>
+                  <button class="button" :disabled="mergeSubmitting" @click="cancelMerge">取消</button>
+                </div>
+              </template>
+            </section>
             <template v-if="checking === item.id">
               <p v-if="detailError" role="alert">{{ detailError }}</p>
               <p v-else-if="!detail">正在读取…</p>
-              <section v-for="source in detail?.memory?.sources" :key="source.entry_id" class="source">
+              <section v-for="source in detail?.memory?.sources" :key="[source.entry_id, source.version, source.start, source.end].join(':')" class="source">
                 <strong>{{ source.title }} · 第 {{ source.version }} 版</strong>
                 <p v-if="source.excerpt">{{ source.excerpt }}</p>
                 <small v-if="source.status === 'changed'">来源已改版，引用保留原版本。</small>
@@ -156,6 +342,12 @@ onMounted(() => {
 .dialog__body { max-height: calc(88vh - 6rem); overflow: auto; overflow-wrap: anywhere; }
 .anchor, .source { padding: .8rem; background: var(--sidebar); border-radius: 6px; }
 .source { margin-top: .6rem; }
+.merge { margin: .65rem 0; padding: .75rem; border: 1px solid var(--line); border-radius: 6px; }
+.merge-compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: .75rem; }
+.merge-compare article { min-width: 0; padding: .65rem; background: var(--sidebar); border-radius: 6px; }
+.merge-compare h4 { margin: .35rem 0; }
+.merge-source { margin-top: .5rem; padding-top: .5rem; border-top: 1px solid var(--line); }
+.merge-source small { display: block; }
 small { color: var(--muted); }
 h3, p { margin: .35rem 0; }
 p { white-space: pre-wrap; }

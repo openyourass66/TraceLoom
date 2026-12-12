@@ -308,6 +308,14 @@ def main(argv: list[str] | None = None) -> int:
                 Path(args.summary_usage_dir) if args.summary_usage_dir else None
             )
             app = create_app(token, workspace, summary_usage_dir)
+            if sys.platform == "win32":
+                # Load NumPy before the control reader blocks on stdin: a first
+                # import from a worker thread can deadlock inside multiarray.
+                # ONNX and the model stay lazily initialized.
+                try:
+                    import numpy  # noqa: F401
+                except (ImportError, OSError):
+                    pass
             asyncio.run(run_server(app, sock, stdin))
         return 0
     except StartupError as error:

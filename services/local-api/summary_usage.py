@@ -1,17 +1,19 @@
-"""Persistent monthly budget and reservation ledger for summary requests.
+"""Persistent budget and reservation ledger for summary requests.
 
 The ledger is deliberately separate from the workspace database.  A caller
 supplies the directory, the file is created lazily, and every operation opens a
 short-lived connection and uses ``BEGIN IMMEDIATE`` so concurrent summary
-requests cannot overdraw the month.  Only dates, request IDs, integer billed
-units, and statuses are stored; entry text, prompts, credentials, and model
-responses never enter this database.
+requests cannot overdraw a month or a UTC day.  Only dates, request IDs, integer
+billed units, statuses, workflow names, and model names are stored; entry text,
+prompts, URLs, credentials, and model responses never enter this database.
 
 One ledger holds integer drill points (``limit_scale == 1``).  A second,
 independent ledger holds integer micro-US-dollars: reservation and settlement
-amounts stay in micro-US-dollars, while the configured monthly limit is stored
-as integer cents so the original ``<= 1000000`` SQL guard keeps its meaning.
-Callers pass the scale and always read the limit back in external units.
+amounts stay in micro-US-dollars, while the configured limits are stored as
+integer cents so the original ``<= 1000000`` SQL guard keeps its meaning.
+Callers pass the scale and always read limits back in external units.  A daily
+limit is optional and persistent until replaced; an explicit zero blocks every
+reservation while an absent limit falls back to the monthly budget alone.
 """
 
 from __future__ import annotations
@@ -30,6 +32,8 @@ LEDGER_FILENAME = "summary-usage.sqlite3"
 MONTHLY_LIMIT_DEFAULT = 0
 MONTHLY_LIMIT_MAX = 1_000_000
 MONTH_PATTERN = re.compile(r"[0-9]{4}-(?:0[1-9]|1[0-2])")
+UNCATEGORIZED_NAME = "uncategorized"
+DAILY_LIMIT_UNSET = object()
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -40,11 +44,15 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         status TEXT NOT NULL
             CHECK (status IN ('reserved', 'uncertain', 'settled', 'released')),
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        workflow TEXT,
+        model TEXT
     )
     """,
     "CREATE INDEX IF NOT EXISTS summary_usage_month_status_index "
     "ON summary_usage (month, status)",
+    "CREATE INDEX IF NOT EXISTS summary_usage_created_at_index "
+    "ON summary_usage (created_at)",
     """
     CREATE TABLE IF NOT EXISTS summary_monthly_limits (
         month TEXT PRIMARY KEY NOT NULL,
@@ -52,6 +60,18 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
             CHECK (monthly_limit >= 0 AND monthly_limit <= 1000000)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS summary_daily_limit (
+        singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
+        daily_limit INTEGER NOT NULL
+            CHECK (daily_limit >= 0 AND daily_limit <= 1000000)
+    )
+    """,
+)
+
+USAGE_OPTIONAL_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("workflow", "TEXT"),
+    ("model", "TEXT"),
 )
 
 
@@ -79,6 +99,12 @@ def utc_month() -> str:
     """Return the current billing month in UTC as ``YYYY-MM``."""
 
     return datetime.now(timezone.utc).strftime("%Y-%m")
+
+
+def utc_day() -> str:
+    """Return the current UTC day as ``YYYY-MM-DD``."""
+
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
 def normalize_month(month: str | None) -> str:
@@ -124,6 +150,27 @@ def _validate_request_id(request_id: str) -> str:
     return request_id
 
 
+def _validate_name(name: str | None, label: str) -> str | None:
+    if name is None:
+        return None
+    if not isinstance(name, str) or not name or len(name) > 200:
+        raise ValueError(f"{label} must be a non-empty string of at most 200 characters")
+    return name
+
+
+def _migrate_usage_columns(connection: sqlite3.Connection) -> None:
+    """Add workflow and model columns to a ledger created before P1-B."""
+
+    columns = {
+        str(row["name"]) for row in connection.execute("PRAGMA table_info(summary_usage)")
+    }
+    for name, declaration in USAGE_OPTIONAL_COLUMNS:
+        if name not in columns:
+            connection.execute(
+                f"ALTER TABLE summary_usage ADD COLUMN {name} {declaration}"
+            )
+
+
 class SummaryUsageStore:
     """A lazily initialized SQLite ledger shared across libraries."""
 
@@ -150,6 +197,7 @@ class SummaryUsageStore:
             connection.execute("BEGIN IMMEDIATE")
             for statement in SCHEMA_STATEMENTS:
                 connection.execute(statement)
+            _migrate_usage_columns(connection)
         except (OSError, sqlite3.Error):
             if connection is not None:
                 with contextlib.suppress(sqlite3.Error):
@@ -169,9 +217,44 @@ class SummaryUsageStore:
             with contextlib.suppress(sqlite3.Error):
                 connection.close()
 
+    def _daily_limit_in_transaction(
+        self, connection: sqlite3.Connection
+    ) -> int | None:
+        row = connection.execute(
+            "SELECT daily_limit FROM summary_daily_limit WHERE singleton = 1"
+        ).fetchone()
+        if row is None:
+            return None
+        return int(row["daily_limit"]) * self.limit_scale
+
+    def _breakdown_in_transaction(
+        self, connection: sqlite3.Connection, column: str, month: str
+    ) -> list[dict[str, Any]]:
+        if column not in {"workflow", "model"}:
+            raise ValueError("unsupported breakdown column")
+        rows = connection.execute(
+            f"SELECT COALESCE(NULLIF({column}, ''), ?) AS name, "
+            "COALESCE(SUM(CASE WHEN status = 'settled' THEN points ELSE 0 END), 0) "
+            "AS spent, "
+            "COALESCE(SUM(CASE WHEN status IN ('reserved', 'uncertain') "
+            "THEN points ELSE 0 END), 0) AS reserved "
+            f"FROM summary_usage WHERE month = ? GROUP BY name "
+            "HAVING spent > 0 OR reserved > 0 ORDER BY name",
+            (UNCATEGORIZED_NAME, month),
+        ).fetchall()
+        return [
+            {
+                "name": str(row["name"]),
+                "spent": int(row["spent"]),
+                "reserved": int(row["reserved"]),
+            }
+            for row in rows
+        ]
+
     def _usage_in_transaction(
-        self, connection: sqlite3.Connection, month: str
+        self, connection: sqlite3.Connection, month: str, day: str | None = None
     ) -> dict[str, Any]:
+        day = utc_day() if day is None else day
         limit_row = connection.execute(
             "SELECT monthly_limit FROM summary_monthly_limits WHERE month = ?",
             (month,),
@@ -193,12 +276,35 @@ class SummaryUsageStore:
         spent = int(totals["spent"]) if totals is not None else 0
         reserved = int(totals["reserved"]) if totals is not None else 0
         available = max(0, monthly_limit - spent - reserved)
+
+        daily_limit = self._daily_limit_in_transaction(connection)
+        daily = connection.execute(
+            "SELECT "
+            "COALESCE(SUM(CASE WHEN status = 'settled' THEN points ELSE 0 END), 0) "
+            "AS spent, "
+            "COALESCE(SUM(CASE WHEN status IN ('reserved', 'uncertain') "
+            "THEN points ELSE 0 END), 0) AS reserved "
+            "FROM summary_usage WHERE substr(created_at, 1, 10) = ?",
+            (day,),
+        ).fetchone()
+        daily_spent = int(daily["spent"]) if daily is not None else 0
+        daily_reserved = int(daily["reserved"]) if daily is not None else 0
+        if daily_limit is not None:
+            daily_available = max(0, daily_limit - daily_spent - daily_reserved)
+            available = min(available, daily_available)
+
         return {
             "month": month,
             "monthly_limit": monthly_limit,
             "spent": spent,
             "reserved": reserved,
             "available": available,
+            "day": day,
+            "daily_limit": daily_limit,
+            "daily_spent": daily_spent,
+            "daily_reserved": daily_reserved,
+            "by_model": self._breakdown_in_transaction(connection, "model", month),
+            "by_task": self._breakdown_in_transaction(connection, "workflow", month),
         }
 
     def _reservation(
@@ -218,11 +324,23 @@ class SummaryUsageStore:
             return self._usage_in_transaction(connection, normalized)
 
     def set_monthly_limit(
-        self, monthly_limit: int, month: str | None = None
+        self,
+        monthly_limit: int,
+        month: str | None = None,
+        *,
+        daily_limit: int | None | object = DAILY_LIMIT_UNSET,
     ) -> dict[str, Any]:
-        """Set the hard monthly budget in the caller's external units."""
+        """Set the monthly budget and optionally the persistent daily limit.
+
+        ``daily_limit`` omitted keeps the current setting, ``None`` disables
+        the daily limit, and an integer applies to every UTC day until changed.
+        Both writes commit in one transaction.
+        """
 
         limit = _validate_limit(monthly_limit, self.limit_scale)
+        scaled_daily: int | None = None
+        if daily_limit is not DAILY_LIMIT_UNSET and daily_limit is not None:
+            scaled_daily = _validate_limit(daily_limit, self.limit_scale) // self.limit_scale
         normalized = normalize_month(month)
         with self._transaction() as connection:
             connection.execute(
@@ -231,30 +349,67 @@ class SummaryUsageStore:
                 "ON CONFLICT(month) DO UPDATE SET monthly_limit = excluded.monthly_limit",
                 (normalized, limit // self.limit_scale),
             )
+            if daily_limit is None:
+                connection.execute("DELETE FROM summary_daily_limit")
+            elif daily_limit is not DAILY_LIMIT_UNSET:
+                connection.execute(
+                    "INSERT INTO summary_daily_limit (singleton, daily_limit) "
+                    "VALUES (1, ?) "
+                    "ON CONFLICT(singleton) DO UPDATE "
+                    "SET daily_limit = excluded.daily_limit",
+                    (scaled_daily,),
+                )
             return self._usage_in_transaction(connection, normalized)
 
+    def set_daily_limit(self, daily_limit: int | None) -> dict[str, Any]:
+        """Set or disable the persistent daily limit without changing a month."""
+
+        with self._transaction() as connection:
+            if daily_limit is None:
+                connection.execute("DELETE FROM summary_daily_limit")
+            else:
+                daily = _validate_limit(daily_limit, self.limit_scale)
+                connection.execute(
+                    "INSERT INTO summary_daily_limit (singleton, daily_limit) "
+                    "VALUES (1, ?) "
+                    "ON CONFLICT(singleton) DO UPDATE "
+                    "SET daily_limit = excluded.daily_limit",
+                    (daily // self.limit_scale,),
+                )
+            return self._usage_in_transaction(connection, utc_month())
+
     def reserve(
-        self, request_id: str, points: int, month: str | None = None
+        self,
+        request_id: str,
+        points: int,
+        month: str | None = None,
+        *,
+        workflow: str | None = None,
+        model: str | None = None,
     ) -> dict[str, Any]:
-        """Atomically reserve integer points for one one-time request ID."""
+        """Atomically reserve points within both the month and the UTC day."""
 
         request_id = _validate_request_id(request_id)
         points = _validate_points(points)
-        normalized = normalize_month(month)
+        workflow = _validate_name(workflow, "workflow")
+        model = _validate_name(model, "model")
         with self._transaction() as connection:
+            # One UTC instant binds both budget checks and the recorded charge.
+            now = utc_now()
+            normalized = normalize_month(now[:7] if month is None else month)
             if self._reservation(connection, request_id) is not None:
                 raise SummaryReservationConflict("SUMMARY_BUSY")
-            usage = self._usage_in_transaction(connection, normalized)
-            if points > usage["available"]:
+            usage = self._usage_in_transaction(connection, normalized, now[:10])
+            if usage["daily_limit"] == 0 or points > usage["available"]:
                 raise SummaryBudgetExceeded("SUMMARY_BUDGET_EXCEEDED")
-            now = utc_now()
             connection.execute(
                 "INSERT INTO summary_usage "
-                "(request_id, month, points, status, created_at, updated_at) "
-                "VALUES (?, ?, ?, 'reserved', ?, ?)",
-                (request_id, normalized, points, now, now),
+                "(request_id, month, points, status, created_at, updated_at, "
+                "workflow, model) "
+                "VALUES (?, ?, ?, 'reserved', ?, ?, ?, ?)",
+                (request_id, normalized, points, now, now, workflow, model),
             )
-            return self._usage_in_transaction(connection, normalized)
+            return self._usage_in_transaction(connection, normalized, now[:10])
 
     def settle(self, request_id: str, points: int) -> dict[str, Any]:
         """Settle a reservation at no more than the reserved point cost."""

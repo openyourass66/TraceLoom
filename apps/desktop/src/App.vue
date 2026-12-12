@@ -193,10 +193,12 @@ const {
   dateFrom: searchDateFrom,
   dateTo: searchDateTo,
   related: searchRelated,
+  semantic: searchSemantic,
   hasFilters: hasSearchFilters,
   showing: showingSearch,
   entries: searchResults,
   nextOffset: searchNextOffset,
+  indexing: searchIndexing,
   busy: searchBusy,
   error: searchError,
   firstPage: runSearch,
@@ -323,6 +325,7 @@ const recallReasonLabels: Record<string, string> = {
   relation: '关联资料',
   entity: '实体关联',
   source: '记忆来源',
+  semantic: '语义相近',
 }
 
 const hasConflict = computed(() => conflictMessage.value !== '')
@@ -392,6 +395,24 @@ const canRestoreSelected = computed(
     isReady.value &&
     !saving.value &&
     !restoringId.value,
+)
+
+const canMergeMemory = computed(() =>
+  Boolean(
+    draft.value &&
+    draft.value.kind === 'memory' &&
+    draft.value.id &&
+    draft.value.id === evolutionId.value &&
+    draft.value.version !== null &&
+    isReady.value &&
+    !saving.value &&
+    !memoryBusy.value &&
+    !hasConflict.value &&
+    !isDirty.value &&
+    !libraryWriteBusy.value &&
+    !fileTransferBusy.value &&
+    !libraryActionBusy.value,
+  ),
 )
 
 function workflowUnavailableReason(label: string): string {
@@ -1441,6 +1462,13 @@ async function openEvolutionEntry(id: string): Promise<void> {
   openMemorySource(id)
 }
 
+async function applyMemoryMerge(entry: Entry): Promise<void> {
+  evolutionId.value = null
+  await refreshLists()
+  await openActiveEntry(entry.id)
+  setFeedback(`已合并记忆「${entry.title}」。`, 'success')
+}
+
 function openMemorySource(id: string): void {
   const entry = activeEntries.value.find((item) => item.id === id)
   if (entry) {
@@ -2390,6 +2418,15 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
+        <p
+          v-if="view === 'active' && searchSemantic"
+          class="library-message"
+          role="status"
+          style="padding: 2px 14px 6px; font-size: 12px"
+        >
+          语义检索仅在本机运行，比较标题和正文开头，按相似度最多显示 50 条。
+        </p>
+
         <div v-if="view === 'active'" class="library-filters" role="group" aria-label="条目类型筛选">
           <button
             v-for="filter in kindFilters"
@@ -2428,14 +2465,33 @@ onBeforeUnmount(() => {
             <input id="search-tag" v-model="searchTag" type="text" maxlength="64" autocomplete="off" />
             <label for="search-related">包含关联资料</label>
             <input id="search-related" v-model="searchRelated" type="checkbox" style="width: 16px; min-height: 16px; margin: 0" />
+            <label for="search-semantic">本地语义检索</label>
+            <input id="search-semantic" v-model="searchSemantic" type="checkbox" style="width: 16px; min-height: 16px; margin: 0" />
             <button v-if="hasSearchFilters" type="button" class="command-button search-reset" @click="resetSearchFilters">清除筛选</button>
           </div>
           <template v-if="showingSearch">
             <div v-if="searchError" class="library-message" role="alert">
-              <p>{{ searchError === 'date-range' ? '开始日期不能晚于结束日期。' : '检索失败，请重试。' }}</p>
-              <button v-if="searchError === 'query'" type="button" class="button" @click="searchNextOffset === null ? runSearch() : nextSearchPage()">重试</button>
+              <p>
+                {{
+                  searchError === 'date-range'
+                    ? '开始日期不能晚于结束日期。'
+                    : searchError === 'semantic'
+                      ? '语义检索失败，请重试或改用关键词。'
+                      : '检索失败，请重试。'
+                }}
+              </p>
+              <button
+                v-if="searchError === 'query' || searchError === 'semantic'"
+                type="button"
+                class="button"
+                @click="searchNextOffset === null ? runSearch() : nextSearchPage()"
+              >重试</button>
+              <button v-if="searchError === 'semantic'" type="button" class="button" @click="searchSemantic = false">改用关键词</button>
             </div>
             <p v-else-if="!isReady" class="library-message">{{ message }}</p>
+            <p v-else-if="searchIndexing" class="library-message" role="status">
+              正在本机建立语义索引… {{ searchIndexing.done }} / {{ searchIndexing.total }}
+            </p>
             <p v-else-if="searchBusy && !filteredEntries.length" class="library-message" role="status">正在检索…</p>
             <p v-else-if="!filteredEntries.length" class="library-message" role="status">没有找到条目。可换个关键词或调整筛选。</p>
           </template>
@@ -2468,7 +2524,7 @@ onBeforeUnmount(() => {
                   <span class="entry-title">{{ entry.title || '未命名条目' }}</span>
                   <span class="entry-detail">
                     <span>{{ entry.memory_type ? memoryTypeLabels[entry.memory_type] + '记忆' : entryKindLabels[entry.kind] }}</span>
-                    <span v-if="searchRelated && searchText && entry.recall_reason" class="entry-recall">{{ entry.recall_reason === 'source' && entry.kind === 'memory' ? '原文命中' : recallReasonLabels[entry.recall_reason] }}</span>
+                    <span v-if="searchText && entry.recall_reason && (searchRelated || searchSemantic)" class="entry-recall">{{ entry.recall_reason === 'source' && entry.kind === 'memory' ? '原文命中' : recallReasonLabels[entry.recall_reason] }}</span>
                     <span>{{ entry.event_date || formatLocalDate(entry.created_at) }}</span>
                     <span v-if="entry.private" class="entry-private">
                       <span class="symbol" aria-hidden="true">&#xE72E;</span>
@@ -2834,7 +2890,15 @@ onBeforeUnmount(() => {
       @use-draft="useSummaryAsDraft"
     />
 
-    <MemoryEvolution v-if="evolutionId" :id="evolutionId" @close="evolutionId = null" @open="openEvolutionEntry" />
+    <MemoryEvolution
+      v-if="evolutionId"
+      :id="evolutionId"
+      :can-merge="canMergeMemory"
+      :target-version="draft?.version ?? null"
+      @close="evolutionId = null"
+      @open="openEvolutionEntry"
+      @merged="applyMemoryMerge"
+    />
     <MemoryReview v-if="reviewOpen" :entries="activeEntries" @close="reviewOpen = false" @saved="refreshLists" />
     <MemoryCandidateWorkspace
       v-if="memoryCandidateTarget"

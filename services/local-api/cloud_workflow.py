@@ -64,9 +64,16 @@ def _fail(status_code: int, detail: str) -> NoReturn:
     raise HTTPException(status_code=status_code, detail=detail)
 
 
-def _reserve(store: SummaryUsageStore, preview_id: str, points: int) -> None:
+def _reserve(
+    store: SummaryUsageStore,
+    preview_id: str,
+    points: int,
+    *,
+    workflow: str,
+    model: str,
+) -> None:
     try:
-        store.reserve(preview_id, points)
+        store.reserve(preview_id, points, workflow=workflow, model=model)
     except SummaryBudgetExceeded:
         _fail(409, "SUMMARY_BUDGET_EXCEEDED")
     except SummaryReservationConflict:
@@ -130,7 +137,10 @@ def run_cloud_request(
 
     with workspace.lock:
         profile = check()
-        _reserve(store, preview_id, profile.reservation)
+        _reserve(
+            store, preview_id, profile.reservation,
+            workflow=workflow, model=profile.model,
+        )
 
     recorded = False
 

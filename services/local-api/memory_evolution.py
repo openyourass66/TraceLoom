@@ -31,7 +31,17 @@ class EvolutionRequest(BaseModel):
 
 _NEGATION = re.compile(r"不再|没有|并不|从不|不|没")
 _PREDICATE = re.compile(r"喜欢|爱好|接受|同意|支持|参加|使用|居住|需要|计划|允许|愿意|擅长|习惯|喝|吃|去|想|有|是|在|会")
-_AMOUNT = re.compile(r"(?<![\d.+\-])\d+(?:\.\d+)?(?=分钟|小时|公里|千米|公斤|千克|毫升|次|天|周|年|月|日|元|米|岁|%|本|页|人)")
+_AMOUNT = re.compile(
+    r"(?<![\d.+\-])(\d+(?:\.\d+)?)(分钟|小时|公里|千米|公斤|千克|毫升|升|克|次|天|周|年|月|日|元|米|岁|%|本|页|人)")
+_QUESTION = re.compile(r"[?？]|(?:吗|呢)[。.!！]?$")
+_SYNONYMS = (("喜爱", "喜欢"), ("居住在", "住在"), ("打算", "计划"))
+_PREDICATE_PAIRS = (("支持", "反对"), ("同意", "拒绝"), ("喜欢", "讨厌"))
+_UNITS = {
+    "米": ("length", Decimal(1)), "公里": ("length", Decimal(1000)), "千米": ("length", Decimal(1000)),
+    "分钟": ("time", Decimal(1)), "小时": ("time", Decimal(60)),
+    "克": ("mass", Decimal(1)), "千克": ("mass", Decimal(1000)), "公斤": ("mass", Decimal(1000)),
+    "毫升": ("volume", Decimal(1)), "升": ("volume", Decimal(1000)),
+}
 _COMPARISON_LIMIT = 4096
 _SIGNALS = ("same", "opposite", "quantity")
 _CROSS_SOURCE_SQL = """
@@ -67,7 +77,45 @@ _CROSS_SOURCE_SQL = """
 
 
 def _statement(text: str) -> str:
-    return re.sub(r"\s+", "", text).rstrip("。.!！")
+    text = re.sub(r"\s+", "", text).rstrip("。.!！")
+    for source, target in _SYNONYMS:
+        text = text.replace(source, target)
+    return text
+
+
+def _predicate_opposite(left: str, right: str) -> bool:
+    """Swap one of two known opposing predicates only when everything else matches."""
+    if _NEGATION.search(left) or _NEGATION.search(right):
+        return False
+    for first, second in _PREDICATE_PAIRS:
+        for source, target, before, after in (
+            (left, right, first, second),
+            (right, left, first, second),
+        ):
+            if source.count(before) == 1 and target.count(after) == 1 and source.replace(before, after) == target:
+                return True
+    return False
+
+
+def _quantity_signal(left: str, right: str) -> str | None:
+    """Compare a single positive amount after converting known units to one base."""
+    a, b = list(_AMOUNT.finditer(left)), list(_AMOUNT.finditer(right))
+    if len(a) != len(b) or len(a) != 1:
+        return None
+    first, second = a[0], b[0]
+    left_tail, right_tail = left[first.end():], right[second.end():]
+    if left[:first.start()] != right[:second.start()] or left_tail != right_tail:
+        return None
+    amount_a, unit_a = Decimal(first.group(1)), first.group(2)
+    amount_b, unit_b = Decimal(second.group(1)), second.group(2)
+    spec_a, spec_b = _UNITS.get(unit_a), _UNITS.get(unit_b)
+    if spec_a and spec_b:
+        if spec_a[0] != spec_b[0]:
+            return None
+        return "same" if amount_a * spec_a[1] == amount_b * spec_b[1] else "quantity"
+    if unit_a == unit_b:
+        return "same" if amount_a == amount_b else "quantity"
+    return None
 
 
 def _signal(left: str, right: str) -> str:
@@ -76,6 +124,8 @@ def _signal(left: str, right: str) -> str:
         return "different"
     left, right = _statement(left), _statement(right)
     if not left or not right:
+        return "different"
+    if _QUESTION.search(left) or _QUESTION.search(right):
         return "different"
     if left == right:
         return "same"
@@ -86,13 +136,9 @@ def _signal(left: str, right: str) -> str:
             if (_PREDICATE.match(negative, marker.end())
                     and negative[:marker.start()] + negative[marker.end():] == positive):
                 return "opposite"
-    a, b = list(_AMOUNT.finditer(left)), list(_AMOUNT.finditer(right))
-    if len(a) == len(b) == 1:
-        first, second = a[0], b[0]
-        if (left[:first.start()] == right[:second.start()] and left[first.end():] == right[second.end():]
-                and Decimal(first.group()) != Decimal(second.group())):
-            return "quantity"
-    return "different"
+    if _predicate_opposite(left, right):
+        return "opposite"
+    return _quantity_signal(left, right) or "different"
 
 
 def _timing(anchor_date: str | None, row_date: str | None) -> str:

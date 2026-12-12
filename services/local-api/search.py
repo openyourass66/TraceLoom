@@ -224,6 +224,7 @@ class SearchRequest(BaseModel):
     category: str | None = Field(default=None, max_length=100)
     organization: Literal["active", "favorite", "archived"] | None = None
     related: bool = False
+    semantic: bool = False
     limit: int = Field(default=30, ge=1, le=50)
     offset: int = Field(default=0, ge=0, le=2_147_483_647)
 
@@ -248,6 +249,8 @@ class SearchRequest(BaseModel):
             and self.date_from > self.date_to
         ):
             raise ValueError("date_from must not be after date_to")
+        if self.related and self.semantic:
+            raise ValueError("semantic cannot be combined with related")
         return self
 
 
@@ -263,6 +266,9 @@ def create_search_router(workspace: Workspace) -> APIRouter:
 
     router = APIRouter()
     summary_columns = _qualified_columns(ENTRY_SUMMARY_COLUMNS, "e")
+    from semantic_search import SemanticIndex, SemanticUnavailable
+
+    semantic_index = SemanticIndex()
 
     @router.post("/search")
     def search_entries(payload: SearchRequest) -> dict[str, Any]:
@@ -305,6 +311,103 @@ def create_search_router(workspace: Workspace) -> APIRouter:
             filter_clauses.append("EXISTS (SELECT 1 FROM entry_organization o WHERE o.entry_id = e.id AND o.favorite = 1)")
         if payload.organization == "archived":
             filter_clauses.append("EXISTS (SELECT 1 FROM entry_organization o WHERE o.entry_id = e.id AND o.archived = 1)")
+        if payload.semantic and query_norm:
+            active_clauses = [
+                *visible_clauses,
+                "NOT EXISTS (SELECT 1 FROM memory_state m "
+                "WHERE m.entry_id = e.id AND m.forgotten_at IS NOT NULL)",
+            ]
+            try:
+                with read_connection(workspace) as connection:
+                    active_versions = {
+                        row["id"]: int(row["version"])
+                        for row in connection.execute(
+                            f"SELECT e.id, e.version FROM entries e "
+                            f"WHERE {' AND '.join(active_clauses)}"
+                        )
+                    }
+                    candidate_versions = {
+                        row["id"]: int(row["version"])
+                        for row in connection.execute(
+                            f"SELECT e.id, e.version "
+                            f"FROM {SEARCH_TABLE} s JOIN entries e ON e.id = s.entry_id "
+                            f"WHERE {' AND '.join([*active_clauses, *filter_clauses])} "
+                            "ORDER BY e.updated_at DESC, e.id ASC",
+                            params,
+                        )
+                    }
+
+                    def fetch_documents(
+                        entry_ids: list[str] | tuple[str, ...],
+                    ) -> list[tuple[str, int, str, str]]:
+                        placeholders = ", ".join("?" for _ in entry_ids)
+                        rows = connection.execute(
+                            "SELECT e.id, e.version, e.title, "
+                            f"substr(e.body, 1, 4096) AS body FROM entries e "
+                            f"WHERE e.id IN ({placeholders})",
+                            tuple(entry_ids),
+                        )
+                        return [
+                            (row["id"], int(row["version"]), row["title"], row["body"])
+                            for row in rows
+                        ]
+
+                    try:
+                        ranked, done, total = semantic_index.rank(
+                            payload.q,
+                            active_versions,
+                            candidate_versions,
+                            fetch_documents,
+                        )
+                    except SemanticUnavailable:
+                        raise HTTPException(
+                            status_code=503,
+                            detail="SEMANTIC_SEARCH_UNAVAILABLE",
+                        ) from None
+                    if ranked is None:
+                        return {
+                            "results": [],
+                            "next_offset": None,
+                            "indexing": {"done": done, "total": total},
+                        }
+                    page = ranked[
+                        payload.offset : payload.offset + payload.limit
+                    ]
+                    if not page:
+                        return {"results": [], "next_offset": None}
+                    page_ids = [entry_id for entry_id, _ in page]
+                    placeholders = ", ".join("?" for _ in page_ids)
+                    rows = connection.execute(
+                        f"SELECT {summary_columns}, "
+                        "(SELECT memory_type FROM memory_types WHERE entry_id = e.id) AS memory_type, "
+                        f"substr(e.body, 1, {SNIPPET_LENGTH + 1}) AS snippet_source "
+                        "FROM entries e "
+                        f"WHERE e.id IN ({placeholders})",
+                        tuple(page_ids),
+                    )
+                    rows_by_id = {row["id"]: row for row in rows}
+                    results: list[dict[str, Any]] = []
+                    for entry_id, similarity in page:
+                        row = rows_by_id.get(entry_id)
+                        if row is None:
+                            continue
+                        entry = row_to_entry(row)
+                        entry["snippet"] = _snippet(row["snippet_source"], 0)
+                        entry["recall_reason"] = "semantic"
+                        entry["similarity"] = round(float(similarity), 6)
+                        results.append(entry)
+                    next_offset = (
+                        payload.offset + payload.limit
+                        if payload.offset + payload.limit < len(ranked)
+                        else None
+                    )
+                    return {"results": results, "next_offset": next_offset}
+            except HTTPException:
+                raise
+            except sqlite3.Error:
+                raise HTTPException(
+                    status_code=500, detail="SEARCH_FAILED"
+                ) from None
         literal_match = "(instr(title_norm, :q) > 0 OR instr(body_norm, :q) > 0)"
         if uses_fts:
             params["match"] = _literal_fts_phrase(query_norm)

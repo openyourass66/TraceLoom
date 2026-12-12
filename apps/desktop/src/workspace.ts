@@ -223,6 +223,7 @@ export interface EntrySearchQuery {
   category?: string | null
   organization?: OrganizationView
   related?: boolean
+  semantic?: boolean
   offset: number
 }
 
@@ -261,16 +262,18 @@ export function changeOrganization(action: OrganizationAction, ids: string[], ca
   return invoke('workspace_organization', { data: { action, ids, category } })
 }
 
-export type RecallReason = 'direct' | 'relation' | 'entity' | 'source'
+export type RecallReason = 'direct' | 'relation' | 'entity' | 'source' | 'semantic'
 
 export interface EntrySearchResult extends EntrySummary {
   snippet: string
   recall_reason?: RecallReason
+  similarity?: number
 }
 
 export interface EntrySearchPage {
   results: EntrySearchResult[]
   next_offset: number | null
+  indexing?: { done: number; total: number }
 }
 
 export interface TimelineQuery {
@@ -353,6 +356,12 @@ export type SummaryMode = 'simulation' | 'deepseek'
  * Amounts are integer drill points for `simulation` and integer micro-USD for
  * `deepseek`; the two modes use separate ledgers.
  */
+export interface UsageBreakdown {
+  name: string | null
+  spent: number
+  reserved: number
+}
+
 export interface SummaryUsage {
   month: string
   monthly_limit: number
@@ -360,6 +369,12 @@ export interface SummaryUsage {
   reserved: number
   available: number
   mode?: SummaryMode
+  day?: string
+  daily_limit?: number | null
+  daily_spent?: number
+  daily_reserved?: number
+  by_model?: UsageBreakdown[]
+  by_task?: UsageBreakdown[]
 }
 
 export interface SummaryTokenUsage {
@@ -393,6 +408,17 @@ export function createMemory(data: MemoryWriteData): Promise<Entry> {
 
 export function updateMemory(id: string, data: MemoryWriteData & { expected_version: number }): Promise<Entry> {
   return invoke('workspace_memory', { action: 'update', id, data })
+}
+
+export interface MemoryMergeData {
+  expected_version: number
+  other_id: string
+  other_version: number
+  trash_other: boolean
+}
+
+export function mergeMemory(id: string, data: MemoryMergeData): Promise<Entry> {
+  return invoke('workspace_memory', { action: 'merge', id, data })
 }
 
 export interface EvolutionItem {
@@ -453,10 +479,15 @@ export function summaryStatus(mode: SummaryMode = 'simulation'): Promise<Summary
 export function summaryBudget(
   monthlyLimit: number,
   mode: SummaryMode = 'simulation',
+  dailyLimit?: number | null,
 ): Promise<SummaryUsage> {
   return invoke<SummaryUsage>('workspace_summary', {
     action: 'budget',
-    data: { monthly_limit: monthlyLimit, mode },
+    data: {
+      monthly_limit: monthlyLimit,
+      mode,
+      ...(dailyLimit === undefined ? {} : { daily_limit: dailyLimit }),
+    },
   })
 }
 

@@ -458,6 +458,11 @@ fn memory_target<'a>(
             memory_path(id, "")?,
             Some(memory_body(data)?),
         )),
+        "merge" => Ok((
+            Method::POST,
+            memory_path(id, "/merge")?,
+            Some(memory_body(data)?),
+        )),
         "history" => {
             if data.is_some() {
                 return Err(VALIDATION_FAILED.to_string());
@@ -767,6 +772,7 @@ mod tests {
 
         for (action, suffix) in [
             ("update", ""),
+            ("merge", "/merge"),
             ("revision", "/revision"),
             ("evolution", "/evolution"),
             ("restore_revision", "/restore-revision"),
@@ -799,6 +805,7 @@ mod tests {
             ("create", Some(MEMORY_ID), Some(&data)),
             ("update", None, Some(&data)),
             ("update", Some(MEMORY_ID), None),
+            ("merge", Some(MEMORY_ID), None),
             ("history", Some(MEMORY_ID), Some(&data)),
             ("revision", Some(MEMORY_ID), None),
             ("restore_revision", Some(MEMORY_ID), None),

@@ -24,12 +24,14 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     StrictInt,
     StrictStr,
     model_validator,
 )
 
 from entries import (
+    BODY_MAX_LENGTH,
     ENTRY_COLUMNS,
     EntryCreate,
     VersionRequest,
@@ -140,6 +142,12 @@ class MemoryRestoreRequest(VersionRequest):
 
 class MemoryLockRequest(VersionRequest):
     locked: bool
+
+
+class MemoryMergeRequest(VersionRequest):
+    other_id: StrictStr = Field(min_length=1)
+    other_version: StrictInt = Field(ge=1)
+    trash_other: StrictBool = False
 
 
 def _not_found() -> None:
@@ -413,6 +421,70 @@ def _register_sources(
         )
 
 
+def _merge_state(
+    connection: sqlite3.Connection, memory_id: str, expected_version: int
+) -> tuple[sqlite3.Row, sqlite3.Row]:
+    """Load one merge endpoint, requiring active, unlocked and expected state."""
+
+    state = _load_state(connection, memory_id, allow_deleted=False)
+    if state["locked"]:
+        raise HTTPException(status_code=409, detail="MEMORY_LOCKED")
+    if int(state["version"]) != expected_version:
+        _version_conflict()
+    row = connection.execute(
+        f"SELECT {ENTRY_COLUMNS} FROM entries WHERE id = ?", (memory_id,)
+    ).fetchone()
+    if row is None:
+        _not_found()
+    return state, row
+
+
+def _require_current_sources(
+    connection: sqlite3.Connection, sources: list[dict[str, Any]]
+) -> None:
+    """Reject merges whose retained originals changed or disappeared."""
+
+    for source in sources:
+        source_id = source.get("entry_id")
+        row = None
+        if isinstance(source_id, str):
+            row = connection.execute(
+                "SELECT kind, version, deleted_at FROM entries WHERE id = ?",
+                (source_id,),
+            ).fetchone()
+        if (
+            row is None
+            or row["deleted_at"] is not None
+            or row["kind"] not in ORIGINAL_KINDS
+        ):
+            _source_unavailable()
+        try:
+            saved_version = int(source.get("version"))
+        except (TypeError, ValueError):
+            _source_changed()
+        if int(row["version"]) != saved_version:
+            _source_changed()
+
+
+def _merge_source_lists(
+    *groups: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Union source snapshots by selection key, keeping the first selection."""
+
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[Any, Any, Any, Any]] = set()
+    for group in groups:
+        for source in group:
+            key = _source_key(source)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(_copy_source(source))
+    if len(merged) > MEMORY_SOURCE_MAX_COUNT:
+        raise HTTPException(status_code=422, detail="SOURCE_LIMIT")
+    return merged
+
+
 def _decorate_sources(
     connection: sqlite3.Connection, sources: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -614,6 +686,105 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
                 _save_revision(connection, memory_id, version, now, snapshot)
                 _register_sources(connection, memory_id, sources)
                 sync_search_entry(connection, memory_id)
+                return _entry_with_memory(connection, memory_id)
+        except sqlite3.Error:
+            raise HTTPException(
+                status_code=500, detail="MEMORY_WRITE_FAILED"
+            ) from None
+
+    @router.post("/memories/{memory_id}/merge")
+    def merge_memory(
+        memory_id: str, payload: MemoryMergeRequest
+    ) -> dict[str, Any]:
+        try:
+            with write_transaction(workspace) as connection:
+                if payload.other_id == memory_id:
+                    raise HTTPException(
+                        status_code=422, detail="MEMORY_MERGE_SELF"
+                    )
+                target, target_row = _merge_state(
+                    connection, memory_id, payload.expected_version
+                )
+                other, other_row = _merge_state(
+                    connection, payload.other_id, payload.other_version
+                )
+                target_sources = _load_sources(target["sources"])
+                other_sources = _load_sources(other["sources"])
+                _require_current_sources(connection, target_sources)
+                _require_current_sources(connection, other_sources)
+                sources = _merge_source_lists(target_sources, other_sources)
+                privacy = strongest_privacy(
+                    entry_privacy(
+                        connection, memory_id, bool(target["is_private"])
+                    ),
+                    entry_privacy(
+                        connection, payload.other_id, bool(other["is_private"])
+                    ),
+                )
+                for source in sources:
+                    privacy = strongest_privacy(
+                        privacy,
+                        _source_privacy(connection, str(source["entry_id"])),
+                    )
+                body = (
+                    target_row["body"]
+                    if target_row["body"] == other_row["body"]
+                    else f"{target_row['body']}\n\n{other_row['body']}"
+                )
+                if len(body) > BODY_MAX_LENGTH:
+                    raise HTTPException(
+                        status_code=422, detail="BODY_TOO_LONG"
+                    )
+                version = int(target["version"]) + 1
+                now = utc_now()
+                connection.execute(
+                    "UPDATE entries SET title = ?, body = ?, event_date = ?, "
+                    "category = ?, tags = ?, is_private = ?, version = ?, "
+                    "updated_at = ? WHERE id = ?",
+                    (
+                        target_row["title"],
+                        body,
+                        target_row["event_date"],
+                        target_row["category"],
+                        target_row["tags"],
+                        1 if privacy != "normal" else 0,
+                        version,
+                        now,
+                        memory_id,
+                    ),
+                )
+                connection.execute(
+                    "UPDATE memory_state SET sources = ? WHERE entry_id = ?",
+                    (_dump_sources(sources), memory_id),
+                )
+                set_entry_privacy(connection, memory_id, privacy)
+                values = (
+                    MEMORY_KIND,
+                    target_row["title"],
+                    body,
+                    target_row["event_date"],
+                    target_row["category"],
+                    target_row["tags"],
+                    1 if privacy != "normal" else 0,
+                )
+                snapshot = _saved_snapshot(
+                    values, target["nature"], sources, privacy
+                )
+                snapshot["memory_type"] = target["memory_type"]
+                snapshot["merged_from"] = {
+                    "entry_id": payload.other_id,
+                    "version": int(other["version"]),
+                }
+                _save_revision(connection, memory_id, version, now, snapshot)
+                _register_sources(connection, memory_id, sources)
+                sync_search_entry(connection, memory_id)
+                if payload.trash_other:
+                    connection.execute(
+                        "UPDATE entries SET deleted_at = ?, updated_at = ?, "
+                        "version = version + 1 WHERE id = ?",
+                        (now, now, payload.other_id),
+                    )
+                    sync_search_entry(connection, payload.other_id)
                 return _entry_with_memory(connection, memory_id)
         except sqlite3.Error:
             raise HTTPException(
