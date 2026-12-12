@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
 import RelationEditor from './RelationEditor.vue'
+import RelationSuggestions from './RelationSuggestions.vue'
 import {
   createEntity, entityKinds, itemKinds, listEntities, listRelations, relationshipError, relationTypes,
   removeRelation, reverseTypes, setEntityArchived, updateEntity, type Endpoint, type Entity,
@@ -8,6 +9,8 @@ import {
 } from './relationships'
 import { privacyLabels, type PrivacyLevel, type EntrySummary } from './workspace'
 
+const RelationGraph = defineAsyncComponent(() => import('./RelationGraph.vue'))
+const graphOpen = ref(false)
 const props = defineProps<{ entry: NamedEndpoint | null; entries: EntrySummary[] }>()
 const emit = defineEmits<{ close: []; openEntry: [id: string] }>()
 
@@ -279,8 +282,16 @@ onBeforeUnmount(() => {
                 @cancel="relationForm = null"
               />
               <template v-else>
+                <RelationSuggestions
+                  v-if="endpoint.item_kind === 'journal' || endpoint.item_kind === 'note'"
+                  :key="endpoint.id" :id="endpoint.id" :reading="relationLoading"
+                  @accepted="loadRelations" />
+                <RelationGraph
+                  v-if="graphOpen" :origin="endpoint" @close="graphOpen = false"
+                  @open="graphOpen = false; navigate($event)" />
                 <div class="relationship-heading relationship-heading--list">
                   <strong>关系</strong>
+                  <button type="button" class="button" :disabled="busy || relationLoading" @click="graphOpen = true">知识图谱</button>
                   <button type="button" class="button" :disabled="busy || relationLoading" @click="editRelation(null)">添加关系</button>
                 </div>
                 <p v-if="relationLoading" role="status">正在读取关系…</p>

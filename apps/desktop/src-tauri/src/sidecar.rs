@@ -515,7 +515,7 @@ fn relationship_target<'a>(
         .ok_or_else(|| VALIDATION_FAILED.to_string())?;
     let path = match action {
         "entity-list" | "entity-create" | "entity-update" | "entity-archive" | "entity-restore"
-        | "list" | "create" | "update" | "remove" => format!("/relationships/{action}"),
+        | "list" | "create" | "update" | "remove" | "suggest" | "decide" => format!("/relationships/{action}"),
         _ => return Err(VALIDATION_FAILED.to_string()),
     };
     Ok((Method::POST, path, data))
@@ -830,6 +830,8 @@ mod tests {
             "entity-update",
             "entity-archive",
             "entity-restore",
+            "suggest",
+            "decide",
             "list",
             "create",
             "update",

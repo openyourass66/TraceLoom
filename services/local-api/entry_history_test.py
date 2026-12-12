@@ -27,6 +27,7 @@ def verify(command: list[str], root: Path) -> None:
     # Remove the additive tables to stage a v4 fixture.
     database_path = data / "zhiji.sqlite3"
     with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.execute("DROP TABLE relation_dismissals")
         connection.execute("DROP TABLE memory_reviews")
         connection.execute("DROP TABLE memory_types")
         connection.execute("DROP TABLE relations")
@@ -65,7 +66,7 @@ def verify(command: list[str], root: Path) -> None:
 
     restore_parent = root / "恢复位置"
     restore_parent.mkdir()
-    backup = root / "知迹 v13.zip"
+    backup = root / "知迹 v14.zip"
     history_path = entry_path + "/history"
     restore_path = history_path + "/restore"
     with backend(command, data) as port:
@@ -117,7 +118,7 @@ def verify(command: list[str], root: Path) -> None:
         restored_path = Path(restored["path"])
         assert (restored_path / original_name).read_bytes() == source.read_bytes()
         with closing(sqlite3.connect(restored_path / "zhiji.sqlite3")) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone() == (13,)
+            assert connection.execute("PRAGMA user_version").fetchone() == (14,)
         with backend(command, restored_path) as port:
             assert call(port, "GET", history_path + "/1")["snapshot"] == original
             if restored is restored_current:

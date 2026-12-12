@@ -51,7 +51,7 @@ interface RelationDraft {
 }
 
 type Action = 'entity-list' | 'entity-create' | 'entity-update' | 'entity-archive' | 'entity-restore'
-  | 'list' | 'create' | 'update' | 'remove'
+  | 'list' | 'create' | 'update' | 'remove' | 'suggest' | 'decide'
 
 function request<T>(action: Action, data: object): Promise<T> {
   return invoke<T>('workspace_relationship', { action, data })
@@ -80,8 +80,27 @@ export const updateRelation = (relation: Relation, draft: RelationDraft, reverse
 export const removeRelation = (relation: Relation) =>
   request<null>('remove', { id: relation.id, expected_version: relation.version })
 
+export interface RelationSuggestion {
+  key: string
+  label: string
+  target_id: string | null
+  item_kind: NamedEndpoint['item_kind']
+  type: RelationType
+  reason: string
+  excerpt: string
+  source: MemorySourceRequest
+  privacy_level: PrivacyLevel
+}
+
+export const suggestRelations = (id: string) =>
+  request<{ items: RelationSuggestion[]; more: boolean }>('suggest', { id })
+
+export const decideRelation = (id: string, item: RelationSuggestion, accept: boolean, description: string) =>
+  request<{ accepted: boolean }>('decide', { id, key: item.key, type: item.type, description, accept })
+
 export function relationshipError(error: unknown): string {
   const messages: Record<string, string> = {
+    SUGGESTION_CHANGED: '原文或对象已变化，请刷新建议并重新核对。',
     RELATION_ENDPOINT_UNAVAILABLE: '条目或实体已不可用，请重新选择。',
     RELATION_TYPE_INVALID: '所选对象不支持这种关系。请检查关系方向和类型。',
     RELATION_SELF_LINK: '无法与自己建立关系。',

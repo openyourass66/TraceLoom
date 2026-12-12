@@ -27,6 +27,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from entries import VISIBLE_ENTRY, read_connection, utc_now, write_transaction
+from relation_suggestions import Decision, SuggestRequest, suggest
 from privacy import PrivacyLevel, entry_privacy, promote_relation_privacy, strongest_privacy
 from memories import (
     MemorySourceRequest,
@@ -566,6 +567,89 @@ def export_relationship_data(
     return {"entities": entities, "relations": relations, "sources": sources}
 
 
+def _insert_entity(connection: sqlite3.Connection, payload: EntityCreateRequest) -> dict[str, Any]:
+    entity_id = str(uuid.uuid4())
+    level = payload.level()
+    now = utc_now()
+    connection.execute(
+        "INSERT INTO entities "
+        "(id, kind, name, description, is_private, privacy_level, version, archived_at, "
+        "created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)",
+        (
+            entity_id,
+            payload.kind,
+            payload.name,
+            payload.description,
+            level != "normal",
+            level,
+            now,
+            now,
+        ),
+    )
+    row = _load_entity(connection, entity_id)
+    return _row_to_entity(row)
+
+
+def _insert_relation(connection: sqlite3.Connection, payload: RelationCreateRequest) -> dict[str, Any]:
+    relation_id = str(uuid.uuid4())
+    now = utc_now()
+    from_info = _endpoint_info(
+        connection,
+        payload.from_endpoint.kind,
+        payload.from_endpoint.id,
+    )
+    to_info = _endpoint_info(
+        connection,
+        payload.to_endpoint.kind,
+        payload.to_endpoint.id,
+    )
+    if (
+        from_info["kind"] == to_info["kind"]
+        and from_info["id"] == to_info["id"]
+    ):
+        _self_link()
+    from_info, to_info = _normalize_endpoints(
+        from_info, to_info, payload.type
+    )
+    source, source_level = _resolve_relation_source(
+        connection, payload.source, []
+    )
+    level = _relation_level(from_info, to_info, source_level)
+    _ensure_unique_relation(
+        connection,
+        from_kind=from_info["kind"],
+        from_id=from_info["id"],
+        to_kind=to_info["kind"],
+        to_id=to_info["id"],
+        relation_type=payload.type,
+    )
+    connection.execute(
+        "INSERT INTO relations "
+        "(id, from_kind, from_id, to_kind, to_id, type, description, "
+        "source, source_entry_id, is_private, privacy_level, version, created_at, "
+        "updated_at, removed_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL)",
+        (
+            relation_id,
+            from_info["kind"],
+            from_info["id"],
+            to_info["kind"],
+            to_info["id"],
+            payload.type,
+            payload.description,
+            _dump_sources([source]) if source is not None else "[]",
+            source.get("entry_id") if source is not None else None,
+            level != "normal",
+            level,
+            now,
+            now,
+        ),
+    )
+    row = _load_active_relation(connection, relation_id)
+    return _relation_payload(connection, row)
+
+
 def create_relationship_router(workspace: Workspace) -> APIRouter:
     """Create the fixed, path-parameter-free relationship routes."""
 
@@ -589,28 +673,8 @@ def create_relationship_router(workspace: Workspace) -> APIRouter:
 
     @router.post("/entity-create")
     def create_entity(payload: EntityCreateRequest) -> dict[str, Any]:
-        entity_id = str(uuid.uuid4())
-        level = payload.level()
-        now = utc_now()
         with write_transaction(workspace) as connection:
-            connection.execute(
-                "INSERT INTO entities "
-                "(id, kind, name, description, is_private, privacy_level, version, archived_at, "
-                "created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)",
-                (
-                    entity_id,
-                    payload.kind,
-                    payload.name,
-                    payload.description,
-                    level != "normal",
-                    level,
-                    now,
-                    now,
-                ),
-            )
-            row = _load_entity(connection, entity_id)
-        return _row_to_entity(row)
+            return _insert_entity(connection, payload)
 
     @router.post("/entity-update")
     def update_entity(payload: EntityUpdateRequest) -> dict[str, Any]:
@@ -672,6 +736,39 @@ def create_relationship_router(workspace: Workspace) -> APIRouter:
             row = _load_entity(connection, payload.id)
         return _row_to_entity(row)
 
+    @router.post("/suggest")
+    def suggestions(payload: SuggestRequest) -> dict[str, Any]:
+        with read_connection(workspace) as connection:
+            return suggest(connection, payload.id)
+
+    @router.post("/decide")
+    def decide(payload: Decision) -> dict[str, Any]:
+        with write_transaction(workspace) as connection:
+            # Never trust a client-provided label, offset or target. Recompute under the writer lock.
+            items = suggest(connection, payload.id)["items"]
+            item = next((row for row in items if row["key"] == payload.key), None)
+            if item is None:
+                raise HTTPException(409, "SUGGESTION_CHANGED")
+            if not payload.accept:
+                connection.execute(
+                    "INSERT INTO relation_dismissals(entry_id,fingerprint) VALUES (?,?)",
+                    (payload.id, payload.key),
+                )
+                return {"accepted": False}
+            kind = item["item_kind"]
+            target_id = item["target_id"]
+            if not target_id:
+                entity = _insert_entity(connection, EntityCreateRequest(
+                    kind=kind, name=item["label"], privacy_level=item["privacy_level"],
+                ))
+                target_id = entity["id"]
+            request = RelationCreateRequest.model_validate({
+                "from": {"kind": "entry", "id": payload.id},
+                "to": {"kind": "entity" if kind in ENTITY_KINDS else "entry", "id": target_id},
+                "type": payload.type, "description": payload.description, "source": item["source"],
+            })
+            return {"accepted": True, "relation": _insert_relation(connection, request)}
+
     @router.post("/list")
     def list_relations(payload: RelationListRequest) -> list[dict[str, Any]]:
         endpoint = payload.endpoint
@@ -683,64 +780,9 @@ def create_relationship_router(workspace: Workspace) -> APIRouter:
 
     @router.post("/create")
     def create_relation(payload: RelationCreateRequest) -> dict[str, Any]:
-        relation_id = str(uuid.uuid4())
-        now = utc_now()
         try:
             with write_transaction(workspace) as connection:
-                from_info = _endpoint_info(
-                    connection,
-                    payload.from_endpoint.kind,
-                    payload.from_endpoint.id,
-                )
-                to_info = _endpoint_info(
-                    connection,
-                    payload.to_endpoint.kind,
-                    payload.to_endpoint.id,
-                )
-                if (
-                    from_info["kind"] == to_info["kind"]
-                    and from_info["id"] == to_info["id"]
-                ):
-                    _self_link()
-                from_info, to_info = _normalize_endpoints(
-                    from_info, to_info, payload.type
-                )
-                source, source_level = _resolve_relation_source(
-                    connection, payload.source, []
-                )
-                level = _relation_level(from_info, to_info, source_level)
-                _ensure_unique_relation(
-                    connection,
-                    from_kind=from_info["kind"],
-                    from_id=from_info["id"],
-                    to_kind=to_info["kind"],
-                    to_id=to_info["id"],
-                    relation_type=payload.type,
-                )
-                connection.execute(
-                    "INSERT INTO relations "
-                    "(id, from_kind, from_id, to_kind, to_id, type, description, "
-                    "source, source_entry_id, is_private, privacy_level, version, created_at, "
-                    "updated_at, removed_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL)",
-                    (
-                        relation_id,
-                        from_info["kind"],
-                        from_info["id"],
-                        to_info["kind"],
-                        to_info["id"],
-                        payload.type,
-                        payload.description,
-                        _dump_sources([source]) if source is not None else "[]",
-                        source.get("entry_id") if source is not None else None,
-                        level != "normal",
-                        level,
-                        now,
-                        now,
-                    ),
-                )
-                row = _load_active_relation(connection, relation_id)
-                return _relation_payload(connection, row)
+                return _insert_relation(connection, payload)
         except sqlite3.IntegrityError:
             _relation_duplicate()
 

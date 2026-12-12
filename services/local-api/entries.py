@@ -22,7 +22,7 @@ from markdown_projection import create_markdown_schema, queue_markdown_repair
 from privacy import PrivacyLevel, create_privacy_schema, entry_privacy, set_entry_privacy, strongest_privacy
 from search import rebuild_search_index, sync_search_entry
 
-DATA_VERSION = 13
+DATA_VERSION = 14
 DATABASE_FILENAME = "zhiji.sqlite3"
 ORIGINALS_DIRNAME = "originals"
 STAGING_DIRNAME = "staging"
@@ -264,6 +264,10 @@ def _initialize_database(workspace: Workspace) -> None:
 
                 create_memory_types(connection)
                 create_review_schema(connection)
+            if version < 14:
+                from relation_suggestions import create_dismissals
+
+                create_dismissals(connection)
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise WorkspaceError("E_DB_UNREADABLE")
             connection.execute(f"PRAGMA user_version = {DATA_VERSION}")
@@ -387,6 +391,8 @@ def _verify_schema(workspace: Workspace, version: int) -> None:
         required.add("markdown_pending")
     if version >= 13:
         required.update(("memory_types", "memory_reviews"))
+    if version >= 14:
+        required.add("relation_dismissals")
     if not required <= names:
         raise WorkspaceError("E_DB_UNREADABLE")
 
