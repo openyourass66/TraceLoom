@@ -29,6 +29,10 @@ def verify_dispatch(root: Path) -> None:
     revoke_before_dispatch = False
     fail_connection = False
 
+    def organization_audit_count() -> int:
+        with closing(workspace.connect()) as connection:
+            return connection.execute("SELECT COUNT(*) FROM cloud_audit WHERE workflow = 'organization'").fetchone()[0]
+
     def generate(_profile, title, excerpt, categories, *, send_guard):
         if fail_connection:
             raise DeepSeekRejected("SUMMARY_CLOUD_UNAVAILABLE")
@@ -75,8 +79,25 @@ def verify_dispatch(root: Path) -> None:
         edit(locked, "unlock")
         organizer.run_once()
         assert len(sent) == 2
+        assert [item[1] for item in sent] == ["合成正文", "更新正文"]
+        assert sorted(item["source_version"] for item in organizer.list(0)["records"]
+                      if item["status"] == "ready") == [1, 2]
+        # Restarting the worker must not re-send, re-audit or re-bill a version
+        # whose organization result already completed.
+        assert organization_audit_count() == 2
+        assert organizer.ledger.get_usage()["spent"] == 288
+        rebuilt = AutoOrganizer(workspace, settings, root / "models", generate=generate)
+        rebuilt.run_once()
+        rebuilt.run_once()
+        assert len(sent) == 2 and organization_audit_count() == 2
+        assert rebuilt.ledger.get_usage()["spent"] == 288
         latest = next(item for item in organizer.list(0)["records"] if item["source_version"] == note["version"])
-        assert edit(latest, "withdraw")["result"] is None
+        withdrawn = edit(latest, "withdraw")
+        assert withdrawn["status"] == "withdrawn" and withdrawn["result"] is None
+        # A withdrawn version stays withdrawn across polling and restarts.
+        rebuilt.run_once()
+        assert len(sent) == 2 and organization_audit_count() == 2
+        assert rebuilt.ledger.get_usage()["spent"] == 288
         update(note["id"], EntryUpdate(kind="note", title="普通笔记", body="更新正文",
                                        privacy_level="private", expected_version=note["version"]))
         organizer.run_once()

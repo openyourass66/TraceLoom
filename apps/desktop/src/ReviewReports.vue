@@ -139,7 +139,8 @@ function rangeLabel(from: string, to: string): string {
 }
 
 function normalize(result: ReviewReport): ReviewReport {
-  return { ...result, items: result.items.slice(0, MAX_ITEMS) }
+  const comparisons = Array.isArray(result.comparisons) ? result.comparisons : []
+  return { ...result, comparisons, items: result.items.slice(0, MAX_ITEMS) }
 }
 
 function describe(cause: unknown): string {
@@ -475,6 +476,42 @@ onBeforeUnmount(() => {
                   </button>
                 </li>
               </ul>
+              <section v-if="report.comparisons.length" class="review-comparisons"
+                aria-labelledby="review-comparisons-title">
+                <h4 id="review-comparisons-title">跨记录对照</h4>
+                <p class="review-muted">以相同关键词或标签对照最早和最近的摘要。</p>
+                <details v-for="(comparison, index) in report.comparisons" :key="comparison.name"
+                  class="review-comparison" :open="index === 0">
+                  <summary>
+                    <span class="review-comparison__name">{{ comparison.name }}</span>
+                    <span class="review-count">{{ comparison.count }} 条 · {{ comparison.days }} 天</span>
+                  </summary>
+                  <div class="review-comparison__pair">
+                    <article>
+                      <header>
+                        <time :datetime="comparison.first.day">{{ comparison.first.day }}</time>
+                        <strong>{{ comparison.first.title || '未命名条目' }}</strong>
+                      </header>
+                      <p>{{ comparison.first.summary }}</p>
+                      <button type="button" class="button" :disabled="!entryFor(comparison.first)"
+                        @click="openItem(comparison.first)">
+                        {{ entryFor(comparison.first) ? '查看最早原文' : '原文不在当前列表' }}
+                      </button>
+                    </article>
+                    <article>
+                      <header>
+                        <time :datetime="comparison.last.day">{{ comparison.last.day }}</time>
+                        <strong>{{ comparison.last.title || '未命名条目' }}</strong>
+                      </header>
+                      <p>{{ comparison.last.summary }}</p>
+                      <button type="button" class="button" :disabled="!entryFor(comparison.last)"
+                        @click="openItem(comparison.last)">
+                        {{ entryFor(comparison.last) ? '查看最近原文' : '原文不在当前列表' }}
+                      </button>
+                    </article>
+                  </div>
+                </details>
+              </section>
               <ol class="review-list">
                 <li v-for="item in report.items" :key="`${item.entry_id}:${item.version}`">
                   <article class="review-item">
@@ -566,6 +603,57 @@ onBeforeUnmount(() => {
   color: var(--muted);
   font-size: .75rem;
   font-variant-numeric: tabular-nums;
+}
+.review-comparisons {
+  margin: .8rem 0 0;
+  padding: .65rem .75rem;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--chrome);
+}
+.review-comparisons h4 { margin: 0; font-size: .92rem; }
+.review-comparison {
+  margin-top: .5rem;
+  padding-top: .5rem;
+  border-top: 1px solid var(--line);
+}
+.review-comparison summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .3rem .6rem;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.review-comparison__name { font-weight: 600; }
+.review-comparison__pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+  gap: .6rem;
+  margin-top: .55rem;
+}
+.review-comparison__pair article {
+  padding: .55rem .65rem;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface);
+}
+.review-comparison__pair header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .3rem .6rem;
+}
+.review-comparison__pair header time {
+  color: var(--muted);
+  font-size: .8rem;
+  font-variant-numeric: tabular-nums;
+}
+.review-comparison__pair header strong { overflow-wrap: anywhere; }
+.review-comparison__pair p {
+  margin: .4rem 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 .confirmation-dialog.review-dialog {
   width: min(54rem, calc(100% - 2rem));

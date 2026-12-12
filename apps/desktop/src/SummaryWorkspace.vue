@@ -53,6 +53,10 @@ let budgetRequest = 0
 let generateRequest = 0
 
 const isCloud = computed(() => mode.value === 'deepseek')
+const cachedText = computed(() => {
+  if (!isCloud.value || previewMode.value !== mode.value) return ''
+  return preview.value?.cached_text ?? ''
+})
 const busy = computed(() =>
   statusLoading.value || previewLoading.value || budgetSaving.value || generating.value,
 )
@@ -342,6 +346,22 @@ function useAsDraft(): void {
   emit('use-draft', current)
 }
 
+function useCachedAsDraft(): void {
+  const current = preview.value
+  const text = cachedText.value
+  if (!current || !text || previewMode.value !== mode.value || !isCloud.value || busy.value) return
+  const draft: SummaryResult = {
+    text,
+    source: current.source,
+    usage: current.usage,
+    mode: 'deepseek',
+  }
+  // Discard the unused preview before opening the local draft.
+  revokePreview()
+  dialog.value?.close()
+  emit('use-draft', draft)
+}
+
 function closeDialog(): void {
   dialog.value?.close()
 }
@@ -542,13 +562,29 @@ onBeforeUnmount(() => {
             <p v-if="isCloud && preview.source.start !== null && preview.source.end !== null" class="summary-hint">
               片段范围：第 {{ preview.source.start }}–{{ preview.source.end }} 个 Unicode 字符。
             </p>
+            <div v-if="cachedText" class="summary-cache">
+              <p class="summary-source__label">本机缓存摘要</p>
+              <pre class="summary-cache__text">{{ cachedText }}</pre>
+              <p class="summary-hint">本次未发送请求，也未产生费用。摘要在本机可复用 30 分钟。</p>
+              <div class="summary-cache__actions">
+                <button type="button" class="button" :disabled="busy" @click="useCachedAsDraft">用缓存摘要创建草稿</button>
+              </div>
+            </div>
             <p v-if="insufficient" class="summary-warning" role="alert">
               {{ isCloud
-                ? '可用额度不足，请在「文件 → 模型设置 → 预算与费用」核对每日和本月限额，然后重新预览。'
+                ? cachedText
+                  ? '可用额度不足，无法重新发送。你仍可用缓存摘要创建草稿。'
+                  : '可用额度不足，请在「文件 → 模型设置 → 预算与费用」核对每日和本月限额，然后重新预览。'
                 : '可用演练点不足以覆盖本次上限，请先调整额度。' }}
             </p>
             <p v-if="isCloud" class="summary-consent" role="note">
-              仅点击下方确认按钮，才会把本预览中的标题和片段发送给所示服务商。
+              <template v-if="cachedText">
+                点击下方「确认重新发送并生成」会把本预览中的标题和片段再次发送给所示服务商，并再次计费。
+                用上方缓存摘要创建草稿不会发送，也不产生费用。
+              </template>
+              <template v-else>
+                仅点击下方确认按钮，才会把本预览中的标题和片段发送给所示服务商。
+              </template>
               账本先按费用上限保守预留，生成后按模型实报用量估算结算；结果不明确时保留待核对。
             </p>
           </template>
@@ -599,7 +635,7 @@ onBeforeUnmount(() => {
             :aria-busy="generating"
             @click="generate"
           >
-            {{ generating ? '正在生成…' : isCloud ? '确认并发送' : '确认生成' }}
+            {{ generating ? '正在生成…' : isCloud ? (cachedText ? '确认重新发送并生成' : '确认并发送') : '确认生成' }}
           </button>
           <button
             v-else
@@ -759,6 +795,29 @@ onBeforeUnmount(() => {
   overflow: auto;
 }
 .summary-source__excerpt { max-height: 9rem; }
+.summary-cache {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid #e2cfb2;
+  border-radius: 4px;
+  background: #fffaf1;
+}
+.summary-cache__text {
+  margin: 0 0 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--chrome);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  max-height: 9rem;
+}
+.summary-cache .summary-hint { margin: 0; }
+.summary-cache__actions { display: flex; margin-top: 7px; }
 .summary-result { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
 .summary-result__text { max-height: 16rem; background: var(--sidebar); }
 .summary-actions {

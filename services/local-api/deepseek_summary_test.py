@@ -7,11 +7,14 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event
+from unittest.mock import patch
 
 from fastapi import HTTPException
 
 from entries import EntryCreate, EntryUpdate, create_entry_router, open_workspace
 from summary import (
+    _SummaryCache,
+    _summary_cache_key,
     SummaryBudgetRequest,
     SummaryGenerateRequest,
     SummaryPreviewRequest,
@@ -323,8 +326,141 @@ def verify_workflow(root, path):
     print("PASS private consent, explicit revocation, one-time use and local-only simulation", flush=True)
 
 
+def verify_cache_limits():
+    cache = _SummaryCache()
+    def key(index):
+        return _summary_cache_key("summary", str(index), 1, None, "model", "标题", "正文")
+
+    with patch("summary.time.monotonic", return_value=100) as clock:
+        for index in range(65):
+            cache.put(key(index), str(index))
+        assert cache.get(key(0)) is None
+        clock.return_value = 1899
+        assert cache.get(key(1)) == "1"
+        assert cache.get(_summary_cache_key("summary", "1", 1, None, "model", "标", "题正文")) is None
+        clock.return_value = 1900
+        assert cache.get(key(1)) is None and cache.get(key(64)) is None
+    print("PASS bounded cache, exact content identity and fixed 30-minute expiry", flush=True)
+
+
+def verify_cache(root):
+    from cloud_audit import create_cloud_audit_router
+
+    path = root / "cache-switch.db"
+    fixture_profile(path)
+    workspace = open_workspace(root / "cache-workspace")
+    routes = create_entry_router(workspace).routes
+    create = next(route.endpoint for route in routes if route.path == "/entries" and "POST" in route.methods)
+    update = next(route.endpoint for route in routes if route.path == "/entries/{entry_id}" and "PUT" in route.methods)
+    entry = create(EntryCreate(kind="note", title="缓存公开资料", body="可复用的普通摘要原文。"))
+    invocations = []
+
+    def generate(profile, title, excerpt, *, send_guard):
+        invocations.append((title, excerpt))
+        return summarize(
+            profile, title, excerpt, send_guard=send_guard,
+            connection_factory=lambda *a, **kw: FakeConnection(),
+        )
+
+    router = create_summary_router(workspace, load_cloud=lambda: load_deepseek(path), generate_cloud=generate)
+    endpoint = {route.path.rsplit("/", 1)[-1]: route.endpoint for route in router.routes}
+    audit_list, _ = [route.endpoint for route in create_cloud_audit_router(workspace).routes]
+    mode = SummaryStatusRequest(mode="deepseek")
+    endpoint["budget"](SummaryBudgetRequest(monthly_limit=1_000_000, mode="deepseek"))
+
+    def preview(item=entry, *, allow_private=False, mode="deepseek"):
+        return endpoint["preview"](SummaryPreviewRequest(
+            entry_id=item["id"], version=item["version"], mode=mode, allow_private=allow_private,
+        ))
+
+    def run(item):
+        return endpoint["generate"](SummaryGenerateRequest(preview_id=item["preview_id"]))
+
+    def miss(item):
+        assert "cached_text" not in item, item.get("cached_text")
+
+    first = preview()
+    miss(first)
+    first_result = run(first)
+    assert first_result["text"] and len(invocations) == 1
+    spent = endpoint["status"](mode)["spent"]
+    assert spent == first_result["usage"]["spent"] > 0
+    audit_count = len(audit_list()["records"])
+    assert audit_count == 1
+
+    hit = preview()
+    assert hit["preview_id"] != first["preview_id"]
+    assert hit["cached_text"] == first_result["text"]
+    assert len(invocations) == 1
+    assert endpoint["status"](mode)["spent"] == spent
+    assert endpoint["status"](mode)["reserved"] == 0
+    assert len(audit_list()["records"]) == audit_count
+
+    endpoint["budget"](SummaryBudgetRequest(monthly_limit=0, mode="deepseek"))
+    assert preview()["cached_text"] == first_result["text"]
+    assert len(invocations) == 1
+    endpoint["budget"](SummaryBudgetRequest(monthly_limit=1_000_000, mode="deepseek"))
+
+    fresh_router = create_summary_router(workspace, load_cloud=lambda: load_deepseek(path), generate_cloud=generate)
+    fresh_preview = next(route.endpoint for route in fresh_router.routes if route.path == "/summary/preview")
+    miss(fresh_preview(SummaryPreviewRequest(entry_id=entry["id"], version=entry["version"], mode="deepseek")))
+    assert len(invocations) == 1
+
+    rerun = run(hit)
+    assert len(invocations) == 2 and rerun["text"] == first_result["text"]
+    spent = endpoint["status"](mode)["spent"]
+    assert spent == first_result["usage"]["spent"] * 2
+    assert len(audit_list()["records"]) == 2
+
+    changed = update(entry["id"], EntryUpdate(
+        kind="note", title=entry["title"], body=entry["body"] + "修订",
+        expected_version=entry["version"],
+    ))
+    changed_preview = preview(changed)
+    miss(changed_preview)
+    changed_result = run(changed_preview)
+    assert preview(changed)["cached_text"] == changed_result["text"]
+
+    private = update(changed["id"], EntryUpdate(
+        kind="note", title=changed["title"], body=changed["body"],
+        expected_version=changed["version"], privacy_level="private",
+    ))
+    private_preview = preview(private, allow_private=True)
+    miss(private_preview)
+    assert run(private_preview)["text"]
+    assert len(invocations) == 4
+    miss(preview(private, allow_private=True))
+    assert len(invocations) == 4
+
+    public = update(private["id"], EntryUpdate(
+        kind="note", title=private["title"], body=private["body"],
+        expected_version=private["version"], private=False,
+    ))
+    public_preview = preview(public)
+    miss(public_preview)
+    public_result = run(public_preview)
+    assert preview(public)["cached_text"] == public_result["text"]
+
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute(
+            "UPDATE providers SET settings_config = replace(settings_config, ?, ?)",
+            (FIXTURE_TOKEN, "cache-rotated-credential"),
+        )
+    rotated_preview = preview(public)
+    miss(rotated_preview)
+    rotated_result = run(rotated_preview)
+    assert preview(public)["cached_text"] == rotated_result["text"]
+    assert all(FIXTURE_TOKEN not in json.dumps(item) for item in (rotated_preview, rotated_result))
+
+    assert "cached_text" not in preview(public, mode="simulation")
+    print("PASS cloud summary cache hits by version and profile without calls, spending or audit writes", flush=True)
+    print("PASS version, privacy and profile changes miss; private results never cache", flush=True)
+
+
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="zhiji-cloud-summary-") as directory:
         root = Path(directory)
         path = verify_transport(root)
         verify_workflow(root, path)
+        verify_cache_limits()
+        verify_cache(root)

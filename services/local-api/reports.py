@@ -21,9 +21,14 @@ from search import _normalize
 
 MAX_ITEMS = 100
 MAX_TOPICS = 8
+MAX_COMPARISONS = 5
 MAX_QUERY_LENGTH = 128
 FINGERPRINT_PATTERN = r"^[0-9a-f]{64}$"
 REPORT_DATE = "COALESCE(e.event_date, substr(e.created_at, 1, 10))"
+ITEM_FIELDS = (
+    "entry_id", "version", "title", "day", "summary",
+    "category", "keywords", "tags",
+)
 
 CANDIDATE_SQL = f"""
     SELECT e.id AS entry_id, e.version, e.title, e.updated_at, e.created_at,
@@ -172,8 +177,15 @@ def _matches(candidate: dict[str, Any], query: str) -> bool:
     return any(query in _normalize(value) for value in values if value)
 
 
-def _topics(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    counts: dict[str, tuple[str, int]] = {}
+def _item(candidate: dict[str, Any]) -> dict[str, Any]:
+    return {key: candidate[key] for key in ITEM_FIELDS}
+
+
+def _topic_summary(
+    candidates: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """CANDIDATE_SQL orders newest first, so each day is a contiguous group."""
+    groups: dict[str, dict[str, Any]] = {}
     for candidate in candidates:
         seen: set[str] = set()
         for label in (*candidate["keywords"], *candidate["tags"]):
@@ -181,10 +193,33 @@ def _topics(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if not key or key in seen:
                 continue
             seen.add(key)
-            display, count = counts.get(key, (label, 0))
-            counts[key] = (display, count + 1)
-    ordered = sorted(counts.items(), key=lambda item: (-item[1][1], item[0]))
-    return [{"name": display, "count": count} for _, (display, count) in ordered[:MAX_TOPICS]]
+            group = groups.get(key)
+            if group is None:
+                groups[key] = {
+                    "name": label, "count": 1, "days": 1,
+                    "first": candidate, "last": candidate,
+                }
+            else:
+                group["count"] += 1
+                if group["first"]["day"] != candidate["day"]:
+                    group["days"] += 1
+                group["first"] = candidate
+
+    ordered = sorted(groups, key=lambda key: (-groups[key]["count"], key))
+    topics = [
+        {"name": groups[key]["name"], "count": groups[key]["count"]}
+        for key in ordered[:MAX_TOPICS]
+    ]
+    comparisons = []
+    for key in ordered:
+        group = groups[key]
+        if group["days"] > 1:
+            comparisons.append({
+                **group, "first": _item(group["first"]), "last": _item(group["last"]),
+            })
+            if len(comparisons) == MAX_COMPARISONS:
+                break
+    return topics, comparisons
 
 
 def _fingerprint(payload: ReportRequest, query: str, candidates: list[dict[str, Any]]) -> str:
@@ -223,20 +258,13 @@ def _build(connection: sqlite3.Connection, payload: ReportRequest) -> dict[str, 
         if candidate is not None and _matches(candidate, query):
             candidates.append(candidate)
     fingerprint = _fingerprint(payload, query, candidates)
-    items = [
-        {
-            key: candidate[key]
-            for key in (
-                "entry_id", "version", "title", "day", "summary",
-                "category", "keywords", "tags",
-            )
-        }
-        for candidate in candidates[:MAX_ITEMS]
-    ]
+    topics, comparisons = _topic_summary(candidates)
+    items = [_item(candidate) for candidate in candidates[:MAX_ITEMS]]
     return {
         "fingerprint": fingerprint,
         "total": len(candidates),
-        "topics": _topics(candidates),
+        "topics": topics,
+        "comparisons": comparisons,
         "items": items,
     }
 
@@ -247,6 +275,7 @@ def _with_status(report: dict[str, Any], status: str) -> dict[str, Any]:
         "status": status,
         "total": report["total"],
         "topics": report["topics"],
+        "comparisons": report["comparisons"],
         "items": report["items"],
     }
 

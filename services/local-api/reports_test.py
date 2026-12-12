@@ -120,23 +120,42 @@ def verify(command, root: Path) -> None:
         add(l, result("实体连接正常", ["实体"], ["实体"], "工作"))
         add(m, "{not-json")
 
-        # A separate month verifies the 100-item display cap while topics still
-        # count every available record.
+        # A separate month verifies the 100-item display cap while topics and
+        # comparisons still count every available record.
         for index in range(105):
             entry_id = str(uuid4())
+            day = "2026-10-02" if index == 0 else "2026-10-01"
             connection.execute(
                 "INSERT INTO entries (id, kind, title, body, event_date, category, tags, "
                 "is_private, version, created_at, updated_at) "
                 "VALUES (?, 'note', ?, ?, ?, ?, '[]', 0, 1, ?, ?)",
-                (entry_id, f"批量 {index}", "批量正文", "2026-10-01", "批量",
-                 "2026-10-01T00:00:00.000000Z", "2026-10-01T00:00:00.000000Z"),
+                (entry_id, f"批量 {index}", "批量正文", day, "批量",
+                 f"{day}T00:00:00.000000Z", f"{day}T00:00:00.000000Z"),
             )
             connection.execute(
                 "INSERT INTO automatic_results (id, entry_id, source_version, status, result, "
                 "is_private, updated_at) VALUES (?, ?, 1, 'ready', ?, 0, ?)",
                 (str(uuid4()), entry_id,
                  result(f"批量摘要 {index}", ["批量"], ["批量"], "批量"),
-                 "2026-10-01T00:00:00.000000Z"),
+                 f"{day}T00:00:00.000000Z"),
+            )
+
+        # Three records on one day only: the topic is not a comparison.
+        for index in range(3):
+            entry_id = str(uuid4())
+            connection.execute(
+                "INSERT INTO entries (id, kind, title, body, event_date, category, tags, "
+                "is_private, version, created_at, updated_at) "
+                "VALUES (?, 'note', ?, ?, ?, ?, '[]', 0, 1, ?, ?)",
+                (entry_id, f"同日 {index}", "同日正文", "2026-09-15", "同日",
+                 "2026-09-15T00:00:00.000000Z", "2026-09-15T00:00:00.000000Z"),
+            )
+            connection.execute(
+                "INSERT INTO automatic_results (id, entry_id, source_version, status, result, "
+                "is_private, updated_at) VALUES (?, ?, 1, 'ready', ?, 0, ?)",
+                (str(uuid4()), entry_id,
+                 result(f"同日摘要 {index}", ["同日"], ["同日"], "同日"),
+                 "2026-09-15T00:00:00.000000Z"),
             )
 
     with backend(command, data) as port:
@@ -166,7 +185,34 @@ def verify(command, root: Path) -> None:
         topics = {topic["name"]: topic["count"] for topic in first["topics"]}
         assert {topic["name"] for topic in first["topics"][:3]} == {"人物", "周报", "阅读"}
         assert (topics["人物"], topics["周报"], topics["阅读"]) == (2, 2, 2)
-        print("PASS privacy, withdrawal, deletion, stale versions, fallback day, order and topics", flush=True)
+        assert [comparison["name"] for comparison in first["comparisons"]] == [
+            "人物", "周报", "阅读",
+        ]
+        comparisons = {
+            comparison["name"]: comparison for comparison in first["comparisons"]
+        }
+        public_keys = set(by_id[a["id"]])
+        for comparison in first["comparisons"]:
+            assert set(comparison) == {"name", "count", "days", "first", "last"}
+            assert set(comparison["first"]) == public_keys
+            assert set(comparison["last"]) == public_keys
+            assert comparison["days"] == 2
+        # "阅读" repeats as a keyword and tag in one record and across days;
+        # both are counted once per record.
+        assert (comparisons["阅读"]["count"], comparisons["阅读"]["days"]) == (2, 2)
+        assert comparisons["阅读"]["first"] == by_id[b["id"]]
+        assert comparisons["阅读"]["last"] == by_id[c["id"]]
+        assert comparisons["人物"]["first"] == by_id[f["id"]]
+        assert comparisons["人物"]["last"] == by_id[e["id"]]
+        assert comparisons["周报"]["first"] == by_id[a["id"]]
+        assert comparisons["周报"]["last"] == by_id[c["id"]]
+        compared_ids = {
+            comparison[key]["entry_id"]
+            for comparison in first["comparisons"] for key in ("first", "last")
+        }
+        assert d["id"] not in compared_ids and k["id"] not in compared_ids
+        assert not {"私密", "私密结果"} & set(comparisons)
+        print("PASS privacy, withdrawal, deletion, stale versions, fallback day, order, topics and comparisons", flush=True)
 
         assert ids(report(q="周报")) == [c["id"], a["id"]]
         assert ids(report(q="项目甲")) == [a["id"]]
@@ -179,27 +225,50 @@ def verify(command, root: Path) -> None:
         assert ids(report(q="私密")) == []
         assert ids(report(q="隐藏词")) == []
         assert ids(report(q=" ")) == ids(first)
+        weekly = report(q="周报")
+        assert ids(weekly) == [c["id"], a["id"]]
+        assert [item["name"] for item in weekly["comparisons"]] == ["周报"]
+        assert (weekly["comparisons"][0]["count"], weekly["comparisons"][0]["days"]) == (2, 2)
+        assert weekly["comparisons"][0]["first"] == by_id[a["id"]]
+        assert weekly["comparisons"][0]["last"] == by_id[c["id"]]
+        assert report(q="私密")["comparisons"] == []
         print("PASS NFKC keyword, title, summary, tag, category and direct entity filters", flush=True)
 
-        assert ids(report(date_from="2026-12-05", date_to="2026-12-09")) == [
-            e["id"], f["id"], h["id"], b["id"],
-        ]
+        scoped = report(date_from="2026-12-05", date_to="2026-12-09")
+        assert ids(scoped) == [e["id"], f["id"], h["id"], b["id"]]
+        scoped_items = {item["entry_id"]: item for item in scoped["items"]}
+        assert [item["name"] for item in scoped["comparisons"]] == ["人物"]
+        assert (scoped["comparisons"][0]["count"], scoped["comparisons"][0]["days"]) == (2, 2)
+        assert scoped["comparisons"][0]["first"] == scoped_items[f["id"]]
+        assert scoped["comparisons"][0]["last"] == scoped_items[e["id"]]
         assert ids(report(date_from="2026-12-12", date_to="2026-12-12")) == [c["id"]]
         assert ids(report(date_from="2026-11-01", date_to="2026-11-30")) == [j["id"]]
         empty = report(date_from="2027-01-01", date_to="2027-01-31")
         assert empty["total"] == 0 and empty["topics"] == [] and empty["items"] == []
+        assert empty["comparisons"] == []
         rejected = call(port, "POST", ROUTE, {
             "date_from": "2027-01-01", "date_to": "2027-01-31",
             "action": "save", "fingerprint": empty["fingerprint"],
         }, expect=409)
         assert rejected["detail"] == "REPORT_EMPTY"
-        bulk = report(date_from="2026-10-01", date_to="2026-10-01")
+        same_day = report(date_from="2026-09-01", date_to="2026-09-30")
+        assert same_day["total"] == 3 and len(same_day["items"]) == 3
+        assert same_day["topics"] == [{"name": "同日", "count": 3}]
+        assert same_day["comparisons"] == []
+        bulk = report(date_from="2026-10-01", date_to="2026-10-02")
         assert bulk["total"] == 105 and len(bulk["items"]) == 100
         assert bulk["topics"] == [{"name": "批量", "count": 105}]
-        print("PASS inclusive dates, empty reports, 100-item cap and full candidate topics", flush=True)
+        assert len(bulk["comparisons"]) == 1
+        batch = bulk["comparisons"][0]
+        assert (batch["name"], batch["count"], batch["days"]) == ("批量", 105, 2)
+        assert set(batch["first"]) == public_keys and set(batch["last"]) == public_keys
+        assert batch["first"]["day"] == "2026-10-01"
+        assert batch["last"]["day"] == "2026-10-02"
+        print("PASS inclusive dates, empty reports, same-day exclusion, 100-item cap and full-candidate comparisons", flush=True)
 
         saved = report(action="save", fingerprint=first["fingerprint"])
         assert saved["status"] == "saved" and saved["fingerprint"] == first["fingerprint"]
+        assert saved["comparisons"] == first["comparisons"]
         assert report()["status"] == "saved"
         assert report(action="save", fingerprint=first["fingerprint"])["status"] == "saved"
 
@@ -213,6 +282,7 @@ def verify(command, root: Path) -> None:
         persisted = report()
         assert persisted["status"] == "saved"
         assert persisted["fingerprint"] == saved["fingerprint"]
+        assert persisted["comparisons"] == first["comparisons"]
         call(port, "PUT", f"/entries/{h['id']}", {
             "kind": "note", "title": h["title"], "body": "版本已经更新",
             "event_date": "2026-12-06", "category": "工作", "tags": [],

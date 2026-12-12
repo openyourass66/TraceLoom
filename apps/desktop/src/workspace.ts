@@ -139,11 +139,20 @@ export interface ReviewReportItem {
   tags: string[]
 }
 
+export interface ReviewReportComparison {
+  name: string
+  count: number
+  days: number
+  first: ReviewReportItem
+  last: ReviewReportItem
+}
+
 export interface ReviewReport {
   fingerprint: string
   status: ReviewReportStatus
   total: number
   topics: ReviewReportTopic[]
+  comparisons: ReviewReportComparison[]
   items: ReviewReportItem[]
 }
 
@@ -433,6 +442,8 @@ export interface SummaryPreview {
   usage: SummaryUsage
   mode: SummaryMode
   endpoint?: string | null
+  /** Present when this preview matched the local 30-minute cloud summary cache. */
+  cached_text?: string
 }
 
 export interface SummaryResult {

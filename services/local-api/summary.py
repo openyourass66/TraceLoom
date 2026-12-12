@@ -8,11 +8,15 @@ micro-US-dollars, and only ever calls the fixed HTTPS Responses endpoint.
 
 Preview fingerprints stay in this process memory and are never returned to a
 caller.  Entry text remains in the workspace database; the two summary ledgers
-store only request IDs, months, integer billing units, and statuses.
+store only request IDs, months, integer billing units, and statuses.  Successful
+normal cloud summary text is reused from a small bounded process-memory cache
+keyed by source version, profile fingerprint, and content digest; it is never
+persisted, and private or simulated results are never cached.
 """
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 import threading
 import time
@@ -59,6 +63,8 @@ SUMMARY_OUTPUT_MAX_LENGTH = 400
 SUMMARY_ESTIMATE_UNIT = 1_024
 PREVIEW_CACHE_LIMIT = 128
 PREVIEW_TTL_SECONDS = 300.0
+CLOUD_SUMMARY_CACHE_LIMIT = 64
+CLOUD_SUMMARY_CACHE_TTL_SECONDS = 1_800.0
 
 SUMMARY_BUDGET_MAX_MICROUSD = 10_000_000_000
 SUMMARY_CLOUD_OUTPUT_MAX_LENGTH = 4_000
@@ -115,6 +121,74 @@ class _PreviewCache:
         with self._lock:
             self._purge(time.monotonic())
             return self._items.pop(preview_id, None)
+
+
+_SummaryCacheKey = tuple[str, str, int, str | None, str | None, str]
+
+
+def _summary_cache_key(
+    workflow: str,
+    entry_id: str,
+    version: int,
+    profile_id: str | None,
+    fingerprint: str | None,
+    title: str,
+    excerpt: str,
+) -> _SummaryCacheKey:
+    """Key a reusable cloud summary by every input that can change its text."""
+
+    digest = hashlib.sha256()
+    digest.update(b"zhiji-summary-cache\x00")
+    for part in (title, excerpt):
+        encoded = part.encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    return (
+        workflow,
+        entry_id,
+        version,
+        profile_id,
+        fingerprint,
+        digest.hexdigest(),
+    )
+
+
+@dataclass(frozen=True)
+class _CachedSummary:
+    text: str
+    created_at: float
+
+
+class _SummaryCache:
+    """A bounded, thread-safe, process-local cache for public cloud summaries."""
+
+    def __init__(self) -> None:
+        self._items: dict[_SummaryCacheKey, _CachedSummary] = {}
+        self._lock = threading.Lock()
+
+    def _purge(self, now: float) -> None:
+        expired = [
+            key
+            for key, item in self._items.items()
+            if now - item.created_at >= CLOUD_SUMMARY_CACHE_TTL_SECONDS
+        ]
+        for key in expired:
+            self._items.pop(key, None)
+
+    def get(self, key: _SummaryCacheKey) -> str | None:
+        with self._lock:
+            self._purge(time.monotonic())
+            item = self._items.get(key)
+            return item.text if item is not None else None
+
+    def put(self, key: _SummaryCacheKey, text: str) -> None:
+        with self._lock:
+            now = time.monotonic()
+            self._purge(now)
+            self._items.pop(key, None)
+            while len(self._items) >= CLOUD_SUMMARY_CACHE_LIMIT:
+                del self._items[next(iter(self._items))]
+            self._items[key] = _CachedSummary(text, now)
 
 
 class SummaryStatusRequest(BaseModel):
@@ -257,6 +331,7 @@ def create_summary_router(
     usage_store = SummaryUsageStore(ledger_dir)
     cloud_store = open_cloud_ledger(ledger_dir)
     previews = _PreviewCache()
+    cloud_summaries = _SummaryCache()
 
     def usage_for(mode: SummaryMode, *, breakdown: bool = False) -> dict[str, Any]:
         store = cloud_store if mode == "deepseek" else usage_store
@@ -371,6 +446,20 @@ def create_summary_router(
         if not usable_text:
             _fail(409, "SUMMARY_CLOUD_NO_TEXT")
 
+        if not preview.allow_private:
+            cloud_summaries.put(
+                _summary_cache_key(
+                    "summary",
+                    preview.entry_id,
+                    preview.version,
+                    preview.profile_id,
+                    preview.fingerprint,
+                    preview.title,
+                    preview.excerpt,
+                ),
+                text,
+            )
+
         return {
             "text": text,
             "source": current_source,
@@ -428,6 +517,19 @@ def create_summary_router(
 
         if payload.mode == "deepseek":
             profile = load_cloud_profile(payload.profile_id)
+            cached_text = None
+            if not payload.allow_private:
+                cached_text = cloud_summaries.get(
+                    _summary_cache_key(
+                        "summary",
+                        source["entry_id"],
+                        source["version"],
+                        payload.profile_id,
+                        profile.fingerprint,
+                        source["title"],
+                        source["excerpt"],
+                    )
+                )
             preview = _Preview(
                 preview_id=str(uuid.uuid4()),
                 entry_id=source["entry_id"],
@@ -442,7 +544,7 @@ def create_summary_router(
                 profile_id=payload.profile_id,
             )
             previews.add(preview)
-            return {
+            response = {
                 "preview_id": preview.preview_id,
                 "provider": profile.provider,
                 "model": profile.model,
@@ -452,6 +554,9 @@ def create_summary_router(
                 "usage": usage_for("deepseek"),
                 "mode": "deepseek",
             }
+            if cached_text is not None:
+                response["cached_text"] = cached_text
+            return response
 
         points = estimate_points(source["title"], source["excerpt"])
         preview = _Preview(
