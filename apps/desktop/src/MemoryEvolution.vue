@@ -11,6 +11,7 @@ const dialog = ref<HTMLDialogElement>()
 const page = ref<EvolutionPage>()
 const rows = ref<EvolutionItem[]>([])
 const tag = ref('')
+const crossSource = ref(false)
 const busy = ref(false)
 const error = ref('')
 const detail = ref<Entry>()
@@ -42,7 +43,9 @@ async function load(offset = 0) {
     detail.value = undefined
   }
   try {
-    const result = await memoryEvolution(props.id, tag.value || null, offset)
+    const result = await memoryEvolution(
+      props.id, crossSource.value ? null : tag.value || null, offset, crossSource.value,
+    )
     page.value = result
     rows.value.push(...result.results)
   } catch {
@@ -50,6 +53,11 @@ async function load(offset = 0) {
   } finally {
     busy.value = false
   }
+}
+
+function changeCrossSource() {
+  if (crossSource.value) tag.value = ''
+  void load()
 }
 
 async function inspect(id: string) {
@@ -87,18 +95,26 @@ onMounted(() => {
         </section>
         <div v-if="page" class="controls">
           <label>对照范围
-            <select v-model="tag" :disabled="busy" @change="load()">
+            <select v-model="tag" :disabled="busy || crossSource" @change="load()">
               <option value="">同名记忆</option>
               <option v-for="name in page.tags" :key="name" :value="name">标签 · {{ name }}</option>
             </select>
           </label>
+          <label>
+            <input v-model="crossSource" type="checkbox" :disabled="busy" @change="changeCrossSource" />
+            跨来源对照
+          </label>
           <label><input v-model="onlyConflicts" type="checkbox" /> 仅看可能冲突（已加载 {{ flagged.length }} 条）</label>
           <button class="button" :disabled="busy" @click="load()">刷新</button>
         </div>
+        <small v-if="crossSource">跨来源对照不限标题和标签，只比较引用了不同原文、且原文仍可用的记忆。同来源的记忆不会重复对照。</small>
+        <small v-else>按同名标题或标签对照。</small>
         <small>按事件日期从早到晚排列，缺失时用记录日期。提示仅比较短文本中明显的否定和数值差异，请结合出处判断。</small>
         <p v-if="error" role="alert">{{ error }} <button class="button" @click="load()">重试</button></p>
         <p v-else-if="!busy && !visible.length">已加载的记录中没有匹配项。</p>
-        <p v-else-if="!busy && rows.length === 1 && !onlyConflicts">目前只有这条记忆。给不同标题的记忆添加相同标签，即可按标签对照。</p>
+        <p v-else-if="!busy && rows.length === 1 && !onlyConflicts">
+          目前只有这条记忆。{{ crossSource ? '跨来源对照只比较引用了不同原文的其他记忆。' : '给不同标题的记忆添加相同标签，即可按标签对照。' }}
+        </p>
         <ol>
           <li v-for="item in visible" :key="item.id" :class="{ active: item.id === id }">
             <div class="meta">

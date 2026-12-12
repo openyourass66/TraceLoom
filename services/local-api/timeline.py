@@ -17,6 +17,7 @@ from entries import (
     row_to_entry,
 )
 from relationships import UUID_PATTERN
+from search import _normalize
 
 if TYPE_CHECKING:
     from entries import Workspace
@@ -38,6 +39,9 @@ class TimelineRequest(BaseModel):
     entity_id: str | None = None
     date_from: str | None = None
     date_to: str | None = None
+    q: str | None = Field(default=None, max_length=256)
+    tag: str | None = Field(default=None, max_length=64)
+    category: str | None = Field(default=None, max_length=100)
     limit: int = Field(default=30, ge=1, le=50)
     offset: int = Field(default=0, ge=0, le=2_147_483_647)
 
@@ -113,6 +117,24 @@ def create_timeline_router(workspace: Workspace) -> APIRouter:
         if payload.date_to is not None:
             clauses.append(f"{TIMELINE_DATE} <= :date_to")
             parameters["date_to"] = payload.date_to
+        if payload.q:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM entry_search s WHERE s.entry_id = entries.id "
+                "AND (instr(s.title_norm, :q) > 0 OR instr(s.body_norm, :q) > 0))"
+            )
+            parameters["q"] = _normalize(payload.q)
+        if payload.tag is not None:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM entry_search s, json_each(s.tags_norm) AS tag_value "
+                "WHERE s.entry_id = entries.id AND tag_value.value = :tag)"
+            )
+            parameters["tag"] = _normalize(payload.tag)
+        if payload.category is not None:
+            clauses.append(
+                "(entries.category = :category OR EXISTS (SELECT 1 FROM entry_categories c "
+                "WHERE c.entry_id = entries.id AND c.category = :category))"
+            )
+            parameters["category"] = payload.category
         if payload.entity_id is not None:
             clauses.append(ENTITY_FILTER)
             parameters["entity_id"] = payload.entity_id

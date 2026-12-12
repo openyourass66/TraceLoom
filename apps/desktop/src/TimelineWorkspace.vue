@@ -9,21 +9,28 @@ import {
 
 const emit = defineEmits<{ close: []; openEntry: [id: string] }>()
 
+type TimelineFilters = Omit<TimelineQuery, 'offset'>
+
 const dialog = ref<HTMLDialogElement | null>(null)
 const dateToInput = ref<HTMLInputElement | null>(null)
 
 const entityId = ref('')
 const memoryType = ref<MemoryType | ''>('')
 const kind = ref<EntryKind | 'all'>('all')
+const eventKeyword = ref('')
+const interestTag = ref('')
+const categoryName = ref('')
 const dateFrom = ref('')
 const dateTo = ref('')
+const shortcutYear = ref('')
+const shortcutMonth = ref('')
 
 const entities = ref<Entity[]>([])
 const entityLoading = ref(false)
 const entityError = ref('')
 const items = ref<TimelineItem[]>([])
 const nextOffset = ref<number | null>(null)
-const applied = ref<Omit<TimelineQuery, 'offset'> | null>(null)
+const applied = ref<TimelineFilters | null>(null)
 const busy = ref(false)
 const pageError = ref('')
 const rangeError = ref('')
@@ -31,7 +38,11 @@ const rangeError = ref('')
 const entryKinds: EntryKind[] = ['note', 'journal', 'memory']
 const hasAppliedFilters = computed(() => Boolean(
   applied.value &&
-  (applied.value.memory_type || applied.value.kind || applied.value.entity_id || applied.value.date_from || applied.value.date_to),
+  (
+    applied.value.memory_type || applied.value.kind || applied.value.entity_id ||
+    applied.value.date_from || applied.value.date_to || applied.value.q ||
+    applied.value.tag || applied.value.category
+  ),
 ))
 const entityUnavailable = computed(() => !entityLoading.value && !entities.value.length && Boolean(entityError.value))
 
@@ -46,14 +57,58 @@ function dateSourceLabel(item: TimelineItem): string {
   return item.date_source === 'event' ? '事件日期' : '创建日期（UTC）'
 }
 
-function currentQuery(): Omit<TimelineQuery, 'offset'> {
+function currentQuery(): TimelineFilters {
   return {
     kind: kind.value === 'all' ? null : kind.value,
     memory_type: kind.value === 'memory' ? memoryType.value || null : null,
     entity_id: entityId.value || null,
     date_from: dateFrom.value || null,
     date_to: dateTo.value || null,
+    q: eventKeyword.value.trim() || null,
+    tag: interestTag.value.trim() || null,
+    category: categoryName.value.trim() || null,
   }
+}
+
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) {
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
+    return leap ? 29 : 28
+  }
+  return [4, 6, 9, 11].includes(month) ? 30 : 31
+}
+
+function shortcutYearValue(): number | null {
+  const raw = shortcutYear.value.trim()
+  const year = Number(raw)
+  if (!/^\d{4}$/.test(raw) || year < 1) {
+    rangeError.value = '年份需为 0001 至 9999 的四位数字。'
+    return null
+  }
+  return year
+}
+
+function setYearRange(): void {
+  const year = shortcutYearValue()
+  if (year === null) return
+  const value = String(year).padStart(4, '0')
+  dateFrom.value = `${value}-01-01`
+  dateTo.value = `${value}-12-31`
+  rangeError.value = ''
+}
+
+function setMonthRange(): void {
+  const year = shortcutYearValue()
+  if (year === null) return
+  const month = Number(shortcutMonth.value)
+  if (!Number.isInteger(month) || month < 1 || month > 12) {
+    rangeError.value = '请选择 1 至 12 月。'
+    return
+  }
+  const prefix = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}`
+  dateFrom.value = `${prefix}-01`
+  dateTo.value = `${prefix}-${String(daysInMonth(year, month)).padStart(2, '0')}`
+  rangeError.value = ''
 }
 
 async function loadEntities(): Promise<void> {
@@ -76,7 +131,7 @@ async function loadEntities(): Promise<void> {
   }
 }
 
-async function loadFirstPage(query: Omit<TimelineQuery, 'offset'>): Promise<void> {
+async function loadFirstPage(query: TimelineFilters): Promise<void> {
   const ticket = ++pageRequest
   applied.value = query
   items.value = []
@@ -130,8 +185,13 @@ function resetFilters(): void {
   entityId.value = ''
   kind.value = 'all'
   memoryType.value = ''
+  eventKeyword.value = ''
+  interestTag.value = ''
+  categoryName.value = ''
   dateFrom.value = ''
   dateTo.value = ''
+  shortcutYear.value = ''
+  shortcutMonth.value = ''
   rangeError.value = ''
   void loadFirstPage(currentQuery())
 }
@@ -151,7 +211,7 @@ function openEntry(id: string): void {
   emit('openEntry', id)
 }
 
-watch([dateFrom, dateTo], () => {
+watch([dateFrom, dateTo, shortcutYear, shortcutMonth], () => {
   if (rangeError.value) rangeError.value = ''
 })
 
@@ -181,6 +241,32 @@ onBeforeUnmount(() => {
 
       <div class="timeline-layout">
         <form class="timeline-filters" aria-label="时间线筛选" @submit.prevent="applyFilters">
+          <div class="timeline-shortcuts" role="group" aria-label="按年份或月份设置日期范围">
+            <label class="timeline-field">
+              <span>年份</span>
+              <input
+                v-model.trim="shortcutYear"
+                type="text"
+                inputmode="numeric"
+                maxlength="4"
+                autocomplete="off"
+                placeholder="如 2026"
+                @keydown.enter.prevent="setYearRange"
+              />
+            </label>
+            <label class="timeline-field">
+              <span>月份</span>
+              <select v-model="shortcutMonth">
+                <option value="">选择月份</option>
+                <option v-for="month in 12" :key="month" :value="String(month)">{{ month }} 月</option>
+              </select>
+            </label>
+            <div class="timeline-shortcut-actions">
+              <button type="button" class="button" @click="setYearRange">设为全年</button>
+              <button type="button" class="button" @click="setMonthRange">设为该月</button>
+            </div>
+          </div>
+
           <div class="timeline-fields">
             <label class="timeline-field">
               <span>实体</span>
@@ -210,6 +296,36 @@ onBeforeUnmount(() => {
                 <option value="">全部记忆类型</option>
                 <option v-for="(label, value) in memoryTypeLabels" :key="value" :value="value">{{ label }}</option>
               </select>
+            </label>
+            <label class="timeline-field">
+              <span>事件关键词</span>
+              <input
+                v-model="eventKeyword"
+                type="search"
+                maxlength="256"
+                autocomplete="off"
+                placeholder="标题或正文"
+              />
+            </label>
+            <label class="timeline-field">
+              <span>兴趣标签</span>
+              <input
+                v-model="interestTag"
+                type="text"
+                maxlength="64"
+                autocomplete="off"
+                placeholder="精确标签"
+              />
+            </label>
+            <label class="timeline-field">
+              <span>分类</span>
+              <input
+                v-model="categoryName"
+                type="text"
+                maxlength="100"
+                autocomplete="off"
+                placeholder="主或附加分类"
+              />
             </label>
             <label class="timeline-field">
               <span>开始日期</span>
@@ -318,11 +434,20 @@ onBeforeUnmount(() => {
   padding: .8rem 1rem .7rem;
   border-bottom: 1px solid var(--line);
 }
-.timeline-fields {
+.timeline-fields,
+.timeline-shortcuts {
   display: flex;
   flex-wrap: wrap;
   align-items: end;
   gap: .55rem .75rem;
+}
+.timeline-shortcuts { margin-bottom: .55rem; }
+.timeline-shortcuts .timeline-field { flex: 0 1 8rem; }
+.timeline-shortcut-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: .4rem;
 }
 .timeline-field {
   display: grid;
@@ -413,7 +538,10 @@ onBeforeUnmount(() => {
 .timeline-more { margin: .7rem auto 0; color: var(--accent); }
 @media (max-width: 600px) {
   .timeline-layout { display: block; overflow: auto; }
-  .timeline-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .timeline-fields,
+  .timeline-shortcuts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .timeline-shortcuts .timeline-field { flex: none; }
+  .timeline-shortcut-actions { grid-column: 1 / -1; }
   .timeline-results { overflow: visible; }
   .timeline-row { grid-template-columns: minmax(0, 1fr); gap: .2rem; }
 }

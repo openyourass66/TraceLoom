@@ -26,17 +26,31 @@ def verify(command, root):
 
     with backend(command, data) as port:
         private_note = create_entry({
-            "kind": "note", "title": "私密记录", "event_date": "2026-02-03", "private": True,
+            "kind": "note", "title": "私密记录", "body": "高度私密内容",
+            "event_date": "2026-02-03", "category": "生活", "tags": ["私密"],
+            "private": True,
         })
         event_note = create_entry({
-            "kind": "note", "title": "事件日笔记", "event_date": "2026-02-02",
+            "kind": "note", "title": "事件日笔记", "body": "时间线正文提到周岚",
+            "event_date": "2026-02-02", "category": "工作",
+            "tags": ["阅读", "时间线"],
         })
-        created_note = create_entry({"kind": "note", "title": "创建日笔记"})
-        same_a = create_entry({"kind": "note", "title": "同日甲", "event_date": "2026-02-01"})
+        created_note = create_entry({
+            "kind": "note", "title": "创建日笔记", "body": "创建日正文提到周岚",
+            "category": "生活", "tags": ["Ｒｅａｄ"],
+        })
+        same_a = create_entry({
+            "kind": "note", "title": "同日甲", "body": "共同关键词",
+            "event_date": "2026-02-01", "category": "工作", "tags": ["时间线"],
+        })
         same_b = create_entry({
-            "kind": "journal", "title": "同日乙", "event_date": "2026-02-01",
+            "kind": "journal", "title": "同日乙", "body": "共同关键词",
+            "event_date": "2026-02-01", "category": "生活", "tags": ["阅读"],
         })
-        earlier = create_entry({"kind": "note", "title": "更早记录", "event_date": "2026-01-31"})
+        earlier = create_entry({
+            "kind": "note", "title": "更早记录", "body": "归档内容",
+            "event_date": "2026-01-31", "category": "工作", "tags": ["归档"],
+        })
         assert call(port, "POST", "/timeline", expect=401, authorized=False)["detail"]
 
     # Creation timestamps are server-generated; pin them while the backend is
@@ -111,6 +125,38 @@ def verify(command, root):
             created_note["id"], event_note["id"], same_a["id"],
         ]
         print("PASS inclusive date boundaries and combined kind/date filters", flush=True)
+
+        assert ids(timeline({"q": "笔记"})) == [created_note["id"], event_note["id"]]
+        assert ids(timeline({"q": "周岚"})) == [created_note["id"], event_note["id"]]
+        assert ids(timeline({"q": "共同", "kind": "journal"})) == [same_b["id"]]
+        assert ids(timeline({"tag": "read"})) == [created_note["id"]]
+        assert ids(timeline({"tag": "时间线"})) == [event_note["id"], same_a["id"]]
+        assert ids(timeline({"tag": "阅读"})) == [event_note["id"], same_b["id"]]
+        assert ids(timeline({"category": "工作"})) == [
+            event_note["id"], same_a["id"], earlier["id"],
+        ]
+        assert ids(timeline({"category": "生活"})) == [
+            private_note["id"], created_note["id"], same_b["id"],
+        ]
+        call(port, "POST", "/organization", {
+            "action": "add_category", "ids": [same_a["id"]], "category": "阅读与兴趣",
+        })
+        assert ids(timeline({"category": "阅读与兴趣"})) == [same_a["id"]]
+        assert ids(timeline({
+            "q": "共同", "tag": "时间线", "category": "工作",
+            "date_from": "2026-02-01", "date_to": "2026-02-01",
+        })) == [same_a["id"]]
+        assert ids(timeline({
+            "q": "共同", "tag": "阅读", "category": "生活",
+        })) == [same_b["id"]]
+        assert timeline({"q": "共同", "tag": "时间线", "category": "生活"})[
+            "results"
+        ] == []
+        assert ids(timeline({"q": "私密", "tag": "私密"})) == [private_note["id"]]
+        assert timeline({"tag": ""})["results"] == []
+        # A subsequent unfiltered request is the API-side reset baseline.
+        assert ids(timeline({"limit": 50})) == expected
+        print("PASS normalized keyword, exact tag, primary/additional category and AND combinations", flush=True)
 
         def entity(name, kind="person"):
             return call(port, "POST", "/relationships/entity-create", {
@@ -239,6 +285,9 @@ def verify(command, root):
             {"limit": 51},
             {"offset": -1},
             {"entity_id": "../person"},
+            {"q": "字" * 257},
+            {"tag": "字" * 65},
+            {"category": "字" * 101},
             {"deleted": True},
         ]:
             timeline(invalid, expect=422)

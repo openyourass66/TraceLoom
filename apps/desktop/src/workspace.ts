@@ -222,6 +222,7 @@ export interface EntrySearchQuery {
   tag: string | null
   category?: string | null
   organization?: OrganizationView
+  related?: boolean
   offset: number
 }
 
@@ -260,8 +261,11 @@ export function changeOrganization(action: OrganizationAction, ids: string[], ca
   return invoke('workspace_organization', { data: { action, ids, category } })
 }
 
+export type RecallReason = 'direct' | 'relation' | 'entity' | 'source'
+
 export interface EntrySearchResult extends EntrySummary {
   snippet: string
+  recall_reason?: RecallReason
 }
 
 export interface EntrySearchPage {
@@ -270,6 +274,9 @@ export interface EntrySearchPage {
 }
 
 export interface TimelineQuery {
+  q?: string | null
+  tag?: string | null
+  category?: string | null
   memory_type?: MemoryType | null
   kind: EntryKind | null
   entity_id: string | null
@@ -412,8 +419,8 @@ export interface EvolutionPage {
   next_offset: number | null
 }
 
-export function memoryEvolution(id: string, tag: string | null, offset: number): Promise<EvolutionPage> {
-  return invoke('workspace_memory', { action: 'evolution', id, data: { tag, offset } })
+export function memoryEvolution(id: string, tag: string | null, offset: number, cross_source = false): Promise<EvolutionPage> {
+  return invoke('workspace_memory', { action: 'evolution', id, data: { tag, offset, cross_source } })
 }
 
 export function memoryHistory(id: string): Promise<MemoryRevisionSummary[]> {

@@ -192,6 +192,7 @@ const {
   tag: searchTag,
   dateFrom: searchDateFrom,
   dateTo: searchDateTo,
+  related: searchRelated,
   hasFilters: hasSearchFilters,
   showing: showingSearch,
   entries: searchResults,
@@ -295,7 +296,7 @@ let libraryPathRequest = 0
 let documentSequence = 0
 
 const recentEntries = computed(() => activeEntries.value.filter((entry) => !organization.value.entries[entry.id]?.archived))
-const filteredEntries = computed<Array<EntrySummary & Partial<Pick<EntrySearchResult, 'snippet'>>>>(() => {
+const filteredEntries = computed<Array<EntrySummary & Partial<Pick<EntrySearchResult, 'snippet' | 'recall_reason'>>>>(() => {
   if (showingSearch.value) {
     return searchResults.value
   }
@@ -316,6 +317,13 @@ const kindFilters = [
   { id: 'journal', label: '日记' },
   { id: 'memory', label: '记忆' },
 ] as const
+
+const recallReasonLabels: Record<string, string> = {
+  direct: '直接命中',
+  relation: '关联资料',
+  entity: '实体关联',
+  source: '记忆来源',
+}
 
 const hasConflict = computed(() => conflictMessage.value !== '')
 
@@ -2418,6 +2426,8 @@ onBeforeUnmount(() => {
             <input id="search-date-to" v-model="searchDateTo" type="date" />
             <label for="search-tag">标签</label>
             <input id="search-tag" v-model="searchTag" type="text" maxlength="64" autocomplete="off" />
+            <label for="search-related">包含关联资料</label>
+            <input id="search-related" v-model="searchRelated" type="checkbox" style="width: 16px; min-height: 16px; margin: 0" />
             <button v-if="hasSearchFilters" type="button" class="command-button search-reset" @click="resetSearchFilters">清除筛选</button>
           </div>
           <template v-if="showingSearch">
@@ -2458,6 +2468,7 @@ onBeforeUnmount(() => {
                   <span class="entry-title">{{ entry.title || '未命名条目' }}</span>
                   <span class="entry-detail">
                     <span>{{ entry.memory_type ? memoryTypeLabels[entry.memory_type] + '记忆' : entryKindLabels[entry.kind] }}</span>
+                    <span v-if="searchRelated && searchText && entry.recall_reason" class="entry-recall">{{ entry.recall_reason === 'source' && entry.kind === 'memory' ? '原文命中' : recallReasonLabels[entry.recall_reason] }}</span>
                     <span>{{ entry.event_date || formatLocalDate(entry.created_at) }}</span>
                     <span v-if="entry.private" class="entry-private">
                       <span class="symbol" aria-hidden="true">&#xE72E;</span>

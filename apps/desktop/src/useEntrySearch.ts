@@ -15,13 +15,14 @@ export function useEntrySearch(
   const tag = ref('')
   const dateFrom = ref('')
   const dateTo = ref('')
+  const related = ref(false)
   const entries = ref<EntrySearchResult[]>([])
   const nextOffset = ref<number | null>(null)
   const busy = ref(false)
   const error = ref<'' | 'query' | 'date-range'>('')
 
-  const hasFilters = computed(() => Boolean(tag.value.trim() || dateFrom.value || dateTo.value))
-  const showing = computed(() => active() && Boolean(text.value || hasFilters.value))
+  const hasFilters = computed(() => Boolean(tag.value.trim() || dateFrom.value || dateTo.value || related.value))
+  const showing = computed(() => active() && Boolean(text.value || tag.value.trim() || dateFrom.value || dateTo.value))
   const query = computed<Omit<EntrySearchQuery, 'offset'> | null>(() => {
     if (!showing.value || !ready()) {
       return null
@@ -35,6 +36,7 @@ export function useEntrySearch(
       tag: tag.value.trim() || null,
       organization: organization.value,
       category: category.value || null,
+      related: related.value,
     }
   })
 
@@ -109,10 +111,11 @@ export function useEntrySearch(
     tag.value = ''
     dateFrom.value = ''
     dateTo.value = ''
+    related.value = false
   }
 
   watch(query, () => firstPage(TYPE_DELAY_MS), { flush: 'sync' })
   onScopeDispose(invalidate)
 
-  return { text, tag, dateFrom, dateTo, hasFilters, showing, entries, nextOffset, busy, error, firstPage, loadMore, resetFilters }
+  return { text, tag, dateFrom, dateTo, related, hasFilters, showing, entries, nextOffset, busy, error, firstPage, loadMore, resetFilters }
 }

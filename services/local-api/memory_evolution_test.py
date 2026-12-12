@@ -28,7 +28,7 @@ def verify(command, directory):
         opposite = record("我不喜欢阅读。", day, level="private")
         other = record("我喜欢阅读", None, title="近况", level="local_only")
         unknown = record("我不喜欢阅读", None)
-        record("我不喜欢阅读", day, title="无关内容", tags=["其他"])
+        unrelated = record("我不喜欢阅读", day, title="无关内容", tags=["其他"])
         path = "/memories/" + base["id"] + "/evolution"
         call(port, "POST", path, {}, expect=401, authorized=False)
         post(path, {"tag": "其他"}, 422)
@@ -52,6 +52,40 @@ def verify(command, directory):
         extra, = [row for row in tagged if row["id"] == other["id"]]
         assert extra["signal"] == "same" and extra["privacy_level"] == "local_only"
 
+        # Cross-source comparison ignores titles and tags, but never compares a
+        # memory with one citing the same original entry.
+        base_source = base["memory"]["sources"][0]["entry_id"]
+        same_source = post("/memories", {
+            "title": "转载", "body": "我不喜欢阅读", "event_date": day, "kind": "memory",
+            "memory_type": "state", "nature": "fact", "tags": ["兴趣"],
+            "sources": [{"entry_id": base_source, "version": 1}],
+        }, 201)
+        orphan = record("我不喜欢阅读", day, title="失效出处")
+        call(port, "POST", "/entries/" + orphan["memory"]["sources"][0]["entry_id"] + "/trash",
+             {"expected_version": 1})
+        unavailable = post("/memories/" + orphan["id"] + "/evolution", {"cross_source": True})
+        assert [r["id"] for r in unavailable["results"]] == [orphan["id"]]
+        cross = post(path, {"cross_source": True})
+        ids = [row["id"] for row in cross["results"]]
+        assert cross["next_offset"] is None and len(ids) == 6
+        assert ids[0] == first["id"] and ids.count(base["id"]) == 1
+        assert same_source["id"] not in ids and orphan["id"] not in ids
+        cross_by_id = {row["id"]: row for row in cross["results"]}
+        assert cross_by_id[base["id"]]["signal"] == "anchor"
+        assert cross_by_id[other["id"]]["signal"] == "same"
+        assert cross_by_id[unrelated["id"]]["signal"] == "opposite"
+        assert cross_by_id[first["id"]]["timing"] == "different_day"
+        assert (cross_by_id[opposite["id"]]["signal"], cross_by_id[opposite["id"]]["timing"]) == (
+            "opposite", "same_day")
+        assert {row["signal"] for row in cross["results"]} == {"anchor", "same", "opposite"}
+        assert post(path, {"cross_source": True, "tag": "兴趣"}, 422)
+        pages = [post(path, {"cross_source": True, "limit": 2})]
+        while pages[-1]["next_offset"] is not None:
+            pages.append(post(path, {"cross_source": True, "limit": 2,
+                                     "offset": pages[-1]["next_offset"]}))
+        assert [page["next_offset"] for page in pages] == [2, 4, None]
+        assert [row["id"] for page in pages for row in page["results"]] == ids
+
         quantity = record("每天跑３公里", day, "运动")
         for text in ("每天跑4公里", "每天跑3.0公里", "每天走4公里", "每天跑4米"):
             record(text, day, "运动")
@@ -59,6 +93,10 @@ def verify(command, directory):
         assert [item["excerpt"] for item in amounts if item["signal"] == "quantity"] == ["每天跑4公里"]
         # A different unit or equal decimal amount must not create a conflict.
         assert not any(row["signal"] == "opposite" for row in amounts)
+        cross_amounts = post("/memories/" + quantity["id"] + "/evolution",
+                             {"cross_source": True})["results"]
+        assert {row["signal"] for row in cross_amounts} == {"anchor", "quantity"}
+        assert [row["excerpt"] for row in cross_amounts if row["signal"] == "quantity"] == ["每天跑4公里"]
         many = record("我喜欢阅读", day, "多页", tags=["ＡＢＣ"])
         for index in range(21):
             record(f"样例 {index}", day, "多页", tags=["abc"])
@@ -73,11 +111,16 @@ def verify(command, directory):
         long_rows = post("/memories/" + long["id"] + "/evolution", {})["results"]
         assert all(item["truncated"] and len(item["excerpt"]) == 240 for item in long_rows)
         assert {item["signal"] for item in long_rows} == {"anchor", "different"}
+        long_cross = post("/memories/" + long["id"] + "/evolution", {"cross_source": True})["results"]
+        assert [item["id"] for item in long_cross] == [long["id"]]
         print("PASS default page boundary, NFKC tags and long content cutoff")
         print("PASS chronological paging, shared tags, explicit dates, privacy, polarity and numeric changes")
         post("/entries/" + unknown["id"] + "/trash", {"expected_version": 1})
         post("/memories/" + opposite["id"] + "/forget", {"expected_version": 1})
         assert [item["id"] for item in post(path, {})["results"]] == [first["id"], base["id"]]
+        cross_after = {item["id"] for item in post(path, {"cross_source": True})["results"]}
+        assert base["id"] in cross_after
+        assert unknown["id"] not in cross_after and opposite["id"] not in cross_after
         post("/memories/" + unknown["id"] + "/evolution", {}, 409)
         post("/memories/" + opposite["id"] + "/evolution", {}, 404)
         source_id = first["memory"]["sources"][0]["entry_id"]
