@@ -14,14 +14,15 @@ keep it as uncertain so the month's budget cannot be silently overdrawn.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+import sqlite3
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, NoReturn
 
 from fastapi import HTTPException
 
+from cloud_audit import record_dispatch, record_outcome
 from summary_deepseek import (
-    RESERVATION_MICROUSD,
     DeepSeekProfile,
     DeepSeekRejected,
     DeepSeekResult,
@@ -113,6 +114,9 @@ def run_cloud_request(
     preview_id: str,
     check: CloudCheck,
     invoke: CloudInvoke,
+    *,
+    workflow: str,
+    source_ids: tuple[str, ...],
 ) -> tuple[DeepSeekResult, dict[str, Any]]:
     """Reserve, guard dispatch and settle one fixed cloud call.
 
@@ -126,40 +130,64 @@ def run_cloud_request(
 
     with workspace.lock:
         profile = check()
-        _reserve(store, preview_id, RESERVATION_MICROUSD)
+        _reserve(store, preview_id, profile.reservation)
+
+    recorded = False
 
     @contextmanager
-    def guard_dispatch() -> Iterator[None]:
+    def guard_dispatch(body: bytes | None = None) -> Iterator[None]:
+        nonlocal recorded
         with workspace.lock:
             check()
+            if body is not None:
+                try:
+                    record_dispatch(
+                        workspace, preview_id, workflow, profile.provider,
+                        profile.model, profile.url, source_ids, body,
+                    )
+                except (sqlite3.Error, UnicodeDecodeError):
+                    _fail(409, "CLOUD_AUDIT_UNAVAILABLE")
+                recorded = True
             yield
+
+    def mark(status: str) -> None:
+        if recorded:
+            with suppress(sqlite3.Error):
+                record_outcome(workspace, preview_id, status)
 
     try:
         result = invoke(profile, guard_dispatch)
     except HTTPException:
+        mark("rejected")
         _release(store, preview_id)
         raise
     except DeepSeekRejected as error:
+        mark("rejected")
         _release(store, preview_id)
         _fail(409, cloud_rejection_label(error))
     except DeepSeekUncertain:
+        mark("uncertain")
         _keep_uncertain(store, preview_id)
         _fail(409, "SUMMARY_UNCERTAIN")
     except Exception:
+        mark("uncertain")
         _keep_uncertain(store, preview_id)
         _fail(409, "SUMMARY_UNCERTAIN")
 
     try:
         estimated = result.estimated_microusd
     except AttributeError:
+        mark("uncertain")
         _keep_uncertain(store, preview_id)
         _fail(409, "SUMMARY_UNCERTAIN")
     if (
         isinstance(estimated, bool)
         or not isinstance(estimated, int)
-        or not 0 <= estimated <= RESERVATION_MICROUSD
+        or not 0 <= estimated <= profile.reservation
     ):
+        mark("uncertain")
         _keep_uncertain(store, preview_id)
         _fail(409, "SUMMARY_UNCERTAIN")
 
+    mark("responded")
     return result, _settle(store, preview_id, estimated)

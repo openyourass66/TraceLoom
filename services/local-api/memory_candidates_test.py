@@ -91,9 +91,10 @@ def verify_workflow(root):
     status = operation(summary, "/summary/status")
     cloud = SummaryStatusRequest(mode="deepseek")
 
-    def preview(entry=note, start=first, end=last):
+    def preview(entry=note, start=first, end=last, allow_private=False):
         return preview_operation(MemoryCandidatePreviewRequest(
             entry_id=entry["id"], version=entry["version"], start=start, end=end,
+            allow_private=allow_private,
         ))
 
     def generate(item):
@@ -174,6 +175,19 @@ def verify_workflow(root):
     expect_error(lambda: generate(pending), "CANDIDATE_SOURCE_PRIVATE")
     assert len(calls) == count and status(cloud)["reserved"] == 0
     print("PASS making a previewed source private blocks dispatch without using the budget")
+
+    one_time = write_entry(EntryCreate(kind="note", title="逐次授权来源", body=TEXT, privacy_level="private"))
+    expect_error(lambda: preview(one_time), "CANDIDATE_SOURCE_PRIVATE")
+    expect_error(lambda: preview(secret, allow_private=True), "CANDIDATE_SOURCE_PRIVATE")
+    response = {"candidate": CANDIDATE}
+    consent = preview(one_time, allow_private=True)
+    cancel = operation(router, "/memory-candidates/cancel")
+    assert cancel(MemoryCandidateGenerateRequest(preview_id=consent["preview_id"])) == {"canceled": True}
+    expect_error(lambda: generate(consent), "CANDIDATE_PREVIEW_EXPIRED")
+    candidate = generate(preview(one_time, allow_private=True))
+    derived = create_memory(memory_payload(candidate["source"], **candidate["candidate"]))
+    assert derived["private"]
+    print("PASS candidate consent is revocable and a saved derivative inherits the source restriction")
 
 
 def verify_sidecar(command, root):

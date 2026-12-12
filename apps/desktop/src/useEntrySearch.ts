@@ -1,5 +1,5 @@
 import { computed, onScopeDispose, ref, watch, type Ref } from 'vue'
-import { searchEntries, type EntryKind, type EntrySearchQuery, type EntrySearchResult } from './workspace'
+import { searchEntries, type EntryKind, type EntrySearchQuery, type EntrySearchResult, type OrganizationView } from './workspace'
 
 const TYPE_DELAY_MS = 75
 
@@ -7,6 +7,8 @@ export function useEntrySearch(
   active: () => boolean,
   ready: () => boolean,
   kind: Ref<EntryKind | 'all'>,
+  organization: Ref<OrganizationView>,
+  category: Ref<string>,
 ) {
   const text = ref('')
   const tag = ref('')
@@ -29,6 +31,8 @@ export function useEntrySearch(
       date_from: dateFrom.value || null,
       date_to: dateTo.value || null,
       tag: tag.value.trim() || null,
+      organization: organization.value,
+      category: category.value || null,
     }
   })
 

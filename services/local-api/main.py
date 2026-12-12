@@ -21,9 +21,16 @@ import uvicorn
 from fastapi import FastAPI, Request
 from starlette.responses import JSONResponse
 
+from attachments import create_attachment_router
+from auto_organizer import AutoOrganizer, create_auto_organizer_router
+from backup_schedule import BackupSchedule, create_backup_schedule_router
+from cloud_audit import create_cloud_audit_router
 from entries import Workspace, WorkspaceError, create_entry_router, open_workspace
+from markdown_projection import maintain_markdown
 from memories import create_memory_router
 from memory_candidates import create_memory_candidates_router
+from model_settings import ModelSettings, create_model_settings_router
+from organization import create_organization_router
 from questions import create_questions_router
 from relationships import create_relationship_router
 from search import create_search_router
@@ -133,7 +140,17 @@ def create_app(
 ) -> FastAPI:
     """Create the authenticated application for one workspace."""
     expected_header = b"Bearer " + token
-    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+    usage_dir = summary_usage_dir or workspace.data_dir
+    model_settings = ModelSettings(usage_dir)
+    auto_organizer = AutoOrganizer(workspace, model_settings, usage_dir)
+    backup_schedule = BackupSchedule(workspace)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: FastAPI):
+        async with maintain_markdown(workspace), auto_organizer.lifespan(app), backup_schedule.lifespan():
+            yield
+
+    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=lifespan)
 
     @app.middleware("http")
     async def require_bearer(request: Request, call_next):
@@ -147,15 +164,21 @@ def create_app(
         return {"status": "ready"}
 
     app.include_router(create_entry_router(workspace))
+    app.include_router(create_attachment_router(workspace))
+    app.include_router(create_organization_router(workspace))
     app.include_router(create_memory_router(workspace))
-    app.include_router(create_memory_candidates_router(workspace, summary_usage_dir))
+    app.include_router(create_memory_candidates_router(workspace, summary_usage_dir, model_settings=model_settings))
     app.include_router(create_relationship_router(workspace))
     app.include_router(create_timeline_router(workspace))
     app.include_router(create_workspace_files_router(workspace))
     app.include_router(create_workspace_backup_router(workspace))
+    app.include_router(create_backup_schedule_router(backup_schedule))
+    app.include_router(create_cloud_audit_router(workspace))
     app.include_router(create_search_router(workspace))
-    app.include_router(create_summary_router(workspace, summary_usage_dir))
-    app.include_router(create_questions_router(workspace, summary_usage_dir))
+    app.include_router(create_model_settings_router(workspace, model_settings))
+    app.include_router(create_auto_organizer_router(auto_organizer))
+    app.include_router(create_summary_router(workspace, summary_usage_dir, model_settings=model_settings))
+    app.include_router(create_questions_router(workspace, summary_usage_dir, model_settings=model_settings))
     return app
 
 

@@ -107,7 +107,7 @@ def _keyword_terms(keywords: str) -> list[str]:
 
 
 def _candidate_statement(
-    terms: list[str], *, require_all: bool
+    terms: list[str], *, require_all: bool, include_private: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """Build one parameterized candidate query for all terms."""
 
@@ -152,7 +152,7 @@ def _candidate_statement(
             f"{1 if len(term) >= 3 else 0} AS long_hit, "
             "entries.updated_at AS updated_at "
             f"{source} "
-            "WHERE entries.deleted_at IS NULL AND entries.is_private = 0 "
+            f"WHERE entries.deleted_at IS NULL AND {_privacy_clause(include_private)} "
             f"AND {VISIBLE_ENTRY} "
             "AND trim(entries.body, char(9) || char(10) || char(13) || ' ') "
             "<> '' "
@@ -181,12 +181,13 @@ def _select_candidates(
     terms: list[str],
     *,
     require_all: bool = False,
+    include_private: bool = False,
 ) -> list[sqlite3.Row]:
     """Return the best candidate entries for one term set."""
 
     if not terms:
         return []
-    statement, params = _candidate_statement(terms, require_all=require_all)
+    statement, params = _candidate_statement(terms, require_all=require_all, include_private=include_private)
     return connection.execute(statement, params).fetchall()
 
 
@@ -221,10 +222,16 @@ def _excerpt(
     return body[start:end], start, end
 
 
+def _privacy_clause(include_private: bool) -> str:
+    if include_private:
+        return "(entries.is_private = 0 OR EXISTS (SELECT 1 FROM entry_private_mode p WHERE p.entry_id = entries.id))"
+    return "entries.is_private = 0"
+
+
 def find_question_sources(
-    workspace: Workspace, question: str, keywords: str = ""
+    workspace: Workspace, question: str, keywords: str = "", *, include_private: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return up to eight public entries that literally support a question.
+    """Find up to eight entries in the requested privacy scope.
 
     Supplied keywords replace question-derived terms and are conjunctive: an
     entry must contain every keyword literally in its title or body.  Without
@@ -250,11 +257,11 @@ def find_question_sources(
 
     with read_connection(workspace) as connection:
         rows = _select_candidates(
-            connection, primary, require_all=require_all
+            connection, primary, require_all=require_all, include_private=include_private,
         )
         terms = primary
         if not rows and fallback:
-            rows = _select_candidates(connection, fallback)
+            rows = _select_candidates(connection, fallback, include_private=include_private)
             terms = fallback
         if not rows:
             return []
@@ -262,11 +269,11 @@ def find_question_sources(
         placeholders = ",".join("?" for _ in entry_ids)
         details = connection.execute(
             "SELECT entries.id AS id, entries.title AS title, "
-            "entries.version AS version, entries.body AS body, "
+            "entries.version AS version, entries.body AS body, entries.created_at AS recorded_at, entries.is_private, "
             f"s.body_norm AS body_norm "
             f"FROM entries JOIN {SEARCH_TABLE} s ON s.entry_id = entries.id "
             f"WHERE entries.id IN ({placeholders}) "
-            "AND entries.deleted_at IS NULL AND entries.is_private = 0 "
+            f"AND entries.deleted_at IS NULL AND {_privacy_clause(include_private)} "
             f"AND {VISIBLE_ENTRY}",
             entry_ids,
         ).fetchall()
@@ -289,6 +296,8 @@ def find_question_sources(
                 "entry_id": detail["id"],
                 "title": detail["title"],
                 "version": detail["version"],
+                "recorded_at": detail["recorded_at"],
+                "private": bool(detail["is_private"]),
                 "excerpt": text,
                 "start": start,
                 "end": end,

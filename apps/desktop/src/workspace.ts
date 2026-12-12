@@ -1,6 +1,123 @@
-import { invoke } from '@tauri-apps/api/core'
+import { Channel, invoke } from '@tauri-apps/api/core'
 
 export type EntryKind = 'note' | 'journal' | 'memory'
+export type ModelTask = 'summary' | 'question' | 'memory_candidate' | 'organization'
+export type ModelProvider = 'GPT' | 'DeepSeek' | '兼容 API'
+
+export interface ModelProfile {
+  id: string
+  revision: string
+  name: string
+  provider: ModelProvider
+  model: string
+  endpoint: string
+  input_price: number
+  output_price: number
+  input_limit: number
+}
+
+export interface ModelSettings {
+  profiles: ModelProfile[]
+  assignments: Partial<Record<ModelTask, string>>
+}
+
+export function getModelSettings(): Promise<ModelSettings> {
+  return invoke('workspace_model_settings', { action: 'list' })
+}
+
+export function saveModelProfile(data: Omit<ModelProfile, 'id' | 'revision'> & {
+  id?: string
+  revision?: string
+  api_key?: string
+}): Promise<ModelProfile> {
+  return invoke('workspace_model_settings', { action: 'save', data })
+}
+
+export function assignModel(task: ModelTask, id: string): Promise<void> {
+  return invoke('workspace_model_settings', { action: 'assign', data: { task, id } })
+}
+
+export function deleteModel(id: string): Promise<void> {
+  return invoke('workspace_model_settings', { action: 'delete', data: { id } })
+}
+
+export function testModel(id: string): Promise<{ available: boolean }> {
+  return invoke('workspace_model_settings', { action: 'test', data: { id } })
+}
+
+export interface OrganizationContent {
+  summary: string
+  keywords: string[]
+  tags: string[]
+  category: string | null
+}
+
+export interface AutomaticResult {
+  id: string
+  entry_id: string
+  title: string
+  source_version: number
+  current_version: number
+  source_deleted: string | null
+  status: 'running' | 'ready' | 'failed' | 'stale' | 'withdrawn'
+  detail: string | null
+  retryable: boolean
+  result: OrganizationContent | null
+  locked: number
+  is_private: number
+  updated_at: string
+}
+
+export interface AutomaticOrganization {
+  state: 'disabled' | 'active' | 'budget' | 'profile'
+  profile_id: string | null
+  categories: string[]
+  allowed_categories: string[]
+  records: AutomaticResult[]
+  next_offset: number | null
+}
+
+export function getAutomaticOrganization(offset = 0): Promise<AutomaticOrganization> {
+  return invoke('workspace_auto_organization', { action: 'list', data: { offset } })
+}
+
+export function enableAutomaticOrganization(profile: ModelProfile, categories: string[]): Promise<void> {
+  return invoke('workspace_auto_organization', { action: 'enable', data: {
+    profile_id: profile.id, revision: profile.revision, categories,
+  } })
+}
+
+export function disableAutomaticOrganization(): Promise<void> {
+  return invoke('workspace_auto_organization', { action: 'disable' })
+}
+
+export type BackupScheduleStatus = { enabled: false } | {
+  enabled: true
+  parent: string
+  include_private: boolean
+  last_path: string | null
+  last_error: string | null
+}
+
+export function backupSchedule(
+  action: 'status' | 'enable' | 'disable', includePrivate?: boolean,
+): Promise<BackupScheduleStatus | null> {
+  return invoke('workspace_backup_schedule', { action, include_private: includePrivate })
+}
+
+export function updateAutomaticResult(record: AutomaticResult, action: 'edit' | 'lock' | 'unlock' | 'withdraw' | 'retry',
+  content?: OrganizationContent): Promise<void> {
+  return invoke('workspace_auto_organization', { action: 'result', data: {
+    id: record.id, expected_updated_at: record.updated_at, action, content,
+  } })
+}
+export type PrivacyLevel = 'normal' | 'private' | 'local_only'
+
+export const privacyLabels: Record<PrivacyLevel, string> = {
+  normal: '普通',
+  private: '私人',
+  local_only: '高度私密',
+}
 
 export type MemoryNature = 'fact' | 'opinion' | 'inference'
 
@@ -51,7 +168,40 @@ export interface EntrySummary {
 
 export interface Entry extends EntrySummary {
   body: string
+  privacy_level?: PrivacyLevel
   memory?: MemoryDetails
+}
+
+export interface EntryAttachment {
+  id: string
+  name: string
+  media_type: string
+  byte_size: number
+  sha256: string
+  created_at: string
+  original?: boolean
+}
+
+export interface AttachmentResult {
+  name: string
+  status: 'added' | 'duplicate' | 'failed'
+  detail?: string
+}
+
+export function listAttachments(id: string): Promise<EntryAttachment[]> {
+  return invoke('workspace_attachments', { action: 'list', id })
+}
+
+export function addAttachments(id: string): Promise<AttachmentResult[] | null> {
+  return invoke('workspace_attachments', { action: 'add', id })
+}
+
+export function removeAttachment(id: string, attachmentId: string): Promise<{ id: string }> {
+  return invoke('workspace_attachments', { action: 'remove', id, attachment_id: attachmentId })
+}
+
+export function saveAttachment(id: string, attachment: EntryAttachment): Promise<{ path: string } | null> {
+  return invoke('workspace_attachments', { action: 'save', id, attachment_id: attachment.id, name: attachment.name })
 }
 
 export interface EntrySearchQuery {
@@ -60,7 +210,44 @@ export interface EntrySearchQuery {
   date_from: string | null
   date_to: string | null
   tag: string | null
+  category?: string | null
+  organization?: OrganizationView
   offset: number
+}
+
+export type OrganizationView = 'active' | 'favorite' | 'archived'
+export type OrganizationAction = 'create_category' | 'add_category' | 'remove_category' | 'favorite' | 'unfavorite' | 'archive' | 'unarchive'
+
+export interface Organization {
+  categories: string[]
+  entries: Record<string, { categories: string[]; favorite: boolean; archived: boolean }>
+}
+
+export interface CloudAuditRecord {
+  id: string
+  workflow: string
+  provider: string
+  model: string
+  endpoint: string
+  sent_at: string
+  status: 'attempted' | 'responded' | 'rejected' | 'uncertain'
+  is_private: number
+}
+
+export function getCloudAudit(offset: number): Promise<{ records: CloudAuditRecord[]; next_offset: number | null }> {
+  return invoke('workspace_cloud_audit', { offset })
+}
+
+export function getCloudRequest(requestId: string): Promise<CloudAuditRecord & { request_body: string }> {
+  return invoke('workspace_cloud_audit', { request_id: requestId })
+}
+
+export function getOrganization(): Promise<Organization> {
+  return invoke('workspace_organization')
+}
+
+export function changeOrganization(action: OrganizationAction, ids: string[], category?: string): Promise<Organization> {
+  return invoke('workspace_organization', { data: { action, ids, category } })
 }
 
 export interface EntrySearchResult extends EntrySummary {
@@ -100,6 +287,7 @@ export interface EntryWriteData {
   category: string | null
   tags: string[]
   private: boolean
+  privacy_level?: PrivacyLevel
 }
 
 export interface EntryUpdateData extends EntryWriteData {
@@ -119,6 +307,22 @@ interface MemoryRevisionSummary {
 
 interface MemoryRevision extends MemoryRevisionSummary {
   snapshot: MemorySnapshot
+}
+
+export interface EntryRevision extends MemoryRevisionSummary {
+  snapshot: EntryWriteData
+}
+
+export function entryHistory(id: string): Promise<MemoryRevisionSummary[]> {
+  return invoke('workspace_entry_history', { id })
+}
+
+export function entryRevision(id: string, version: number): Promise<EntryRevision> {
+  return invoke('workspace_entry_history', { id, version })
+}
+
+export function restoreEntryRevision(id: string, version: number, expectedVersion: number): Promise<Entry> {
+  return invoke('workspace_entry_history', { id, version, expected_version: expectedVersion })
 }
 
 export type SummaryMode = 'simulation' | 'deepseek'
@@ -210,10 +414,12 @@ export function summaryPreview(
   entryId: string,
   version: number,
   mode: SummaryMode = 'simulation',
+  allowPrivate = false,
+  profileId?: string,
 ): Promise<SummaryPreview> {
   return invoke<SummaryPreview>('workspace_summary', {
     action: 'preview',
-    data: { entry_id: entryId, version, mode },
+    data: { entry_id: entryId, version, mode, allow_private: allowPrivate, profile_id: profileId },
   })
 }
 
@@ -222,6 +428,10 @@ export function summaryGenerate(previewId: string): Promise<SummaryResult> {
     action: 'generate',
     data: { preview_id: previewId },
   })
+}
+
+export function summaryCancel(previewId: string): Promise<{ canceled: boolean }> {
+  return invoke('workspace_summary', { action: 'cancel', data: { preview_id: previewId } })
 }
 
 export interface CandidatePreview {
@@ -246,10 +456,12 @@ export function memoryCandidatePreview(
   version: number,
   start: number,
   end: number,
+  allowPrivate = false,
+  profileId?: string,
 ): Promise<CandidatePreview> {
   return invoke<CandidatePreview>('workspace_memory_candidate', {
     action: 'preview',
-    data: { entry_id: entryId, version, start, end },
+    data: { entry_id: entryId, version, start, end, allow_private: allowPrivate, profile_id: profileId },
   })
 }
 
@@ -260,11 +472,17 @@ export function memoryCandidateGenerate(previewId: string): Promise<CandidateRes
   })
 }
 
+export function memoryCandidateCancel(previewId: string): Promise<{ canceled: boolean }> {
+  return invoke('workspace_memory_candidate', { action: 'cancel', data: { preview_id: previewId } })
+}
+
 export interface QuestionSource {
   id: string
   entry_id: string
   title: string
   version: number
+  recorded_at: string
+  private: boolean
   excerpt: string
   start: number
   end: number
@@ -294,10 +512,10 @@ export interface QuestionResult {
   usage: SummaryUsage
 }
 
-export function questionPreview(question: string, keywords: string): Promise<QuestionPreview> {
+export function questionPreview(question: string, keywords: string, includePrivate = false, profileId?: string): Promise<QuestionPreview> {
   return invoke<QuestionPreview>('workspace_questions', {
     action: 'preview',
-    data: { question, keywords },
+    data: { question, keywords, include_private: includePrivate, profile_id: profileId },
   })
 }
 
@@ -309,6 +527,10 @@ export function questionGenerate(
     action: 'generate',
     data: { preview_id: previewId, source_ids: sourceIds },
   })
+}
+
+export function questionCancel(previewId: string): Promise<{ canceled: boolean }> {
+  return invoke('workspace_questions', { action: 'cancel', data: { preview_id: previewId } })
 }
 
 export type ImportStatus =
@@ -394,8 +616,18 @@ export function restoreEntry(
   })
 }
 
-export function importEntries(): Promise<ImportOutcome[] | null> {
-  return invoke<ImportOutcome[] | null>('workspace_import', {})
+export type ImportMode = 'files' | 'folder' | 'retry'
+
+export interface ImportProgress {
+  completed: number
+  total: number
+  result: ImportOutcome | null
+}
+
+export function importEntries(mode: ImportMode, update: (event: ImportProgress) => void): Promise<ImportOutcome[] | null> {
+  const progress = new Channel<ImportProgress>()
+  progress.onmessage = update
+  return invoke<ImportOutcome[] | null>('workspace_import', { mode, progress })
 }
 
 export function exportEntries(

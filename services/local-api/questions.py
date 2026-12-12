@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator
 
 from cloud_workflow import (
     SUMMARY_CLOUD_ENDPOINT,
@@ -32,6 +32,8 @@ from cloud_workflow import (
     run_cloud_request,
 )
 from entries import VISIBLE_ENTRY, Workspace, read_connection
+from model_settings import ModelSettings, select_profile
+from privacy import entry_privacy
 from question_search import find_question_sources
 from relationships import UUID_PATTERN
 from summary_deepseek import (
@@ -53,6 +55,8 @@ QUESTION_PREVIEW_CACHE_LIMIT = 128
 QUESTION_PREVIEW_TTL_SECONDS = 300.0
 
 PUBLIC_SOURCE_KEYS = (
+    "recorded_at",
+    "private",
     "id",
     "entry_id",
     "title",
@@ -70,6 +74,7 @@ class _QuestionPreview:
     sources: tuple[dict[str, Any], ...]
     fingerprint: str
     created_at: float
+    profile_id: str | None
 
 
 class _QuestionPreviewCache:
@@ -106,6 +111,8 @@ class QuestionPreviewRequest(BaseModel):
 
     question: StrictStr
     keywords: StrictStr = ""
+    include_private: StrictBool = False
+    profile_id: StrictStr | None = Field(default=None, max_length=36)
 
     @field_validator("question")
     @classmethod
@@ -124,11 +131,10 @@ class QuestionPreviewRequest(BaseModel):
         return value
 
 
-class QuestionGenerateRequest(BaseModel):
+class QuestionTicketRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     preview_id: StrictStr
-    source_ids: list[StrictStr]
 
     @field_validator("preview_id")
     @classmethod
@@ -136,6 +142,10 @@ class QuestionGenerateRequest(BaseModel):
         if UUID_PATTERN.fullmatch(value) is None:
             raise ValueError("must be a canonical UUID")
         return value
+
+
+class QuestionGenerateRequest(QuestionTicketRequest):
+    source_ids: list[StrictStr]
 
 
 class _InvalidAnswer(Exception):
@@ -147,7 +157,7 @@ def _fail(status_code: int, detail: str) -> NoReturn:
 
 
 def _public_source(item: Any) -> dict[str, Any]:
-    """Keep only the fields a caller and the model are allowed to see."""
+    """Return fields available to the local citation display."""
 
     return {key: item[key] for key in PUBLIC_SOURCE_KEYS}
 
@@ -174,7 +184,8 @@ def _check_source(connection: Any, source: dict[str, Any]) -> None:
     ).fetchone()
     if row is None or row["deleted_at"] is not None:
         _fail(404, "QUESTION_SOURCE_UNAVAILABLE")
-    if bool(row["is_private"]):
+    level = entry_privacy(connection, source["entry_id"], bool(row["is_private"]))
+    if level != "normal" and not (level == "private" and source["private"]):
         _fail(403, "QUESTION_SOURCE_PRIVATE")
     if (
         int(row["version"]) != source["version"]
@@ -290,6 +301,7 @@ def create_questions_router(
     usage_dir: Path | None = None,
     *,
     load_cloud: Any = load_deepseek,
+    model_settings: ModelSettings | None = None,
     generate_cloud: Any = answer_question,
 ) -> APIRouter:
     """Create the fixed question routes for one workspace and shared ledger."""
@@ -308,11 +320,11 @@ def create_questions_router(
     @router.post("/questions/preview")
     def question_preview(payload: QuestionPreviewRequest) -> dict[str, Any]:
         found = find_question_sources(
-            workspace, payload.question, keywords=payload.keywords
+            workspace, payload.question, keywords=payload.keywords, include_private=payload.include_private,
         )
         sources = [_public_source(item) for item in found]
         usage_snapshot = preview_usage()
-        profile = _try_load_profile(load_cloud)
+        profile = _try_load_profile(lambda: select_profile(model_settings, "question", payload.profile_id, load_cloud))
 
         preview_id: str | None = None
         if profile is not None and sources and usage_snapshot is not None:
@@ -322,6 +334,7 @@ def create_questions_router(
                 sources=tuple(dict(source) for source in sources),
                 fingerprint=profile.fingerprint,
                 created_at=time.monotonic(),
+                profile_id=payload.profile_id,
             )
             previews.add(preview)
             preview_id = preview.preview_id
@@ -330,10 +343,10 @@ def create_questions_router(
             "preview_id": preview_id,
             "question": payload.question,
             "sources": sources,
-            "provider": SUMMARY_CLOUD_PROVIDER,
-            "model": DEEPSEEK_MODEL,
-            "endpoint": SUMMARY_CLOUD_ENDPOINT,
-            "estimated_points": RESERVATION_MICROUSD,
+            "provider": profile.provider if profile else SUMMARY_CLOUD_PROVIDER,
+            "model": profile.model if profile else DEEPSEEK_MODEL,
+            "endpoint": profile.url if profile else SUMMARY_CLOUD_ENDPOINT,
+            "estimated_points": profile.reservation if profile else RESERVATION_MICROUSD,
             "usage": usage_snapshot,
             "configured": profile is not None,
         }
@@ -346,7 +359,7 @@ def create_questions_router(
         selected = _select_sources(preview.sources, payload.source_ids)
 
         def check() -> DeepSeekProfile:
-            profile = _load_profile(load_cloud)
+            profile = _load_profile(lambda: select_profile(model_settings, "question", preview.profile_id, load_cloud))
             if profile.fingerprint != preview.fingerprint:
                 _fail(409, "SUMMARY_CLOUD_CONFIG_CHANGED")
             _check_sources(workspace, selected)
@@ -370,7 +383,8 @@ def create_questions_router(
             )
 
         result, usage_snapshot = run_cloud_request(
-            workspace, cloud_store, preview.preview_id, check, invoke
+            workspace, cloud_store, preview.preview_id, check, invoke,
+            workflow="question", source_ids=tuple(source["entry_id"] for source in selected),
         )
 
         # The actual charge is already settled.  A source that changed while
@@ -384,5 +398,9 @@ def create_questions_router(
             "sources": list(selected),
             "usage": usage_snapshot,
         }
+
+    @router.post("/questions/cancel")
+    def question_cancel(payload: QuestionTicketRequest) -> dict[str, bool]:
+        return {"canceled": previews.take(payload.preview_id) is not None}
 
     return router

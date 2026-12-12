@@ -8,14 +8,23 @@ import {
   ref,
   watch,
 } from 'vue'
+import { createDraftStorage } from './draftStorage'
+import CloudAudit from './CloudAudit.vue'
+import AutomaticOrganization from './AutomaticOrganization.vue'
+import BackupSchedule from './BackupSchedule.vue'
+import EntryAttachments from './EntryAttachments.vue'
+import EntryHistory from './EntryHistory.vue'
+import JournalCalendar from './JournalCalendar.vue'
 import MarkdownEditor from './MarkdownEditor.vue'
 import MemoryCandidateWorkspace from './MemoryCandidateWorkspace.vue'
-import MemoryHistory from './MemoryHistory.vue'
 import MemorySources from './MemorySources.vue'
+import ModelSettings from './ModelSettings.vue'
+import OrganizationWorkspace from './OrganizationWorkspace.vue'
 import QuestionsWorkspace from './QuestionsWorkspace.vue'
 import RelationshipsWorkspace from './RelationshipsWorkspace.vue'
 import SummaryWorkspace from './SummaryWorkspace.vue'
 import TimelineWorkspace from './TimelineWorkspace.vue'
+import WorkspaceHome from './WorkspaceHome.vue'
 import WorkspaceMenu from './WorkspaceMenu.vue'
 import type { NamedEndpoint } from './relationships'
 import { useEntrySearch } from './useEntrySearch'
@@ -26,12 +35,14 @@ import {
   exportEntries,
   forgetMemory,
   getEntry,
+  getOrganization,
   importEntries,
   isWorkspaceError,
   listEntries,
   lockMemory,
   memoryNatureLabels,
   openWorkspaceLibrary,
+  privacyLabels,
   rebuildSearchIndex,
   restoreEntry,
   restoreWorkspaceBackup,
@@ -43,6 +54,7 @@ import {
   type BackupOutcome,
   type CandidateResult,
   type Entry,
+  type EntryAttachment,
   type EntryKind,
   type EntrySummary,
   type EntrySearchResult,
@@ -50,11 +62,16 @@ import {
   type EntryWriteData,
   type ExportOutcome,
   type ImportOutcome,
+  type ImportMode,
+  type ImportProgress,
   type ImportStatus,
   type MemoryNature,
   type MemorySource,
   type MemorySourceRequest,
   type MemoryWriteData,
+  type Organization,
+  type OrganizationView,
+  type PrivacyLevel,
   type SummaryResult,
 } from './workspace'
 
@@ -74,6 +91,7 @@ interface Draft {
   category: string
   tagsText: string
   private: boolean
+  privacyLevel: PrivacyLevel
   version: number | null
   deletedAt: string | null
   createdAt: string | null
@@ -91,8 +109,14 @@ interface DraftSnapshot {
   category: string
   tagsText: string
   private: boolean
+  privacyLevel: PrivacyLevel
   nature: MemoryNature | ''
   sources: MemorySourceRequest[]
+}
+
+interface RecoverableDraft {
+  draft: Draft
+  baseline: DraftSnapshot
 }
 
 interface Feedback {
@@ -116,15 +140,18 @@ const importStatusLabels: Record<ImportStatus, string> = {
 
 const importErrorText: Record<string, string> = {
   invalid_path: '文件路径不可用。',
-  unsupported_extension: '请选择 Markdown 或 TXT 文件。',
+  unsupported_extension: '这种格式尚不支持导入。',
   not_a_file: '没有找到该文件。',
   read_failed: '无法读取该文件。',
-  file_too_large: '文件超过 10 MiB。',
+  file_too_large: '文件超过大小上限。文档最多 10 MiB，媒体最多 512 MiB。',
   content_too_large: '文件正文过长。',
   invalid_encoding: '文件不是有效的 UTF-8 文本。',
   original_conflict: '现有原件的字节与校验和不符。',
   original_write_failed: '无法保存原件，可重试导入。',
   transaction_failed: '无法保存条目，可重试导入。',
+  invalid_document: '无法读取文档正文，请检查文件格式。',
+  password_required: '请先在原应用解锁文档。',
+  request_failed: '本地服务未完成此文件，可重试。',
 }
 
 const status = ref<BackendStatus>('starting')
@@ -137,6 +164,12 @@ const guidance = computed(() =>
 const isReady = computed(() => status.value === 'ready')
 
 const view = ref<ViewMode>('active')
+const homeOpen = ref(false)
+const organizationOpen = ref(false)
+const organizationBusy = ref(false)
+const organization = ref<Organization>({ categories: [], entries: {} })
+const organizationView = ref<OrganizationView>('active')
+const categoryFilter = ref('')
 const kindFilter = ref<EntryKind | 'all'>('all')
 const activeEntries = ref<EntrySummary[]>([])
 const trashedEntries = ref<EntrySummary[]>([])
@@ -159,7 +192,7 @@ const {
   firstPage: runSearch,
   loadMore: loadMoreSearchResults,
   resetFilters: resetSearchFilters,
-} = useEntrySearch(() => view.value === 'active', () => isReady.value, kindFilter)
+} = useEntrySearch(() => view.value === 'active', () => isReady.value, kindFilter, organizationView, categoryFilter)
 
 const selectedId = ref<string | null>(null)
 const draft = ref<Draft | null>(null)
@@ -172,12 +205,19 @@ const conflictMessage = ref('')
 
 const saving = ref(false)
 const memoryBusy = ref(false)
-const historyTarget = ref<{ id: string; version: number } | null>(null)
+const attachmentBusy = ref(false)
+const entryAttachments = ref<InstanceType<typeof EntryAttachments> | null>(null)
+const historyTarget = ref<{ id: string; version: number; kind: EntryKind } | null>(null)
 const relationshipTarget = ref<{ entry: NamedEndpoint | null } | null>(null)
 const timelineOpen = ref(false)
+const journalCalendarOpen = ref(false)
 const questionsOpen = ref(false)
-const summaryTarget = ref<{ entryId: string; version: number } | null>(null)
-const memoryCandidateTarget = ref<{ entryId: string; version: number } | null>(null)
+const cloudAuditOpen = ref(false)
+const modelSettingsOpen = ref(false)
+const autoOrganizationOpen = ref(false)
+const backupScheduleOpen = ref(false)
+const summaryTarget = ref<{ entryId: string; version: number; privacyLevel: PrivacyLevel } | null>(null)
+const memoryCandidateTarget = ref<{ entryId: string; version: number; privacyLevel: PrivacyLevel } | null>(null)
 const trashing = ref(false)
 const restoringId = ref<string | null>(null)
 const importBusy = ref(false)
@@ -189,13 +229,20 @@ const switchingMessage = ref('正在切换资料库…')
 const switchingOverlay = ref<HTMLElement | null>(null)
 const libraryPath = ref<string | null>(null)
 const libraryPathError = ref(false)
+const draftStorage = createDraftStorage<RecoverableDraft>()
+const preparingRecovery = ref(true)
+const draftRecoveryState = ref<'pending' | 'saved' | 'failed' | ''>('')
+let recoveryLibrary: string | null = null
+let recoveryMayExist = false
+let recoveryWrite = 0
+let recoveryTimer: ReturnType<typeof setTimeout> | undefined
 const restoringImportId = ref<string | null>(null)
 const restoredImportIds = ref<string[]>([])
 const fileTransferBusy = computed(() =>
   importBusy.value || exportBusy.value || backupBusy.value || restoreBackupBusy.value,
 )
 const libraryWriteBusy = computed(() =>
-  saving.value || memoryBusy.value || trashing.value || Boolean(restoringId.value) ||
+  saving.value || memoryBusy.value || attachmentBusy.value || organizationBusy.value || trashing.value || Boolean(restoringId.value) ||
   Boolean(restoringImportId.value) || rebuildingSearch.value,
 )
 
@@ -209,7 +256,7 @@ const navigationOpen = ref(false)
 const navigationButton = ref<HTMLButtonElement | null>(null)
 const sidebar = ref<HTMLElement | null>(null)
 const documentScroll = ref<HTMLElement | null>(null)
-const editorMode = ref<'source' | 'preview'>('source')
+const editorMode = ref<'source' | 'rich' | 'preview'>('source')
 const propertiesOpen = ref(false)
 const propertiesButton = ref<HTMLButtonElement | null>(null)
 const kindInput = ref<HTMLSelectElement | null>(null)
@@ -217,6 +264,12 @@ const dateInput = ref<HTMLInputElement | null>(null)
 const trashTitle = ref<HTMLElement | null>(null)
 const importDialogOpen = ref(false)
 const importResults = ref<ImportOutcome[] | null>(null)
+const importProgress = ref<ImportProgress | null>(null)
+const clipboardDialog = ref<HTMLDialogElement | null>(null)
+const clipboardTitle = ref('')
+const clipboardBody = ref('')
+const clipboardBusy = ref(false)
+const clipboardError = ref('')
 const importDialogResults = computed(() => importResults.value ?? [])
 const importDialogRef = ref<HTMLElement | null>(null)
 const importCloseRef = ref<HTMLButtonElement | null>(null)
@@ -232,17 +285,19 @@ let listRequest = 0
 let libraryPathRequest = 0
 let documentSequence = 0
 
-const visibleEntries = computed(() =>
-  view.value === 'active' ? activeEntries.value : trashedEntries.value,
-)
+const recentEntries = computed(() => activeEntries.value.filter((entry) => !organization.value.entries[entry.id]?.archived))
 const filteredEntries = computed<Array<EntrySummary & Partial<Pick<EntrySearchResult, 'snippet'>>>>(() => {
   if (showingSearch.value) {
     return searchResults.value
   }
-  if (view.value === 'trash' || kindFilter.value === 'all') {
-    return visibleEntries.value
-  }
-  return activeEntries.value.filter((entry) => entry.kind === kindFilter.value)
+  if (view.value === 'trash') return trashedEntries.value
+  return activeEntries.value.filter((entry) => {
+    const state = organization.value.entries[entry.id]
+    return (kindFilter.value === 'all' || entry.kind === kindFilter.value)
+      && (Boolean(state?.archived) === (organizationView.value === 'archived'))
+      && (organizationView.value !== 'favorite' || state?.favorite)
+      && (!categoryFilter.value || entry.category === categoryFilter.value || state?.categories.includes(categoryFilter.value))
+  })
 })
 
 const kindFilters = [
@@ -282,6 +337,10 @@ const saveStateText = computed(() => {
     return '版本冲突'
   }
   if (isDirty.value) {
+    if (draft.value.kind !== 'memory') {
+      if (draftRecoveryState.value === 'saved') return '本机草稿已保存'
+      if (draftRecoveryState.value === 'failed') return '本机草稿保存失败'
+    }
     return '未保存'
   }
   return draft.value.id ? '已保存' : ''
@@ -305,6 +364,7 @@ const canTrash = computed(
     !saving.value &&
     !memoryBusy.value &&
     !trashing.value &&
+    !attachmentBusy.value &&
     !hasConflict.value,
 )
 
@@ -327,9 +387,6 @@ function workflowUnavailableReason(label: string): string {
   if (current.id === null || current.version === null) {
     return `请先保存条目，再使用${label}。`
   }
-  if (current.private) {
-    return `私密条目不能使用${label}。`
-  }
   if (hasConflict.value) {
     return `请先重新加载服务器版本，再使用${label}。`
   }
@@ -345,15 +402,21 @@ function workflowUnavailableReason(label: string): string {
 const summaryUnavailableReason = computed(() => workflowUnavailableReason('摘要'))
 
 const memoryCandidateUnavailableReason = computed(() =>
-  workflowUnavailableReason('记忆候选'),
+  workflowUnavailableReason('记忆候选') || (draft.value?.privacyLevel === 'local_only' ? '高度私密条目仅允许本机处理。' : ''),
 )
 
 const fileCommands = computed(() => [
   { id: 'save', label: '保存', shortcut: 'Ctrl+S', disabled: !canSave.value },
-  { id: 'import', label: '导入文本…', disabled: !isReady.value || fileTransferBusy.value, separatorBefore: true },
+  { id: 'import', label: '导入文件…', disabled: !isReady.value || fileTransferBusy.value, separatorBefore: true },
+  { id: 'import-folder', label: '导入文件夹…', disabled: !isReady.value || fileTransferBusy.value },
+  { id: 'import-clipboard', label: '导入剪贴板…', disabled: !isReady.value || fileTransferBusy.value },
   { id: 'export', label: '导出资料库…', disabled: !isReady.value || fileTransferBusy.value },
   { id: 'backup', label: '完整备份…', disabled: !isReady.value || fileTransferBusy.value },
+  { id: 'backup-schedule', label: '自动备份…', disabled: !isReady.value || fileTransferBusy.value },
   { id: 'restore-backup', label: '从备份恢复…', disabled: !isReady.value || fileTransferBusy.value },
+  { id: 'cloud-audit', label: '云端发送记录…', disabled: !isReady.value, separatorBefore: true },
+  { id: 'model-settings', label: '模型设置…', disabled: !isReady.value },
+  { id: 'auto-organization', label: '自动整理…', disabled: !isReady.value },
   { id: 'open-library', label: '打开资料库…', disabled: libraryActionBusy.value || fileTransferBusy.value || libraryWriteBusy.value, separatorBefore: true },
   { id: 'trash', label: '移至废纸篓…', disabled: !canTrash.value, separatorBefore: true },
   ...(draft.value?.kind === 'memory' ? [{
@@ -431,6 +494,7 @@ function emptyDraft(kind: EntryKind): Draft {
     category: '',
     tagsText: '',
     private: false,
+    privacyLevel: 'normal',
     version: null,
     deletedAt: null,
     createdAt: null,
@@ -451,6 +515,7 @@ function draftFromEntry(entry: Entry): Draft {
     category: entry.category ?? '',
     tagsText: entry.tags.join('，'),
     private: entry.private,
+    privacyLevel: entry.privacy_level ?? (entry.private ? 'local_only' : 'normal'),
     version: entry.version,
     deletedAt: entry.deleted_at,
     createdAt: entry.created_at,
@@ -470,6 +535,7 @@ function snapshotDraft(current: Draft): DraftSnapshot {
     category: current.category,
     tagsText: current.tagsText,
     private: current.private,
+    privacyLevel: current.privacyLevel ?? (current.private ? 'local_only' : 'normal'),
     nature: current.nature,
     sources: current.sources.map(({ entry_id, version, start, end }) => ({ entry_id, version, start, end })),
   }
@@ -484,6 +550,7 @@ function snapshotsEqual(left: DraftSnapshot, right: DraftSnapshot): boolean {
     left.category === right.category &&
     left.tagsText === right.tagsText &&
     left.private === right.private &&
+    left.privacyLevel === (right.privacyLevel ?? (right.private ? 'local_only' : 'normal')) &&
     left.nature === right.nature &&
     left.sources.length === right.sources.length &&
     left.sources.every((source, index) => {
@@ -521,6 +588,7 @@ function writeData(current: Draft): EntryWriteData {
     category: current.category.trim() || null,
     tags: parseTags(current.tagsText),
     private: current.private,
+    ...(current.kind === 'memory' ? {} : { privacy_level: current.privacyLevel }),
   }
 }
 
@@ -620,6 +688,39 @@ function clearEditor(): void {
   editorError.value = ''
   editorDocumentKey.value = ''
   propertiesOpen.value = false
+  homeOpen.value = false
+}
+
+async function openHome(): Promise<void> {
+  if (homeOpen.value || saving.value || memoryBusy.value) return
+  if (!(await confirmDiscardIfNeeded('打开首页'))) return
+  clearEditor()
+  homeOpen.value = true
+  navigationOpen.value = false
+}
+
+async function openOrganization(): Promise<void> {
+  if (!isReady.value || libraryWriteBusy.value || fileTransferBusy.value) return
+  if (!(await confirmDiscardIfNeeded('整理资料'))) return
+  if (isDirty.value || hasConflict.value) clearEditor()
+  organizationOpen.value = true
+}
+
+async function applyOrganization(next: Organization): Promise<void> {
+  organization.value = next
+  await refreshLists()
+  const current = draft.value
+  const saved = current?.id && activeEntries.value.find((entry) => entry.id === current.id)
+  if (saved && current && saved.version !== current.version && !isDirty.value) {
+    await openActiveEntry(saved.id)
+  }
+}
+
+async function removeEntryAttachment(item: EntryAttachment): Promise<void> {
+  const panel = entryAttachments.value
+  if (await askConfirmation('移除附件', `从当前条目移除「${item.name}」？`, '移除附件')) {
+    panel?.remove(item)
+  }
 }
 
 async function refreshLists(): Promise<void> {
@@ -629,9 +730,10 @@ async function refreshLists(): Promise<void> {
 
   const request = ++listRequest
   listLoading.value = true
-  const [activeResult, trashResult] = await Promise.allSettled([
+  const [activeResult, trashResult, organizationResult] = await Promise.allSettled([
     listEntries(false),
     listEntries(true),
+    getOrganization(),
   ])
   if (request !== listRequest) {
     return
@@ -648,6 +750,12 @@ async function refreshLists(): Promise<void> {
   } else {
     failed = true
   }
+  if (organizationResult.status === 'fulfilled') {
+    organization.value = organizationResult.value
+    if (categoryFilter.value && !organization.value.categories.includes(categoryFilter.value)) categoryFilter.value = ''
+  } else {
+    failed = true
+  }
   listError.value = failed ? '条目列表暂时无法更新。' : ''
   listLoading.value = false
   if (showingSearch.value) {
@@ -656,14 +764,125 @@ async function refreshLists(): Promise<void> {
 }
 
 async function loadInitialLibrary(): Promise<void> {
+  await prepareDraftRecovery()
   await refreshLists()
-  const first = activeEntries.value[0]
-  if (first && view.value === 'active' && !draft.value && !selectedId.value) {
+  const first = recentEntries.value[0]
+  if (first && view.value === 'active' && !homeOpen.value && !draft.value && !selectedId.value) {
     await openActiveEntry(first.id)
   }
 }
 
+async function prepareDraftRecovery(): Promise<void> {
+  await loadLibraryPath()
+  const path = libraryPath.value
+  if (!path || recoveryLibrary === path) {
+    preparingRecovery.value = false
+    return
+  }
+  try {
+    const stored = await draftStorage.read(path)
+    recoveryMayExist = Boolean(stored)
+    if (stored && !draft.value) {
+      const recovered = stored.draft
+      recovered.privacyLevel ??= recovered.private ? 'local_only' : 'normal'
+      let latest: Entry | undefined
+      if (isReady.value && recovered.id) {
+        try {
+          latest = await getEntry(recovered.id)
+        } catch (error) {
+          if (isWorkspaceError(error, 'ENTRY_NOT_FOUND')) {
+            recovered.id = null
+            recovered.version = null
+            recovered.private = true
+            recovered.privacyLevel = 'local_only'
+          }
+        }
+      }
+      if (latest?.deleted_at) {
+        recovered.id = null
+        recovered.version = null
+        recovered.private ||= latest.private
+      } else if (latest) {
+        recovered.private ||= latest.private
+      }
+      if (latest?.private && recovered.privacyLevel !== 'local_only') {
+        const latestLevel = latest.privacy_level ?? 'local_only'
+        if (latestLevel !== 'normal') recovered.privacyLevel = latestLevel
+      }
+      const alreadySaved = latest && !latest.deleted_at && snapshotsEqual(
+        snapshotDraft(recovered), snapshotDraft(draftFromEntry(latest)),
+      )
+      if (alreadySaved) {
+        await draftStorage.write(path, undefined)
+        recoveryMayExist = false
+      } else {
+        cancelEntryLoad()
+        view.value = 'active'
+        draft.value = recovered
+        baseline.value = stored.baseline
+        selectedId.value = recovered.id
+        editorDocumentKey.value = nextDocumentKey()
+        if (latest && !latest.deleted_at && latest.version !== recovered.version) {
+          conflictMessage.value = '已恢复本机草稿，正式条目已有较新版本。可以先复制草稿内容，再重新载入。'
+        }
+        setFeedback('已恢复本机草稿。')
+      }
+    }
+    recoveryLibrary = path
+    scheduleDraftRecovery()
+  } catch {
+    setFeedback('无法读取本机草稿。', 'error')
+    draftRecoveryState.value = 'failed'
+  } finally {
+    preparingRecovery.value = false
+  }
+}
+
+function flushDraftRecovery(): void {
+  clearTimeout(recoveryTimer)
+  recoveryTimer = undefined
+  const path = recoveryLibrary
+  if (!path) return
+  const current = draft.value
+  const savedBaseline = baseline.value
+  const recoverable = current && current.kind !== 'memory' && savedBaseline && (isDirty.value || hasConflict.value)
+    ? { draft: { ...current, sources: [] }, baseline: { ...savedBaseline, sources: [] } }
+    : undefined
+  if (!recoverable && !recoveryMayExist) return
+  recoveryMayExist = true
+  const ticket = ++recoveryWrite
+  void draftStorage.write(path, recoverable).then(() => {
+    if (ticket !== recoveryWrite) return
+    recoveryMayExist = Boolean(recoverable)
+    if (draftRecoveryState.value !== 'pending') draftRecoveryState.value = recoverable ? 'saved' : ''
+  }).catch(() => {
+    if (ticket === recoveryWrite) draftRecoveryState.value = 'failed'
+  })
+}
+
+function scheduleDraftRecovery(): void {
+  if (!recoveryLibrary) return
+  if (draft.value && draft.value.kind !== 'memory' && (isDirty.value || hasConflict.value)) {
+    draftRecoveryState.value = 'pending'
+    recoveryTimer ??= setTimeout(() => {
+      draftRecoveryState.value = ''
+      flushDraftRecovery()
+    }, 400)
+  } else {
+    draftRecoveryState.value = ''
+    flushDraftRecovery()
+  }
+}
+
+function flushDraftWhenHidden(): void {
+  if (document.visibilityState === 'hidden') {
+    draftRecoveryState.value = ''
+    flushDraftRecovery()
+  }
+}
+
 async function openActiveEntry(id: string): Promise<void> {
+  homeOpen.value = false
   const request = ++entryRequest
   selectedId.value = id
   entryLoading.value = true
@@ -723,10 +942,12 @@ async function openTrashedEntry(id: string): Promise<void> {
   }
 }
 
-function startNewDraft(kind: EntryKind): void {
+function startNewDraft(kind: EntryKind, journalDate?: string): void {
   cancelEntryLoad()
   view.value = 'active'
+  homeOpen.value = false
   const next = emptyDraft(kind)
+  if (kind === 'journal' && journalDate) next.eventDate = journalDate
   draft.value = next
   baseline.value = snapshotDraft(next)
   trashedEntry.value = null
@@ -737,7 +958,7 @@ function startNewDraft(kind: EntryKind): void {
   void nextTick(() => titleInput.value?.focus())
 }
 
-async function requestNewEntry(kind: EntryKind): Promise<void> {
+async function requestNewEntry(kind: EntryKind, journalDate?: string): Promise<void> {
   const label = '新建' + entryKindLabels[kind]
   if (!(await confirmDiscardIfNeeded(label))) {
     return
@@ -746,7 +967,19 @@ async function requestNewEntry(kind: EntryKind): Promise<void> {
   if (kindFilter.value !== 'all' && kindFilter.value !== kind) {
     kindFilter.value = kind
   }
-  startNewDraft(kind)
+  startNewDraft(kind, journalDate)
+}
+
+async function openCalendarJournal(entry: EntrySummary): Promise<void> {
+  journalCalendarOpen.value = false
+  await nextTick()
+  await selectEntry(entry)
+}
+
+async function writeCalendarJournal(date: string): Promise<void> {
+  journalCalendarOpen.value = false
+  await nextTick()
+  if (isReady.value) await requestNewEntry('journal', date)
 }
 
 async function switchView(next: ViewMode): Promise<void> {
@@ -928,16 +1161,22 @@ function focusBodyFromTitle(event: KeyboardEvent): void {
     return
   }
   event.preventDefault()
-  editorMode.value = 'source'
+  if (editorMode.value === 'preview') editorMode.value = 'source'
   void nextTick(() => bodyEditor.value?.focus())
 }
 
 function runFileCommand(command: string): void {
   switch (command) {
     case 'save': void saveDraft(); break
-    case 'import': void handleImport(); break
+    case 'import': void handleImport('files'); break
+    case 'import-folder': void handleImport('folder'); break
+    case 'import-clipboard': void openClipboardImport(); break
+    case 'cloud-audit': cloudAuditOpen.value = true; break
+    case 'model-settings': modelSettingsOpen.value = true; break
+    case 'auto-organization': autoOrganizationOpen.value = true; break
     case 'export': void handleExport(); break
     case 'backup': void handleBackup(); break
+    case 'backup-schedule': backupScheduleOpen.value = true; break
     case 'restore-backup': void handleRestoreBackup(); break
     case 'open-library': void handleOpenLibrary(); break
     case 'trash': void trashCurrent(); break
@@ -1005,12 +1244,13 @@ function applySavedEntry(
     target.category = entry.category ?? ''
     target.tagsText = entry.tags.join('，')
     target.private = entry.private
+    target.privacyLevel = entry.privacy_level ?? (entry.private ? 'local_only' : 'normal')
     target.nature = entry.memory?.nature ?? ''
     target.locked = entry.memory?.locked ?? false
     target.sources = entry.memory?.sources ?? []
     baseline.value = snapshotDraft(target)
   } else {
-    if (entry.private) {
+    if (entry.memory && entry.private) {
       target.private = true
       savedSnapshot.private = true
     }
@@ -1113,13 +1353,13 @@ async function saveDraft(): Promise<void> {
   }
 }
 
-function showMemoryHistory(entry: { id: string | null; version: number | null }): void {
+function showEntryHistory(entry: { id: string | null; version: number | null; kind: EntryKind }): void {
   if (entry.id && entry.version !== null) {
-    historyTarget.value = { id: entry.id, version: entry.version }
+    historyTarget.value = { id: entry.id, version: entry.version, kind: entry.kind }
   }
 }
 
-async function applyRestoredMemory(entry: Entry): Promise<void> {
+async function applyRestoredRevision(entry: Entry): Promise<void> {
   historyTarget.value = null
   if (draft.value?.id === entry.id) {
     draft.value = draftFromEntry(entry)
@@ -1254,7 +1494,7 @@ function openSummaryWorkspace(): void {
   questionsOpen.value = false
   timelineOpen.value = false
   memoryCandidateTarget.value = null
-  summaryTarget.value = { entryId: current.id, version: current.version }
+  summaryTarget.value = { entryId: current.id, version: current.version, privacyLevel: current.privacyLevel }
 }
 
 function openMemoryCandidateWorkspace(): void {
@@ -1269,7 +1509,7 @@ function openMemoryCandidateWorkspace(): void {
   questionsOpen.value = false
   timelineOpen.value = false
   summaryTarget.value = null
-  memoryCandidateTarget.value = { entryId: current.id, version: current.version }
+  memoryCandidateTarget.value = { entryId: current.id, version: current.version, privacyLevel: current.privacyLevel }
 }
 
 function summaryDraftTitle(result: SummaryResult): string {
@@ -1465,10 +1705,11 @@ function openImportDialog(results: ImportOutcome[]): void {
     document.activeElement instanceof HTMLElement ? document.activeElement : null
   importResults.value = results
   importDialogOpen.value = true
-  void nextTick(() => importCloseRef.value?.focus())
+  void nextTick(() => (importBusy.value ? importDialogRef.value : importCloseRef.value)?.focus())
 }
 
 function closeImportDialog(): void {
+  if (importBusy.value) return
   importDialogOpen.value = false
   importResults.value = null
   void nextTick(() => {
@@ -1508,6 +1749,7 @@ function trapDialogFocus(event: KeyboardEvent): void {
 }
 
 function handleWindowKeydown(event: KeyboardEvent): void {
+  if (preparingRecovery.value) return
   if (event.defaultPrevented || event.isComposing || document.querySelector('dialog[open]')) {
     return
   }
@@ -1556,27 +1798,36 @@ function handleWindowKeydown(event: KeyboardEvent): void {
   }
 }
 
-async function handleImport(): Promise<void> {
+async function handleImport(mode: ImportMode): Promise<void> {
   if (!isReady.value || importBusy.value) {
     return
   }
 
   importBusy.value = true
-  setFeedback('正在选择要导入的文本文件…')
+  importProgress.value = null
+  setFeedback(mode === 'retry' ? '正在重试失败项目…' : '正在选择要导入的资料…')
   try {
-    const results = await importEntries()
+    const results = await importEntries(mode, (progress) => {
+      if (progress.completed === 0) {
+        if (!importDialogOpen.value) openImportDialog([])
+        else importResults.value = []
+      }
+      importProgress.value = progress
+      if (progress.result) importResults.value?.push(progress.result)
+    })
     if (results === null) {
       setFeedback('已取消导入。')
       return
     }
     if (results.length === 0) {
-      setFeedback('没有文件被导入。')
+      setFeedback('没有找到可导入的文件。')
       return
     }
 
     restoredImportIds.value = []
     await refreshLists()
-    openImportDialog(results)
+    if (importDialogOpen.value) importResults.value = results
+    else openImportDialog(results)
     const failed = results.filter((result) => result.status === 'failed').length
     if (failed > 0) {
       setFeedback(`导入完成：${results.length} 个文件，${failed} 个失败。`, 'error')
@@ -1584,9 +1835,48 @@ async function handleImport(): Promise<void> {
       setFeedback(`导入完成：共处理 ${results.length} 个文件。`, 'success')
     }
   } catch (error) {
-    setFeedback(`导入未完成：${describeError(error)}`, 'error')
+    setFeedback(isWorkspaceError(error, 'IMPORT_FOLDER_TOO_LARGE')
+      ? '此文件夹含有超过 5,000 个可导入文件，请分目录导入。'
+      : `导入未完成：${describeError(error)}`, 'error')
   } finally {
     importBusy.value = false
+    importProgress.value = null
+    if (importDialogOpen.value) void nextTick(() => importCloseRef.value?.focus())
+  }
+}
+
+async function openClipboardImport(): Promise<void> {
+  if (!isReady.value || libraryWriteBusy.value || fileTransferBusy.value) return
+  if (!(await confirmDiscardIfNeeded('导入剪贴板'))) return
+  clipboardTitle.value = ''
+  clipboardBody.value = ''
+  clipboardError.value = ''
+  clipboardDialog.value?.showModal()
+}
+
+async function saveClipboardImport(): Promise<void> {
+  if (clipboardBusy.value || !clipboardBody.value.trim() || !isReady.value) return
+  clipboardBusy.value = true
+  clipboardError.value = ''
+  try {
+    const firstLine = clipboardBody.value.split(/\r?\n/).find((line) => line.trim())?.trim()
+    const title = clipboardTitle.value.trim() || Array.from(firstLine || '剪贴板资料').slice(0, 300).join('')
+    const entry = await createEntry({
+      kind: 'note', title, body: clipboardBody.value, event_date: null, category: '收集箱', tags: [], private: false,
+    })
+    clipboardDialog.value?.close()
+    clipboardBody.value = ''
+    clipboardTitle.value = ''
+    view.value = 'active'
+    kindFilter.value = 'all'
+    navigationOpen.value = false
+    await openActiveEntry(entry.id)
+    await refreshLists()
+    setFeedback('已导入剪贴板资料。', 'success')
+  } catch (error) {
+    clipboardError.value = `导入剪贴板失败：${describeError(error)}`
+  } finally {
+    clipboardBusy.value = false
   }
 }
 
@@ -1707,9 +1997,6 @@ async function handleExport(): Promise<void> {
 }
 
 async function loadLibraryPath(): Promise<void> {
-  if (!isReady.value) {
-    return
-  }
   const request = ++libraryPathRequest
   try {
     const path = await workspaceLibraryPath()
@@ -1735,6 +2022,10 @@ function resetLibraryState(): void {
   listError.value = ''
   activeEntries.value = []
   trashedEntries.value = []
+  organization.value = { categories: [], entries: {} }
+  organizationView.value = 'active'
+  categoryFilter.value = ''
+  organizationOpen.value = false
   clearEditor()
   view.value = 'active'
   kindFilter.value = 'all'
@@ -1747,7 +2038,12 @@ function resetLibraryState(): void {
   historyTarget.value = null
   relationshipTarget.value = null
   timelineOpen.value = false
+  journalCalendarOpen.value = false
   questionsOpen.value = false
+  cloudAuditOpen.value = false
+  modelSettingsOpen.value = false
+  autoOrganizationOpen.value = false
+  backupScheduleOpen.value = false
   summaryTarget.value = null
   memoryCandidateTarget.value = null
   importDialogOpen.value = false
@@ -1777,6 +2073,18 @@ async function switchLibrary(restored: boolean): Promise<void> {
       setFeedback('当前资料库已打开。')
       return
     }
+    const previousRecoveryLibrary = recoveryLibrary
+    clearTimeout(recoveryTimer)
+    recoveryTimer = undefined
+    recoveryWrite += 1
+    recoveryLibrary = null
+    draftRecoveryState.value = ''
+    if (previousRecoveryLibrary && recoveryMayExist) {
+      void draftStorage.write(previousRecoveryLibrary, undefined).catch(() => {
+        setFeedback('上一个资料库的本机草稿未能清除。', 'error')
+      })
+    }
+    recoveryMayExist = false
     libraryPathRequest += 1
     libraryPath.value = result.path
     libraryPathError.value = false
@@ -1900,9 +2208,15 @@ watch(status, (next) => {
       return
     }
     void loadInitialLibrary()
-    void loadLibraryPath()
+  } else if (next !== 'starting' && preparingRecovery.value) {
+    void prepareDraftRecovery()
   }
 })
+
+watch([
+  () => draft.value && draft.value.kind !== 'memory' ? snapshotDraft(draft.value) : null,
+  isDirty, hasConflict,
+], scheduleDraftRecovery)
 
 watch(editorDocumentKey, () => {
   editorMode.value = 'source'
@@ -1916,13 +2230,16 @@ watch(editorDocumentKey, () => {
 
 onMounted(() => {
   window.addEventListener('keydown', handleWindowKeydown)
+  document.addEventListener('visibilitychange', flushDraftWhenHidden)
   compactQuery.addEventListener('change', updateCompactMode)
   void pollStatus()
 })
 
 onBeforeUnmount(() => {
+  flushDraftRecovery()
   disposed = true
   window.removeEventListener('keydown', handleWindowKeydown)
+  document.removeEventListener('visibilitychange', flushDraftWhenHidden)
   compactQuery.removeEventListener('change', updateCompactMode)
   if (timer !== undefined) {
     clearTimeout(timer)
@@ -1933,7 +2250,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app-shell">
-    <header class="commandbar" aria-label="工作区命令" :inert="libraryActionBusy || backupBusy">
+    <header class="commandbar" aria-label="工作区命令" :inert="libraryActionBusy || backupBusy || preparingRecovery || importDialogOpen">
       <button
         ref="navigationButton"
         type="button"
@@ -1951,7 +2268,7 @@ onBeforeUnmount(() => {
       <WorkspaceMenu label="新建" :items="newEntryCommands" @select="runNewCommand" />
     </header>
 
-    <div class="workspace" :inert="libraryActionBusy || backupBusy">
+    <div class="workspace" :inert="libraryActionBusy || backupBusy || preparingRecovery || importDialogOpen">
       <button
         v-if="compact && navigationOpen"
         class="navigation-scrim"
@@ -1992,6 +2309,9 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="view === 'active'" class="library-entities">
+          <button type="button" class="command-button" :aria-current="homeOpen ? 'page' : undefined" @click="openHome">首页</button>
+          <button type="button" class="command-button" :disabled="!isReady || listLoading || !!listError" @click="journalCalendarOpen = true">日历</button>
+          <button type="button" class="command-button" :disabled="!isReady || listLoading || !!listError || libraryWriteBusy" @click="openOrganization">整理</button>
           <button type="button" class="command-button" :disabled="!isReady" @click="relationshipTarget = { entry: null }">实体</button>
           <button type="button" class="command-button" :disabled="!isReady" @click="openTimelineWorkspace">时间线</button>
           <button
@@ -2044,6 +2364,18 @@ onBeforeUnmount(() => {
           >
             {{ filter.label }}
           </button>
+        </div>
+
+        <div v-if="view === 'active'" class="library-organization">
+          <select v-model="organizationView" aria-label="整理状态">
+            <option value="active">未归档</option>
+            <option value="favorite">收藏</option>
+            <option value="archived">已归档</option>
+          </select>
+          <select v-model="categoryFilter" aria-label="资料分类">
+            <option value="">全部分类</option>
+            <option v-for="name in organization.categories" :key="name" :value="name">{{ name }}</option>
+          </select>
         </div>
 
         <div class="library-rows" :aria-busy="showingSearch ? searchBusy : listLoading">
@@ -2136,7 +2468,18 @@ onBeforeUnmount(() => {
       </aside>
 
       <main class="reading-area" :inert="compact && navigationOpen">
-        <div v-if="entryLoading" class="pane-message" role="status" aria-busy="true">
+        <WorkspaceHome
+          v-if="homeOpen"
+          :entries="recentEntries"
+          :ready="isReady"
+          :loading="listLoading"
+          :error="listError"
+          @open-entry="selectEntry"
+          @new-journal="requestNewEntry('journal')"
+          @new-note="requestNewEntry('note')"
+          @retry="refreshLists"
+        />
+        <div v-else-if="entryLoading" class="pane-message" role="status" aria-busy="true">
           正在打开条目…
         </div>
         <div v-else-if="editorError" class="pane-message" role="alert">
@@ -2150,6 +2493,7 @@ onBeforeUnmount(() => {
           <div class="document-toolbar" aria-label="条目命令">
             <div class="document-modes" role="group" aria-label="正文显示方式">
               <button type="button" :aria-pressed="editorMode === 'source'" @click="editorMode = 'source'">编辑</button>
+              <button v-if="draft.kind !== 'memory'" type="button" :aria-pressed="editorMode === 'rich'" @click="editorMode = 'rich'">富文本</button>
               <button type="button" :aria-pressed="editorMode === 'preview'" @click="editorMode = 'preview'">预览</button>
             </div>
             <div class="document-actions">
@@ -2159,7 +2503,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="command-button"
                 :disabled="summaryUnavailableReason !== ''"
-                :title="summaryUnavailableReason || '在当前已保存版本上使用摘要（默认 DeepSeek，可切换本地演练）'"
+                :title="summaryUnavailableReason || '在当前已保存版本上使用摘要，可切换本地演练'"
                 :aria-label="summaryUnavailableReason ? `摘要不可用：${summaryUnavailableReason}` : '摘要'"
                 @click="openSummaryWorkspace"
               >
@@ -2170,13 +2514,13 @@ onBeforeUnmount(() => {
                 type="button"
                 class="command-button"
                 :disabled="memoryCandidateUnavailableReason !== ''"
-                :title="memoryCandidateUnavailableReason || '从当前已保存的原文中选段生成记忆候选（使用 DeepSeek）'"
+                :title="memoryCandidateUnavailableReason || '从当前已保存的原文中选段生成记忆候选'"
                 :aria-label="memoryCandidateUnavailableReason ? `记忆候选不可用：${memoryCandidateUnavailableReason}` : '记忆候选'"
                 @click="openMemoryCandidateWorkspace"
               >
                 记忆候选
               </button>
-              <button v-if="draft.kind === 'memory' && draft.id" type="button" class="command-button" @click="showMemoryHistory(draft)">历史</button>
+              <button v-if="draft.id" type="button" class="command-button" :disabled="!isReady || saving || memoryBusy" @click="showEntryHistory(draft)">历史</button>
               <button
                 ref="propertiesButton"
                 type="button"
@@ -2228,16 +2572,23 @@ onBeforeUnmount(() => {
                 <input id="entry-event-date" ref="dateInput" v-model="draft.eventDate" type="date" />
               </div>
               <div class="property-field">
-                <label for="entry-category">分类</label>
+                <label for="entry-category">主分类</label>
                 <input id="entry-category" v-model="draft.category" type="text" maxlength="100" autocomplete="off" />
               </div>
               <div class="property-field">
                 <label for="entry-tags">标签</label>
                 <input id="entry-tags" v-model="draft.tagsText" type="text" autocomplete="off" placeholder="用逗号分隔" />
               </div>
-              <label class="private-field" for="entry-private">
-                <input id="entry-private" v-model="draft.private" type="checkbox" :disabled="draft.kind === 'memory' && baseline?.private" />私密
+              <label v-if="draft.kind === 'memory'" class="private-field" for="entry-private">
+                <input id="entry-private" v-model="draft.private" type="checkbox" :disabled="draft.kind === 'memory' && baseline?.private" />
+                {{ privacyLabels[draft.privacyLevel === 'normal' ? 'local_only' : draft.privacyLevel] }}
               </label>
+              <div v-else class="property-field">
+                <label for="entry-privacy-level">隐私等级</label>
+                <select id="entry-privacy-level" v-model="draft.privacyLevel" @change="draft.private = draft.privacyLevel !== 'normal'">
+                  <option v-for="(label, level) in privacyLabels" :key="level" :value="level">{{ label }}</option>
+                </select>
+              </div>
               <template v-if="draft.kind === 'memory'">
                 <div class="property-field memory-nature-field">
                   <label for="memory-nature">信息性质</label>
@@ -2275,7 +2626,7 @@ onBeforeUnmount(() => {
                   </button>
                   <span v-else-if="draft.createdAt">{{ formatLocalDate(draft.createdAt) }}</span>
                   <span v-if="draft.private" class="document-private">
-                    <span class="symbol" aria-hidden="true">&#xE72E;</span>私密
+                    <span class="symbol" aria-hidden="true">&#xE72E;</span>{{ privacyLabels[draft.privacyLevel === 'normal' ? 'local_only' : draft.privacyLevel] }}
                   </span>
                 </div>
                 <MemorySources
@@ -2293,6 +2644,15 @@ onBeforeUnmount(() => {
                   v-model="draft.body"
                   :mode="editorMode"
                 />
+                <EntryAttachments
+                  v-if="draft.id && draft.kind !== 'memory'"
+                  :key="draft.id"
+                  ref="entryAttachments"
+                  :entry-id="draft.id"
+                  :ready="isReady"
+                  @busy="attachmentBusy = $event"
+                  @confirm-remove="removeEntryAttachment"
+                />
               </form>
             </div>
           </div>
@@ -2302,10 +2662,8 @@ onBeforeUnmount(() => {
           <div class="document-toolbar">
             <span class="trash-context">废纸篓 · 只读</span>
             <div class="document-actions">
-              <template v-if="trashedEntry.kind === 'memory'">
-                <button type="button" class="command-button" @click="showMemoryHistory(trashedEntry)">历史</button>
-                <button type="button" class="command-button" :disabled="!canRestoreSelected || memoryBusy" @click="forgetSelectedMemory(trashedEntry)">遗忘…</button>
-              </template>
+              <button type="button" class="command-button" :disabled="!isReady" @click="showEntryHistory(trashedEntry)">历史</button>
+              <button v-if="trashedEntry.kind === 'memory'" type="button" class="command-button" :disabled="!canRestoreSelected || memoryBusy" @click="forgetSelectedMemory(trashedEntry)">遗忘…</button>
               <button type="button" class="button button--primary" :disabled="!canRestoreSelected || memoryBusy" @click="restoreSelectedTrash">
                 恢复此条目
               </button>
@@ -2329,6 +2687,14 @@ onBeforeUnmount(() => {
                 </template>
               </dl>
               <pre class="trash-body">{{ trashedEntry.body }}</pre>
+              <EntryAttachments
+                v-if="trashedEntry.kind !== 'memory'"
+                :key="trashedEntry.id"
+                :entry-id="trashedEntry.id"
+                :ready="isReady"
+                read-only
+                @busy="attachmentBusy = $event"
+              />
             </article>
           </div>
         </template>
@@ -2351,13 +2717,14 @@ onBeforeUnmount(() => {
       </main>
     </div>
 
-    <MemoryHistory
+    <EntryHistory
       v-if="historyTarget"
       :entry-id="historyTarget.id"
+      :entry-kind="historyTarget.kind"
       :expected-version="historyTarget.version"
       :can-restore="view === 'active' && !isDirty && !saving && !hasConflict && isReady"
       @close="historyTarget = null"
-      @restored="applyRestoredMemory"
+      @restored="applyRestoredRevision"
     />
 
     <RelationshipsWorkspace
@@ -2374,16 +2741,42 @@ onBeforeUnmount(() => {
       @open-entry="openTimelineEntry"
     />
 
+    <JournalCalendar
+      v-if="journalCalendarOpen"
+      :today="localToday()"
+      :entries="activeEntries"
+      @close="journalCalendarOpen = false"
+      @open-entry="openCalendarJournal"
+      @write-journal="writeCalendarJournal"
+    />
+
+    <OrganizationWorkspace
+      v-if="organizationOpen"
+      :entries="activeEntries"
+      :organization="organization"
+      :initial-id="draft?.kind === 'memory' ? null : selectedId"
+      @close="organizationOpen = false"
+      @changed="applyOrganization"
+      @busy="organizationBusy = $event"
+    />
+
     <QuestionsWorkspace
       v-if="questionsOpen"
       @close="questionsOpen = false"
       @open-source="openQuestionSource"
     />
 
+    <CloudAudit v-if="cloudAuditOpen" @close="cloudAuditOpen = false" />
+    <ModelSettings v-if="modelSettingsOpen" @close="modelSettingsOpen = false" />
+    <AutomaticOrganization v-if="autoOrganizationOpen" @close="autoOrganizationOpen = false"
+      @open-source="(source) => { autoOrganizationOpen = false; void openQuestionSource(source) }" />
+    <BackupSchedule v-if="backupScheduleOpen" @close="backupScheduleOpen = false" />
+
     <SummaryWorkspace
       v-if="summaryTarget"
       :entry-id="summaryTarget.entryId"
       :version="summaryTarget.version"
+      :privacy-level="summaryTarget.privacyLevel"
       @close="summaryTarget = null"
       @use-draft="useSummaryAsDraft"
     />
@@ -2392,6 +2785,7 @@ onBeforeUnmount(() => {
       v-if="memoryCandidateTarget"
       :entry-id="memoryCandidateTarget.entryId"
       :version="memoryCandidateTarget.version"
+      :privacy-level="memoryCandidateTarget.privacyLevel"
       @close="memoryCandidateTarget = null"
       @use-draft="useMemoryCandidateAsDraft"
     />
@@ -2449,6 +2843,25 @@ onBeforeUnmount(() => {
       </form>
     </dialog>
 
+    <dialog ref="clipboardDialog" class="confirmation-dialog clipboard-dialog" aria-labelledby="clipboard-title" @cancel="clipboardBusy && $event.preventDefault()">
+      <form @submit.prevent="saveClipboardImport">
+        <header class="dialog__header">
+          <h2 id="clipboard-title">导入剪贴板</h2>
+          <button type="button" class="button" :disabled="clipboardBusy" @click="clipboardDialog?.close()">取消</button>
+        </header>
+        <div class="dialog__body clipboard-fields">
+          <label for="clipboard-entry-title">标题（可选）</label>
+          <input id="clipboard-entry-title" v-model="clipboardTitle" type="text" maxlength="300" :disabled="clipboardBusy" />
+          <label for="clipboard-entry-body">正文</label>
+          <textarea id="clipboard-entry-body" v-model="clipboardBody" rows="8" maxlength="5000000" placeholder="在这里粘贴剪贴板文本" :disabled="clipboardBusy"></textarea>
+          <p v-if="clipboardError" role="alert">{{ clipboardError }}</p>
+        </div>
+        <footer class="confirmation-dialog__actions">
+          <button type="submit" class="button button--primary" :disabled="clipboardBusy || !clipboardBody.trim() || !isReady">导入为笔记</button>
+        </footer>
+      </form>
+    </dialog>
+
     <div
       v-if="importDialogOpen && importResults"
       class="dialog-backdrop"
@@ -2470,6 +2883,7 @@ onBeforeUnmount(() => {
             ref="importCloseRef"
             type="button"
             class="button button--small"
+            :disabled="importBusy"
             @click="closeImportDialog"
           >
             关闭
@@ -2477,7 +2891,12 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="dialog__body">
-          <p v-if="importDialogResults.length === 0">没有文件被导入。</p>
+          <template v-if="importProgress && importProgress.total">
+            <progress :value="importProgress.completed" :max="importProgress.total" aria-label="导入进度"></progress>
+            <p role="status">已处理 {{ importProgress.completed }} / {{ importProgress.total }} 个文件</p>
+          </template>
+          <button v-if="!importBusy && importDialogResults.some((item) => item.status === 'failed')" type="button" class="button" @click="handleImport('retry')">重试失败项目</button>
+          <p v-if="!importBusy && importDialogResults.length === 0">没有文件被导入。</p>
           <ul v-else class="import-list">
             <li
               v-for="(result, index) in importDialogResults"
@@ -2505,7 +2924,7 @@ onBeforeUnmount(() => {
                   "
                   type="button"
                   class="button button--small"
-                  :disabled="!result.id || !isReady"
+                  :disabled="!result.id || !isReady || importBusy"
                   @click="handleOpenImportedEntry(result)"
                 >
                   打开
@@ -2517,6 +2936,7 @@ onBeforeUnmount(() => {
                   :disabled="
                     !result.id ||
                     !isReady ||
+                    importBusy ||
                     restoringImportId === result.id ||
                     isImportRestored(result)
                   "

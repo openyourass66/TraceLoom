@@ -64,7 +64,7 @@ def verify(command, root):
 
         assert call(port, "POST", "/timeline", {}, expect=401, authorized=False)
         with closing(sqlite3.connect(database)) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone() == (4,)
+            assert connection.execute("PRAGMA user_version").fetchone() == (11,)
         assert not list((data / "backups").glob("pre-v5-*"))
 
         tied = sorted([same_a["id"], same_b["id"]])
@@ -250,7 +250,7 @@ def verify(command, root):
         persisted = call(port, "POST", "/timeline", {"limit": 50})
         assert persisted["results"][0]["id"] == event_note["id"]
         assert memory["id"] not in [row["id"] for row in persisted["results"]]
-    print("PASS v4 library reopens without migration and keeps the timeline stable", flush=True)
+    print("PASS the current library reopens without migration and keeps the timeline stable", flush=True)
 
 
 if __name__ == "__main__":

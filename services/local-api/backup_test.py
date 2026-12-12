@@ -114,7 +114,7 @@ def verify(command: list[str], root: Path) -> None:
             files = {name: archive.read(name) for name in archive.namelist()}
         manifest = json.loads(files["manifest.json"])
         assert manifest["format"] == "zhiji-backup" and manifest["format_version"] == 1
-        assert manifest["data_version"] == 4
+        assert manifest["data_version"] == 11
         assert set(files) == {"manifest.json", *(member["path"] for member in manifest["files"])}
         assert files[object_name] == source_bytes
         for member in manifest["files"]:

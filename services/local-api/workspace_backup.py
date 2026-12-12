@@ -34,9 +34,11 @@ from entries import (
     utc_now,
     write_transaction,
 )
+from markdown_projection import drain_markdown
 from search import rebuild_search_index
 from workspace_files import (
     MAX_IMPORT_BYTES,
+    MAX_ORIGINAL_BYTES,
     MAX_PATH_LENGTH,
     SHA256_PATTERN,
     _ExportFailure,
@@ -67,6 +69,18 @@ BUSINESS_TABLES = frozenset(
         "memory_source_history",
         "entities",
         "relations",
+        "entry_revisions",
+        "entry_attachments",
+        "categories",
+        "entry_categories",
+        "entry_organization",
+        "cloud_audit",
+        "cloud_audit_sources",
+        "entry_private_mode",
+        "revision_private_mode",
+        "automatic_consent",
+        "automatic_results",
+        "markdown_pending",
     }
 )
 
@@ -255,6 +269,9 @@ def _has_private_content(workspace: Workspace) -> bool:
         row = connection.execute(
             "SELECT "
             "(SELECT COUNT(*) FROM entries WHERE is_private = 1) + "
+            "(SELECT COUNT(*) FROM entry_revisions WHERE is_private = 1) + "
+            "(SELECT COUNT(*) FROM cloud_audit WHERE is_private = 1) + "
+            "(SELECT COUNT(*) FROM automatic_results WHERE is_private = 1) + "
             "(SELECT COUNT(*) FROM entities WHERE is_private = 1) + "
             "(SELECT COUNT(*) FROM relations WHERE is_private = 1)"
         ).fetchone()
@@ -275,6 +292,8 @@ def _snapshot_database(
         version_row = target.execute("PRAGMA user_version").fetchone()
         if version_row is None or int(version_row[0]) != DATA_VERSION:
             raise sqlite3.DatabaseError("unexpected data version")
+        target.execute("DELETE FROM automatic_consent")
+        target.execute("DELETE FROM markdown_pending")
         check = target.execute("PRAGMA integrity_check").fetchone()
         if check is None or check[0] != "ok":
             raise sqlite3.DatabaseError("integrity check failed")
@@ -283,10 +302,7 @@ def _snapshot_database(
         entries = int(
             target.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
         )
-        rows = target.execute(
-            "SELECT sha256, byte_size, relative_path FROM entry_originals "
-            "ORDER BY sha256"
-        ).fetchall()
+        rows = _original_inventory(target, DATA_VERSION)
         originals = [
             (str(row["sha256"]), int(row["byte_size"]), str(row["relative_path"]))
             for row in rows
@@ -296,6 +312,13 @@ def _snapshot_database(
         if target is not None:
             target.close()
         source.close()
+
+
+def _original_inventory(connection: sqlite3.Connection, version: int) -> list[sqlite3.Row]:
+    statement = "SELECT sha256, byte_size, relative_path FROM entry_originals"
+    if version >= 6:
+        statement += " UNION SELECT sha256, byte_size, relative_path FROM entry_attachments"
+    return connection.execute(statement + " ORDER BY sha256").fetchall()
 
 
 def _verify_original_source(
@@ -308,7 +331,7 @@ def _verify_original_source(
     if (
         SHA256_PATTERN.fullmatch(sha256) is None
         or relative_path != _original_relative_path(sha256)
-        or not 0 <= byte_size <= MAX_IMPORT_BYTES
+        or not 0 <= byte_size <= MAX_ORIGINAL_BYTES
     ):
         _backup_original_unavailable()
     try:
@@ -358,7 +381,7 @@ def _create_backup_archive(
             archive.write(snapshot_path, DATABASE_FILENAME)
             for sha256, byte_size, relative_path in originals:
                 archive_path = _original_relative_path(sha256)
-                if relative_path != archive_path:
+                if relative_path != archive_path or archive_path in archive.NameToInfo:
                     _backup_original_unavailable()
                 source_path = workspace.originals_dir / sha256[:2] / sha256
                 _verify_original_source(
@@ -439,7 +462,7 @@ def _read_archive_entry(
     return data
 
 
-def _parse_manifest(raw_data: bytes) -> dict[str, tuple[int, str]]:
+def _parse_manifest(raw_data: bytes) -> tuple[int, dict[str, tuple[int, str]]]:
     try:
         text = raw_data.decode("utf-8")
         manifest = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
@@ -463,7 +486,7 @@ def _parse_manifest(raw_data: bytes) -> dict[str, tuple[int, str]]:
     data_version = manifest["data_version"]
     if isinstance(data_version, bool) or not isinstance(data_version, int):
         _restore_invalid()
-    if data_version != DATA_VERSION:
+    if not 4 <= data_version <= DATA_VERSION:
         _restore_unsupported_version()
 
     created_at = manifest["created_at"]
@@ -502,18 +525,18 @@ def _parse_manifest(raw_data: bytes) -> dict[str, tuple[int, str]]:
             prefix, path_sha = match.groups()
             if path_sha != sha256 or prefix != path_sha[:2]:
                 _restore_invalid()
-            if size > MAX_IMPORT_BYTES:
+            if size > (MAX_ORIGINAL_BYTES if data_version >= 6 else MAX_IMPORT_BYTES):
                 _restore_invalid()
         specs[path] = (size, sha256)
 
     if not database_seen:
         _restore_invalid()
-    return specs
+    return data_version, specs
 
 
 def _inspect_archive(
     archive: zipfile.ZipFile,
-) -> tuple[dict[str, tuple[int, str]], dict[str, zipfile.ZipInfo]]:
+) -> tuple[int, dict[str, tuple[int, str]], dict[str, zipfile.ZipInfo]]:
     infos = archive.infolist()
     if not infos or len(infos) > MAX_RESTORE_FILES + 1:
         _restore_invalid()
@@ -535,7 +558,7 @@ def _inspect_archive(
     if manifest_info is None:
         _restore_invalid()
 
-    specs = _parse_manifest(
+    data_version, specs = _parse_manifest(
         _read_archive_entry(archive, manifest_info, MAX_MANIFEST_BYTES)
     )
 
@@ -545,7 +568,7 @@ def _inspect_archive(
     for path, (size, _sha256) in specs.items():
         if by_name[path].file_size != size:
             _restore_invalid()
-    return specs, by_name
+    return data_version, specs, by_name
 
 
 def _check_restore_capacity(parent: Path, specs: dict[str, tuple[int, str]]) -> None:
@@ -646,8 +669,25 @@ def _reference_schema() -> set[tuple[str, str, str, str | None]]:
 def _validate_restored_database(
     database_path: Path,
     specs: dict[str, tuple[int, str]],
+    data_version: int,
 ) -> tuple[int, int]:
     reference_schema = _reference_schema()
+    if data_version == 4:
+        reference_schema = {row for row in reference_schema if row[2] != "entry_revisions"}
+    if data_version < 6:
+        reference_schema = {row for row in reference_schema if row[2] != "entry_attachments"}
+    if data_version < 7:
+        reference_schema = {row for row in reference_schema if row[2] not in {"categories", "entry_categories", "entry_organization"}}
+    if data_version < 8:
+        reference_schema = {row for row in reference_schema if row[2] not in {"cloud_audit", "cloud_audit_sources"} and row[1] != "entry_cloud_audit_privacy"}
+    if data_version < 9:
+        reference_schema = {row for row in reference_schema if row[2] not in {"entry_private_mode", "revision_private_mode"}}
+    if data_version < 10:
+        reference_schema = {row for row in reference_schema if row[2] not in {"automatic_consent", "automatic_results"}
+                            and row[1] != "entry_automatic_results_privacy"}
+    if data_version < 11:
+        reference_schema = {row for row in reference_schema if row[2] != "markdown_pending"
+                            and row[1] not in {"markdown_entry_insert", "markdown_entry_update", "markdown_entry_delete"}}
     expected_originals = {
         path: (size, sha256)
         for path, (size, sha256) in specs.items()
@@ -669,8 +709,8 @@ def _validate_restored_database(
             _restore_invalid()
         if version <= 0:
             _restore_invalid()
-        if version != DATA_VERSION:
-            _restore_unsupported_version()
+        if version != data_version:
+            _restore_invalid()
 
         rows = connection.execute(
             "SELECT type, name, tbl_name, sql FROM sqlite_master"
@@ -704,9 +744,7 @@ def _validate_restored_database(
         if broken_endpoint is not None:
             _restore_invalid()
 
-        original_rows = connection.execute(
-            "SELECT sha256, byte_size, relative_path FROM entry_originals"
-        ).fetchall()
+        original_rows = _original_inventory(connection, data_version)
         if len(original_rows) != len(expected_originals):
             _restore_invalid()
         for row in original_rows:
@@ -739,7 +777,7 @@ def _validate_restored_database(
             connection.close()
 
 
-def _rebuild_restored_index(staging: Path, database_path: Path) -> None:
+def _rebuild_restored_index(staging: Path, database_path: Path, data_version: int) -> None:
     restored = Workspace(
         data_dir=staging,
         database_path=database_path,
@@ -749,6 +787,10 @@ def _rebuild_restored_index(staging: Path, database_path: Path) -> None:
     )
     try:
         with write_transaction(restored) as connection:
+            if data_version >= 10:
+                connection.execute("DELETE FROM automatic_consent")
+            if data_version >= 11:
+                connection.execute("DELETE FROM markdown_pending")
             # Remove known derived objects (including orphan FTS shadow tables)
             # before the canonical rebuild creates a clean projection.
             for table in DERIVED_TABLE_NAMES:
@@ -792,62 +834,67 @@ def _publish_restored_directory(staging: Path, parent: Path) -> Path:
     _restore_failed()
 
 
+def write_full_backup(workspace: Workspace, output_path: Path, *, include_private: bool) -> dict[str, Any]:
+    try:
+        with workspace.lock:
+            try:
+                private = _has_private_content(workspace)
+            except sqlite3.Error:
+                _backup_failed()
+            if private and not include_private:
+                _private_confirmation_required()
+
+            try:
+                staging = tempfile.TemporaryDirectory(
+                    prefix=".zhiji-backup-",
+                    dir=str(output_path.parent),
+                )
+            except OSError:
+                _backup_failed()
+            with staging as temporary:
+                temporary_path = Path(temporary)
+                snapshot_path = temporary_path / DATABASE_FILENAME
+                archive_path = temporary_path / "backup.zip"
+                try:
+                    entries, originals = _snapshot_database(
+                        workspace, snapshot_path
+                    )
+                except (OSError, sqlite3.Error, TypeError, ValueError):
+                    _backup_failed()
+                originals_count = _create_backup_archive(
+                    workspace, snapshot_path, originals, archive_path
+                )
+                try:
+                    _flush_verify_and_publish(archive_path, output_path)
+                except _ExportFailure:
+                    _backup_failed()
+                except OSError:
+                    _backup_failed()
+    except HTTPException:
+        raise
+    except (
+        OSError,
+        sqlite3.Error,
+        TypeError,
+        ValueError,
+        zipfile.BadZipFile,
+    ):
+        _backup_failed()
+    return {
+        "path": str(output_path),
+        "entries": entries,
+        "originals": originals_count,
+    }
+
+
 def create_workspace_backup_router(workspace: Workspace) -> APIRouter:
     router = APIRouter()
 
     @router.post("/backups/create")
     def create_backup(payload: CreateBackupRequest) -> dict[str, Any]:
         output_path = _validate_create_path(workspace, payload.path)
-        try:
-            with workspace.lock:
-                try:
-                    private = _has_private_content(workspace)
-                except sqlite3.Error:
-                    _backup_failed()
-                if private and not payload.include_private:
-                    _private_confirmation_required()
-
-                try:
-                    staging = tempfile.TemporaryDirectory(
-                        prefix=".zhiji-backup-",
-                        dir=str(output_path.parent),
-                    )
-                except OSError:
-                    _backup_failed()
-                with staging as temporary:
-                    temporary_path = Path(temporary)
-                    snapshot_path = temporary_path / DATABASE_FILENAME
-                    archive_path = temporary_path / "backup.zip"
-                    try:
-                        entries, originals = _snapshot_database(
-                            workspace, snapshot_path
-                        )
-                    except (OSError, sqlite3.Error, TypeError, ValueError):
-                        _backup_failed()
-                    originals_count = _create_backup_archive(
-                        workspace, snapshot_path, originals, archive_path
-                    )
-                    try:
-                        _flush_verify_and_publish(archive_path, output_path)
-                    except _ExportFailure:
-                        _backup_failed()
-                    except OSError:
-                        _backup_failed()
-        except HTTPException:
-            raise
-        except (
-            OSError,
-            sqlite3.Error,
-            TypeError,
-            ValueError,
-            zipfile.BadZipFile,
-        ):
-            _backup_failed()
-        return {
-            "path": str(Path(payload.path)),
-            "entries": entries,
-            "originals": originals_count,
-        }
+        result = write_full_backup(workspace, output_path, include_private=payload.include_private)
+        return {**result, "path": str(Path(payload.path))}
 
     @router.post("/backups/restore")
     def restore_backup(payload: RestoreBackupRequest) -> dict[str, Any]:
@@ -863,7 +910,7 @@ def create_workspace_backup_router(workspace: Workspace) -> APIRouter:
                 _restore_invalid()
 
             with archive:
-                specs, infos = _inspect_archive(archive)
+                data_version, specs, infos = _inspect_archive(archive)
                 _check_restore_capacity(parent, specs)
                 try:
                     staging_path = Path(
@@ -879,9 +926,19 @@ def create_workspace_backup_router(workspace: Workspace) -> APIRouter:
                 )
 
             entries, originals = _validate_restored_database(
-                database_path, specs
+                database_path, specs, data_version
             )
-            _rebuild_restored_index(staging_path, database_path)
+            _rebuild_restored_index(staging_path, database_path, data_version)
+            try:
+                restored = open_workspace(staging_path)
+            except WorkspaceError:
+                _restore_failed()
+            cursor = drain_markdown(restored)
+            while cursor is not None:
+                cursor = drain_markdown(restored, after=cursor)
+            with read_connection(restored) as connection:
+                if connection.execute("SELECT 1 FROM markdown_pending LIMIT 1").fetchone():
+                    _restore_failed()
             published_path = _publish_restored_directory(staging_path, parent)
         except HTTPException:
             raise

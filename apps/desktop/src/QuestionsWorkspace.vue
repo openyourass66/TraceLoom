@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import ModelPicker from './ModelPicker.vue'
 import {
   questionGenerate,
   questionPreview,
+  questionCancel,
   summaryBudget,
   summaryStatus,
   workspaceErrorText,
@@ -28,6 +30,8 @@ const dialog = ref<HTMLDialogElement | null>(null)
 const questionInput = ref<HTMLTextAreaElement | null>(null)
 const question = ref('')
 const keywords = ref('')
+const includePrivate = ref(false)
+const profileId = ref('')
 const usage = ref<SummaryUsage | null>(null)
 const preview = ref<QuestionPreview | null>(null)
 const result = ref<QuestionResult | null>(null)
@@ -145,12 +149,13 @@ function describeQuestionError(
     SUMMARY_BUSY: '这次问答请求已提交，请刷新用量后重试。',
     SUMMARY_UNCERTAIN: '云端请求状态待核对，本次预留继续占用月度美元额度。',
     SUMMARY_USAGE_UNAVAILABLE: '无法读取美元额度账本，请稍后重试。',
-    SUMMARY_CLOUD_CONFIG_UNAVAILABLE: '无法从 CC Switch 读取可用的 DeepSeek 配置。请先在 CC Switch 中配置 DeepSeek，再重新查找资料。',
-    SUMMARY_CLOUD_CONFIG_CHANGED: 'CC Switch 中的 DeepSeek 配置已变更，请重新查找资料并确认。',
-    SUMMARY_CLOUD_AUTH: 'DeepSeek 鉴权失败，请检查 CC Switch 中的 DeepSeek 配置。',
-    SUMMARY_CLOUD_UNAVAILABLE: '暂时无法连接 DeepSeek，请稍后重新查找资料。',
-    SUMMARY_CLOUD_REJECTED: 'DeepSeek 拒绝了本次问答请求，请稍后重新查找资料。',
-    SUMMARY_CLOUD_NO_TEXT: 'DeepSeek 未返回有效回答；本次实报用量已结算，请重新查找资料。',
+    SUMMARY_CLOUD_CONFIG_UNAVAILABLE: '所选模型配置不可用。请检查模型设置或 CC Switch 后再重新查找资料。',
+    SUMMARY_CLOUD_CONFIG_CHANGED: '所选模型配置已变更，请重新查找资料并确认。',
+    SUMMARY_CLOUD_AUTH: '服务商鉴权失败，请检查模型配置与 API 密钥。',
+    SUMMARY_CLOUD_UNAVAILABLE: '暂时无法连接所选服务商，请稍后重新查找资料。',
+    SUMMARY_CLOUD_REJECTED: '服务商拒绝了本次问答请求，请稍后重新查找资料。',
+    CLOUD_AUDIT_UNAVAILABLE: '无法写入本机发送记录，请检查资料库后重试。',
+    SUMMARY_CLOUD_NO_TEXT: '服务商未返回有效回答；本次实报用量已结算，请重新查找资料。',
     SUMMARY_FAILED: '问答失败，请重新查找资料。',
   }
   const fallback: Record<'status' | 'preview' | 'budget' | 'generate', string> = {
@@ -209,7 +214,7 @@ async function findSources(): Promise<void> {
   previewError.value = ''
   generateError.value = ''
   budgetNotice.value = ''
-  preview.value = null
+  discardPreview()
   result.value = null
   selectedIds.value = []
 
@@ -217,8 +222,11 @@ async function findSources(): Promise<void> {
   const target = text
   previewLoading.value = true
   try {
-    const next = await questionPreview(target, keywordText)
-    if (ticket !== previewRequest) return
+    const next = await questionPreview(target, keywordText, includePrivate.value, profileId.value || undefined)
+    if (ticket !== previewRequest) {
+      if (next.preview_id) void questionCancel(next.preview_id).catch(() => undefined)
+      return
+    }
     if (next.usage?.mode && next.usage.mode !== 'deepseek') {
       previewError.value = '服务返回的额度模式不一致，请重试。'
       return
@@ -226,7 +234,7 @@ async function findSources(): Promise<void> {
     preview.value = next
     usage.value = next.usage
     if (next.usage) limitInput.value = formatUsdInput(next.usage.monthly_limit)
-    selectedIds.value = next.sources.map((source) => source.id)
+    selectedIds.value = next.sources.filter((source) => !source.private).map((source) => source.id)
     statusError.value = ''
   } catch (error) {
     if (ticket === previewRequest) {
@@ -303,7 +311,11 @@ function sourceFor(id: string): QuestionSource | undefined {
 function citationLabel(id: string): string {
   const source = sourceFor(id)
   if (!source) return '引用不可用'
-  return `[${id}] ${source.title || '未命名条目'}`
+  return `[${id}] ${source.title || '未命名条目'} · ${recordedDay(source)}`
+}
+
+function recordedDay(source: QuestionSource): string {
+  return new Date(source.recorded_at).toLocaleDateString('zh-CN')
 }
 
 function citationTitle(id: string): string {
@@ -326,12 +338,13 @@ function clearInputs(): void {
   generateRequest += 1
   question.value = ''
   keywords.value = ''
+  includePrivate.value = false
   questionError.value = ''
   previewError.value = ''
   generateError.value = ''
   previewLoading.value = false
   generating.value = false
-  preview.value = null
+  discardPreview()
   result.value = null
   selectedIds.value = []
 }
@@ -340,7 +353,13 @@ function closeDialog(): void {
   dialog.value?.close()
 }
 
-watch([question, keywords], () => {
+function discardPreview(): void {
+  const ticket = preview.value?.preview_id
+  preview.value = null
+  if (ticket) void questionCancel(ticket).catch(() => undefined)
+}
+
+watch([question, keywords, includePrivate, profileId], () => {
   questionError.value = ''
   if (
     !preview.value &&
@@ -354,7 +373,7 @@ watch([question, keywords], () => {
   previewRequest += 1
   generateRequest += 1
   previewLoading.value = false
-  preview.value = null
+  discardPreview()
   result.value = null
   selectedIds.value = []
   previewError.value = ''
@@ -368,6 +387,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  discardPreview()
   statusRequest += 1
   previewRequest += 1
   budgetRequest += 1
@@ -423,6 +443,8 @@ onBeforeUnmount(() => {
             />
           </label>
           <p class="questions-hint">{{ keywordLength }}/{{ KEYWORD_LIMIT }} · 关键词只影响本机候选资料。</p>
+          <label><input v-model="includePrivate" type="checkbox" :disabled="generating" /> 在本次问答中查找私人资料</label>
+          <ModelPicker v-model="profileId" task="question" :disabled="busy" />
           <p v-if="questionError" id="questions-question-error" class="questions-error-text" role="alert">
             {{ questionError }}
           </p>
@@ -443,7 +465,7 @@ onBeforeUnmount(() => {
 
         <section class="questions-budget" aria-labelledby="questions-budget-title">
           <h3 id="questions-budget-title">云端预算</h3>
-          <p class="questions-hint">与摘要共享同一个 DeepSeek 美元账本，每个自然月单独设定。</p>
+          <p class="questions-hint">与摘要共享同一个云端美元账本，每个自然月单独设定。</p>
 
           <p v-if="statusLoading" class="questions-status" role="status">正在读取美元额度状态…</p>
           <div v-else-if="statusError" class="questions-error" role="alert">
@@ -512,7 +534,7 @@ onBeforeUnmount(() => {
             <dl class="questions-facts">
               <div>
                 <dt>服务</dt>
-                <dd>{{ preview.provider || 'DeepSeek' }}</dd>
+                <dd>{{ preview.provider || '未配置' }}</dd>
               </div>
               <div>
                 <dt>模型</dt>
@@ -541,7 +563,7 @@ onBeforeUnmount(() => {
               暂时无法读取云端预算。仍可在本机查看候选原文，预算恢复后请重新查找资料再发送。
             </p>
             <p v-else-if="!preview.configured" class="questions-warning" role="note">
-              未检测到可用的 DeepSeek 配置。可继续在本机查看候选资料，但无法发送。
+              所选模型配置不可用。可继续在本机查看候选资料，但无法发送。
             </p>
             <p v-else-if="!preview.preview_id" class="questions-warning" role="note">
               本机候选尚未形成可发送预览，请调整问题后重新查找资料。
@@ -572,7 +594,8 @@ onBeforeUnmount(() => {
                     <span class="questions-source__body">
                       <span class="questions-source__title">
                         {{ source.title || '未命名条目' }}
-                        <span class="questions-source__version">v{{ source.version }}</span>
+                        <span v-if="source.private"> · 私人</span>
+                        <span class="questions-source__version">v{{ source.version }} · 记录于 {{ recordedDay(source) }}</span>
                       </span>
                       <span class="questions-source__excerpt">{{ source.excerpt || '（空片段）' }}</span>
                       <span class="questions-source__range">
@@ -640,7 +663,7 @@ onBeforeUnmount(() => {
       </div>
 
       <footer v-if="!result" class="questions-footer">
-        <p class="questions-hint">确认后才会把上面的问题与勾选片段发送给 DeepSeek。</p>
+        <p class="questions-hint">确认后才会把上面的问题与勾选片段发送给所示服务商。</p>
         <button
           type="button"
           class="button button--primary"

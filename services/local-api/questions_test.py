@@ -144,8 +144,8 @@ def verify_workflow(root: Path):
     status = operation(summary, "/summary/status")
     cloud_status = SummaryStatusRequest(mode="deepseek")
 
-    def preview(keywords="研讨会"):
-        return run(router, "preview", question=question, keywords=keywords)
+    def preview(keywords="研讨会", include_private=False):
+        return run(router, "preview", question=question, keywords=keywords, include_private=include_private)
 
     def generate(item, identifiers):
         return run(router, "generate", preview_id=item["preview_id"], source_ids=identifiers)
@@ -216,6 +216,17 @@ def verify_workflow(root: Path):
     assert status(cloud_status)["reserved"] == RESERVATION_MICROUSD
     print("PASS malformed or unapproved citations are rejected, no-evidence is explicit, and stale privacy and uncertain charges are handled", flush=True)
 
+    permitted = note("个人研讨会", "私人研讨会记录", privacy_level="private")
+    assert permitted["id"] not in {source["entry_id"] for source in preview()["sources"]}
+    item = preview(include_private=True)
+    selected = next(source for source in item["sources"] if source["entry_id"] == permitted["id"])
+    assert selected["private"] and second["id"] not in {source["entry_id"] for source in item["sources"]}
+    scenario = "normal"
+    result = generate(item, [selected["id"]])
+    assert result["sources"] == [selected]
+    assert calls[-1][1] == [{key: selected[key] for key in ("id", "title", "excerpt")}]
+    print("PASS opt-in private question scope, local-only exclusion and exactly selected outgoing excerpt", flush=True)
+
 
 def verify_sidecar(command, root):
     with backend(command, root / "桌面接口资料库") as port:
@@ -225,6 +236,7 @@ def verify_sidecar(command, root):
         }, expect=201)
         preview = call(port, "POST", "/questions/preview", {"question": "研讨会什么时候举行？"})
         assert preview["sources"][0]["entry_id"] == note["id"]
+        assert preview["sources"][0]["recorded_at"] == note["created_at"]
         assert preview["usage"]["spent"] == preview["usage"]["reserved"] == 0
     print("PASS bundled HTTP router exposes an authenticated local preview without calling DeepSeek", flush=True)
 

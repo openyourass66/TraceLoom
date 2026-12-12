@@ -4,8 +4,11 @@ mod library;
 mod sidecar;
 
 use library::Library;
-use serde_json::Value;
+use serde::Serialize;
+use serde_json::{json, Value};
 use sidecar::BackendStatus;
+use std::{path::PathBuf, sync::Mutex};
+use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, RunEvent, State};
 use tauri_plugin_dialog::DialogExt;
 
@@ -67,6 +70,62 @@ async fn workspace_update(app: AppHandle, id: String, data: Value) -> Result<Val
 }
 
 #[tauri::command(rename_all = "snake_case")]
+async fn workspace_entry_history(
+    app: AppHandle,
+    id: String,
+    version: Option<i64>,
+    expected_version: Option<i64>,
+) -> Result<Value, String> {
+    run_blocking(move || {
+        app.state::<Library>()
+            .with_sidecar(|sidecar| sidecar.entry_history(&id, version, expected_version))
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn workspace_attachments(
+    app: AppHandle,
+    id: String,
+    action: String,
+    attachment_id: Option<String>,
+    name: Option<String>,
+) -> Result<Option<Value>, String> {
+    run_blocking(move || {
+        let library = app.state::<Library>();
+        match (action.as_str(), attachment_id, name) {
+            ("list", None, None) => library.with_sidecar(|sidecar| sidecar.list_attachments(&id)).map(Some),
+            ("remove", Some(attachment_id), None) => library
+                .with_sidecar(|sidecar| sidecar.remove_attachment(&id, &attachment_id)).map(Some),
+            ("add", None, None) => {
+                let window = app.get_webview_window("main").ok_or("REQUEST_FAILED")?;
+                let Some(files) = app.dialog().file().set_parent(&window).set_title("添加附件").blocking_pick_files() else {
+                    return Ok(None);
+                };
+                let files = files.into_iter()
+                    .map(|file| file.into_path().map_err(|_| "FILE_PATH_INVALID"))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if files.is_empty() {
+                    return Ok(None);
+                }
+                library.with_sidecar(|sidecar| sidecar.add_attachments(&id, files)).map(Some)
+            }
+            ("save", Some(attachment_id), Some(name)) => {
+                let window = app.get_webview_window("main").ok_or("REQUEST_FAILED")?;
+                let name = std::path::Path::new(&name).file_name().and_then(|value| value.to_str()).unwrap_or("附件");
+                let Some(target) = app.dialog().file().set_parent(&window).set_title("另存附件").set_file_name(name).blocking_save_file() else {
+                    return Ok(None);
+                };
+                let path = target.into_path().map_err(|_| "FILE_PATH_INVALID")?;
+                library.with_sidecar(|sidecar| sidecar.save_attachment(&id, &attachment_id, path)).map(Some)
+            }
+            _ => Err("VALIDATION_FAILED".to_string()),
+        }
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
 async fn workspace_trash(
     app: AppHandle,
     id: String,
@@ -107,31 +166,77 @@ async fn workspace_memory(
     .await
 }
 
-#[tauri::command(rename_all = "snake_case")]
-async fn workspace_import(app: AppHandle) -> Result<Option<Vec<Value>>, String> {
-    run_blocking(move || {
-        let window = app.get_webview_window("main").ok_or("REQUEST_FAILED")?;
-        let files = app
-            .dialog()
-            .file()
-            .set_parent(&window)
-            .set_title("导入 Markdown 资料")
-            .add_filter("Markdown 资料", &["md", "markdown", "txt"])
-            .blocking_pick_files();
-        let Some(files) = files else {
-            return Ok(None);
-        };
-        if files.is_empty() {
-            return Ok(None);
-        }
+#[derive(Default)]
+struct ImportRetry(Mutex<Option<(String, Vec<PathBuf>)>>);
 
-        let paths = files
-            .into_iter()
-            .map(|file| file.into_path().map_err(|_| "FILE_PATH_INVALID"))
-            .collect::<Result<Vec<_>, _>>()?;
-        app.state::<Library>()
-            .with_sidecar(|sidecar| sidecar.import(paths))
-            .map(Some)
+#[derive(Clone, Serialize)]
+struct ImportProgress {
+    completed: usize,
+    total: usize,
+    result: Option<Value>,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn workspace_import(
+    app: AppHandle,
+    mode: Option<String>,
+    progress: Channel<ImportProgress>,
+) -> Result<Option<Vec<Value>>, String> {
+    run_blocking(move || {
+        let library = app.state::<Library>();
+        let location = library.current_path().ok_or("REQUEST_FAILED")?;
+        let retry = app.state::<ImportRetry>();
+        let window = app.get_webview_window("main").ok_or("REQUEST_FAILED")?;
+        let paths = match mode.as_deref().unwrap_or("files") {
+            "files" => {
+                let Some(files) = app.dialog().file().set_parent(&window).set_title("导入资料")
+                    .add_filter("常见资料", &[
+                        "md", "markdown", "txt", "pdf", "docx", "xlsx", "png", "jpg", "jpeg", "gif", "webp",
+                        "bmp", "heic", "tiff", "tif", "wav", "mp3", "m4a", "flac", "ogg", "aac", "opus",
+                        "mp4", "mov", "mkv", "webm", "avi", "m4v",
+                    ])
+                    .blocking_pick_files() else { return Ok(None) };
+                files.into_iter().map(|file| file.into_path().map_err(|_| "FILE_PATH_INVALID"))
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            "folder" => {
+                let Some(folder) = app.dialog().file().set_parent(&window).set_title("导入文件夹").blocking_pick_folder()
+                    else { return Ok(None) };
+                let path = folder.into_path().map_err(|_| "FILE_PATH_INVALID")?;
+                library.with_sidecar(|sidecar| sidecar.import_folder(path))?
+            }
+            "retry" => {
+                let state = retry.0.lock().map_err(|_| "REQUEST_FAILED")?;
+                state.as_ref().filter(|(path, _)| *path == location)
+                    .map(|(_, paths)| paths.clone()).unwrap_or_default()
+            }
+            _ => return Err("VALIDATION_FAILED".to_string()),
+        };
+        if library.current_path().as_ref() != Some(&location) {
+            return Err("REQUEST_FAILED".to_string());
+        }
+        let total = paths.len();
+        let _ = progress.send(ImportProgress { completed: 0, total, result: None });
+        let mut failed = Vec::new();
+        let results = library.with_sidecar(|sidecar| {
+            let mut results = Vec::with_capacity(total);
+            for (index, file) in paths.into_iter().enumerate() {
+                let result = sidecar.import(vec![file.clone()]).ok().and_then(|mut values| values.pop())
+                    .unwrap_or_else(|| json!({
+                        "name": file.file_name().and_then(|name| name.to_str()).unwrap_or("资料"),
+                        "status": "failed", "id": null, "version": null, "detail": "request_failed",
+                    }));
+                if result.get("status").and_then(Value::as_str) == Some("failed") {
+                    failed.push(file);
+                }
+                let _ = progress.send(ImportProgress { completed: index + 1, total, result: Some(result.clone()) });
+                results.push(result);
+            }
+            Ok(results)
+        })?;
+
+        *retry.0.lock().map_err(|_| "REQUEST_FAILED")? = Some((location, failed));
+        Ok(Some(results))
     })
     .await
 }
@@ -141,6 +246,27 @@ async fn workspace_search(app: AppHandle, data: Value) -> Result<Value, String> 
     run_blocking(move || {
         app.state::<Library>()
             .with_sidecar(|sidecar| sidecar.search(&data))
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn workspace_organization(app: AppHandle, data: Option<Value>) -> Result<Value, String> {
+    run_blocking(move || {
+        app.state::<Library>().with_sidecar(|sidecar| sidecar.organization(data.as_ref()))
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn workspace_cloud_audit(
+    app: AppHandle,
+    request_id: Option<String>,
+    offset: Option<u32>,
+) -> Result<Value, String> {
+    run_blocking(move || {
+        app.state::<Library>()
+            .with_sidecar(|sidecar| sidecar.cloud_audit(request_id.as_deref(), offset))
     })
     .await
 }
@@ -172,6 +298,59 @@ async fn workspace_summary(app: AppHandle, action: String, data: Value) -> Resul
     run_blocking(move || {
         app.state::<Library>()
             .with_sidecar(|sidecar| sidecar.summary(&action, &data))
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn workspace_model_settings(
+    app: AppHandle,
+    action: String,
+    data: Option<Value>,
+) -> Result<Value, String> {
+    run_blocking(move || {
+        app.state::<Library>()
+            .with_sidecar(|sidecar| sidecar.model_settings(&action, data.as_ref()))
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn workspace_backup_schedule(
+    app: AppHandle,
+    action: String,
+    include_private: Option<bool>,
+) -> Result<Option<Value>, String> {
+    run_blocking(move || {
+        let library = app.state::<Library>();
+        if action != "enable" {
+            return library.with_sidecar(|sidecar| sidecar.backup_schedule(&action, None)).map(Some);
+        }
+        let location = library.current_path().ok_or("REQUEST_FAILED")?;
+        let window = app.get_webview_window("main").ok_or("REQUEST_FAILED")?;
+        let Some(folder) = app.dialog().file().set_parent(&window)
+            .set_title("选择自动备份文件夹").blocking_pick_folder()
+        else {
+            return Ok(None);
+        };
+        let parent = folder.into_path().map_err(|_| "BACKUP_PATH_INVALID")?;
+        let data = json!({"parent": parent, "include_private": include_private.unwrap_or(false)});
+        library
+            .with_sidecar_at(Some(&location), |sidecar| sidecar.backup_schedule("enable", Some(&data)))
+            .map(Some)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn workspace_auto_organization(
+    app: AppHandle,
+    action: String,
+    data: Option<Value>,
+) -> Result<Value, String> {
+    run_blocking(move || {
+        app.state::<Library>()
+            .with_sidecar(|sidecar| sidecar.automatic_organization(&action, data.as_ref()))
     })
     .await
 }
@@ -344,6 +523,7 @@ fn main() {
                 }
             };
             app.manage(Library::start(sidecar, data_dir));
+            app.manage(ImportRetry::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -351,6 +531,8 @@ fn main() {
             workspace_library_path,
             workspace_entries,
             workspace_entry,
+            workspace_entry_history,
+            workspace_attachments,
             workspace_create,
             workspace_update,
             workspace_trash,
@@ -362,9 +544,14 @@ fn main() {
             workspace_restore_backup,
             workspace_open_library,
             workspace_search,
+            workspace_organization,
+            workspace_cloud_audit,
             workspace_relationship,
             workspace_timeline,
             workspace_summary,
+            workspace_model_settings,
+            workspace_backup_schedule,
+            workspace_auto_organization,
             workspace_questions,
             workspace_memory_candidate,
             workspace_rebuild_search

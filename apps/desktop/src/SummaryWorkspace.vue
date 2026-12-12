@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import ModelPicker from './ModelPicker.vue'
 import {
   summaryBudget,
+  summaryCancel,
   summaryGenerate,
   summaryPreview,
   summaryStatus,
@@ -10,9 +12,10 @@ import {
   type SummaryPreview,
   type SummaryResult,
   type SummaryUsage,
+  type PrivacyLevel,
 } from './workspace'
 
-const props = defineProps<{ entryId: string; version: number }>()
+const props = defineProps<{ entryId: string; version: number; privacyLevel: PrivacyLevel }>()
 const emit = defineEmits<{ close: []; 'use-draft': [result: SummaryResult] }>()
 
 const POINT_LIMIT = 1_000_000
@@ -23,13 +26,14 @@ const USD_LIMIT = USD_LIMIT_MICROS / USD_MICRO_UNIT
 
 const dialog = ref<HTMLDialogElement | null>(null)
 const closeButton = ref<HTMLButtonElement | null>(null)
-const mode = ref<SummaryMode>('deepseek')
+const mode = ref<SummaryMode>(props.privacyLevel === 'local_only' ? 'simulation' : 'deepseek')
+const profileId = ref('')
 const usage = ref<SummaryUsage | null>(null)
 const preview = ref<SummaryPreview | null>(null)
 const previewMode = ref<SummaryMode | null>(null)
 const result = ref<SummaryResult | null>(null)
 const resultMode = ref<SummaryMode | null>(null)
-const limitInput = ref<string | number>('0.00')
+const limitInput = ref<string | number>(mode.value === 'deepseek' ? '0.00' : '0')
 
 const statusLoading = ref(false)
 const previewLoading = ref(false)
@@ -138,7 +142,7 @@ function describeSummaryError(
     SUMMARY_SOURCE_PRIVATE: cloud ? '摘要已拦截私密原文。' : '摘要演练已拦截私密原文。',
     SUMMARY_SOURCE_CHANGED: '原文已更新，请关闭后重新打开条目。',
     SUMMARY_SOURCE_UNAVAILABLE: '原文已不可用，请选择其他条目。',
-    SUMMARY_SOURCE_EMPTY: cloud ? '原文开头没有可发送给 DeepSeek 的内容。' : '原文开头没有可供演练的内容。',
+    SUMMARY_SOURCE_EMPTY: cloud ? '原文开头没有可发送的内容。' : '原文开头没有可供演练的内容。',
     SUMMARY_BUDGET_EXCEEDED: cloud
       ? '本月可用美元额度不足以覆盖本次预留，请调整月度预算后重新预览。'
       : '本月可用演练点不足，请调整额度后重新预览。',
@@ -151,19 +155,20 @@ function describeSummaryError(
       ? '云端请求状态待核对，本次预留继续占用月度美元额度。'
       : '模拟请求状态待核对，本次预留点数继续占用月度额度。',
     SUMMARY_USAGE_UNAVAILABLE: cloud ? '无法读取美元额度账本，请稍后重试。' : '无法读取演练账本，请稍后重试。',
-    SUMMARY_CLOUD_CONFIG_UNAVAILABLE: '无法从 CC Switch 读取可用的 DeepSeek 配置。请先在 CC Switch 中配置 DeepSeek，再重新预览。',
-    SUMMARY_CLOUD_CONFIG_CHANGED: 'CC Switch 中的 DeepSeek 配置已变更，请重新预览并确认。',
-    SUMMARY_CLOUD_AUTH: 'DeepSeek 鉴权失败，请检查 CC Switch 中的 DeepSeek 配置。',
-    SUMMARY_CLOUD_UNAVAILABLE: '暂时无法连接 DeepSeek，请稍后重新预览。',
-    SUMMARY_CLOUD_REJECTED: 'DeepSeek 拒绝了本次摘要请求，请稍后重新预览。',
-    SUMMARY_CLOUD_NO_TEXT: 'DeepSeek 未返回摘要文本；本次实报用量已结算，请重新预览。',
-    SUMMARY_FAILED: cloud ? 'DeepSeek 摘要失败，请重新预览。' : '摘要生成失败，请重新预览。',
+    SUMMARY_CLOUD_CONFIG_UNAVAILABLE: '所选模型配置不可用。请检查模型设置或 CC Switch 后再重新预览。',
+    SUMMARY_CLOUD_CONFIG_CHANGED: '所选模型配置已变更，请重新预览并确认。',
+    SUMMARY_CLOUD_AUTH: '服务商鉴权失败，请检查模型配置与 API 密钥。',
+    SUMMARY_CLOUD_UNAVAILABLE: '暂时无法连接所选服务商，请稍后重新预览。',
+    SUMMARY_CLOUD_REJECTED: '服务商拒绝了本次摘要请求，请稍后重新预览。',
+    CLOUD_AUDIT_UNAVAILABLE: '无法写入本机发送记录，请检查资料库后重试。',
+    SUMMARY_CLOUD_NO_TEXT: '服务商未返回摘要文本；本次实报用量已结算，请重新预览。',
+    SUMMARY_FAILED: cloud ? '云端摘要失败，请重新预览。' : '摘要生成失败，请重新预览。',
   }
   const fallback = {
     status: cloud ? '无法读取美元额度状态，请重试。' : '无法读取演练点状态，请重试。',
-    preview: cloud ? '无法生成 DeepSeek 摘要预览，请重试。' : '无法生成摘要预览，请重试。',
+    preview: cloud ? '无法生成云端摘要预览，请重试。' : '无法生成摘要预览，请重试。',
     budget: cloud ? '无法保存月度美元预算，请重试。' : '无法保存月度演练点，请重试。',
-    generate: cloud ? 'DeepSeek 摘要失败，请重新预览。' : '摘要生成失败，请重新预览。',
+    generate: cloud ? '云端摘要失败，请重新预览。' : '摘要生成失败，请重新预览。',
   }
   return messages[workspaceErrorText(error).trim()] ?? fallback[stage]
 }
@@ -190,8 +195,10 @@ async function loadStatus(targetMode: SummaryMode = mode.value): Promise<void> {
   }
 }
 
-async function requestPreview(targetMode: SummaryMode = mode.value): Promise<void> {
+async function requestPreview(targetMode: SummaryMode = mode.value, consent = false): Promise<void> {
   if (previewLoading.value || generating.value) return
+  if (targetMode === 'deepseek' && props.privacyLevel === 'private' && !consent) return
+  revokePreview()
   const ticket = ++previewRequest
   previewLoading.value = true
   previewError.value = ''
@@ -202,8 +209,12 @@ async function requestPreview(targetMode: SummaryMode = mode.value): Promise<voi
   result.value = null
   resultMode.value = null
   try {
-    const next = await summaryPreview(props.entryId, props.version, targetMode)
-    if (ticket !== previewRequest || targetMode !== mode.value) return
+    const next = await summaryPreview(props.entryId, props.version, targetMode,
+      consent || targetMode === 'simulation', profileId.value || undefined)
+    if (ticket !== previewRequest || targetMode !== mode.value) {
+      void summaryCancel(next.preview_id).catch(() => undefined)
+      return
+    }
     const responseMode = next.mode ?? targetMode
     if (responseMode !== targetMode) {
       previewError.value = '服务返回的摘要模式不一致，请重试。'
@@ -221,6 +232,13 @@ async function requestPreview(targetMode: SummaryMode = mode.value): Promise<voi
   } finally {
     if (ticket === previewRequest && targetMode === mode.value) previewLoading.value = false
   }
+}
+
+function revokePreview(): void {
+  const current = preview.value
+  preview.value = null
+  previewMode.value = null
+  if (current) void summaryCancel(current.preview_id).catch(() => undefined)
 }
 
 async function saveBudget(): Promise<void> {
@@ -296,14 +314,14 @@ async function generate(): Promise<void> {
 
 function selectMode(next: SummaryMode): void {
   if (next === mode.value || busy.value) return
+  if (next === 'deepseek' && props.privacyLevel === 'local_only') return
   statusRequest += 1
   previewRequest += 1
   budgetRequest += 1
   generateRequest += 1
   mode.value = next
   usage.value = null
-  preview.value = null
-  previewMode.value = null
+  revokePreview()
   result.value = null
   resultMode.value = null
   statusError.value = ''
@@ -328,6 +346,15 @@ function closeDialog(): void {
   dialog.value?.close()
 }
 
+watch(profileId, () => {
+  revokePreview()
+  result.value = null
+  resultMode.value = null
+  previewError.value = ''
+  generateError.value = ''
+  if (isCloud.value) void requestPreview()
+})
+
 onMounted(() => {
   dialog.value?.showModal()
   void nextTick(() => closeButton.value?.focus())
@@ -336,6 +363,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  revokePreview()
   statusRequest += 1
   previewRequest += 1
   budgetRequest += 1
@@ -363,10 +391,10 @@ onBeforeUnmount(() => {
           <button
             type="button"
             :aria-pressed="isCloud"
-            :disabled="busy"
+            :disabled="busy || privacyLevel === 'local_only'"
             @click="selectMode('deepseek')"
           >
-            DeepSeek
+            云端模型
           </button>
           <button
             type="button"
@@ -378,8 +406,9 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
+        <ModelPicker v-if="isCloud" v-model="profileId" task="summary" :disabled="busy" />
         <p v-if="isCloud" class="summary-simulation-note summary-cloud-note" role="note">
-          <strong>DeepSeek 云端摘要</strong> · 仅点击确认后才发送本预览
+          <strong>云端摘要</strong> · 仅点击确认后才发送本预览
         </p>
         <p v-else class="summary-simulation-note" role="note">
           <strong>本地模拟</strong> · 实际费用为零
@@ -453,9 +482,13 @@ onBeforeUnmount(() => {
 
         <section v-if="!result" class="summary-preview" aria-labelledby="summary-preview-title">
           <h3 id="summary-preview-title">发送预览</h3>
+          <div v-if="isCloud && privacyLevel === 'private'" class="summary-actions">
+            <button v-if="!preview" type="button" class="button" :disabled="busy" @click="requestPreview(mode, true)">授权本次摘要预览</button>
+            <button v-else type="button" class="button" :disabled="busy" @click="revokePreview">撤回本次授权</button>
+          </div>
 
           <p v-if="previewLoading" class="summary-status" role="status">
-            正在准备{{ isCloud ? ' DeepSeek ' : '' }}摘要预览…
+            正在准备{{ isCloud ? '云端' : '' }}摘要预览…
           </p>
           <div v-else-if="previewError" class="summary-error" role="alert">
             <p>{{ previewError }}</p>
@@ -465,16 +498,8 @@ onBeforeUnmount(() => {
             <dl class="summary-facts">
               <template v-if="isCloud">
                 <div>
-                  <dt>配置来源</dt>
-                  <dd>CC Switch（只读）</dd>
-                </div>
-                <div>
-                  <dt>配置核对</dt>
-                  <dd>已读取；确认生成前再次核对</dd>
-                </div>
-                <div>
                   <dt>服务</dt>
-                  <dd>{{ preview.provider || 'DeepSeek' }}</dd>
+                  <dd>{{ preview.provider || '未配置' }}</dd>
                 </div>
                 <div>
                   <dt>模型</dt>
@@ -523,7 +548,7 @@ onBeforeUnmount(() => {
                 : '可用演练点不足以覆盖本次上限，请先调整额度。' }}
             </p>
             <p v-if="isCloud" class="summary-consent" role="note">
-              仅点击下方确认按钮，才会把本预览中的标题和片段发送给 DeepSeek。
+              仅点击下方确认按钮，才会把本预览中的标题和片段发送给所示服务商。
               账本先按费用上限保守预留，生成后按模型实报用量估算结算；结果不明确时保留待核对。
             </p>
           </template>
@@ -559,7 +584,7 @@ onBeforeUnmount(() => {
             </div>
           </dl>
           <p v-if="isCloud" class="summary-hint">
-            本次已按 DeepSeek 返回的用量估算费用。
+            本次已按服务商返回的用量估算费用。
           </p>
         </section>
       </div>

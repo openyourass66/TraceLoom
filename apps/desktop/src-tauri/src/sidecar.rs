@@ -125,6 +125,49 @@ impl Sidecar {
         session.request(Method::PUT, &path, Some(data))
     }
 
+    pub fn entry_history(
+        &self,
+        id: &str,
+        version: Option<i64>,
+        expected_version: Option<i64>,
+    ) -> Result<Value, String> {
+        let (method, suffix, body) = match (version, expected_version) {
+            (None, None) => (Method::GET, "/history".to_string(), None),
+            (Some(version), None) if version > 0 => {
+                (Method::GET, format!("/history/{version}"), None)
+            }
+            (Some(version), Some(expected_version)) if version > 0 && expected_version > 0 => (
+                Method::POST,
+                "/history/restore".to_string(),
+                Some(json!({ "version": version, "expected_version": expected_version })),
+            ),
+            _ => return Err(VALIDATION_FAILED.to_string()),
+        };
+        let path = entry_path(id, &suffix)?;
+        self.session()?.request(method, &path, body.as_ref())
+    }
+
+    pub fn list_attachments(&self, id: &str) -> Result<Value, String> {
+        self.session()?.request(Method::GET, &entry_path(id, "/attachments")?, None)
+    }
+
+    pub fn add_attachments(&self, id: &str, paths: Vec<PathBuf>) -> Result<Value, String> {
+        let paths = paths.into_iter().map(validated_path).collect::<Result<Vec<_>, _>>()?;
+        let path = entry_path(id, "/attachments")?;
+        self.session()?.request_long(Method::POST, &path, Some(&json!({ "paths": paths })))
+    }
+
+    pub fn remove_attachment(&self, id: &str, attachment_id: &str) -> Result<Value, String> {
+        let path = attachment_path(id, attachment_id, "")?;
+        self.session()?.request(Method::DELETE, &path, None)
+    }
+
+    pub fn save_attachment(&self, id: &str, attachment_id: &str, path: PathBuf) -> Result<Value, String> {
+        let path_text = validated_path(path)?;
+        let route = attachment_path(id, attachment_id, "/save")?;
+        self.session()?.request_long(Method::POST, &route, Some(&json!({ "path": path_text })))
+    }
+
     pub fn trash_entry(&self, id: &str, expected_version: i64) -> Result<Value, String> {
         self.change_entry_state(id, expected_version, "trash")
     }
@@ -152,18 +195,24 @@ impl Sidecar {
         }
         let body = json!({ "paths": selected });
         let session = self.session()?;
-        let value = session.request(Method::POST, "/imports", Some(&body))?;
+        let value = session.request_long(Method::POST, "/imports", Some(&body))?;
         match value {
             Value::Array(imported) => Ok(imported),
             _ => Err(REQUEST_FAILED.to_string()),
         }
     }
 
+    pub fn import_folder(&self, path: PathBuf) -> Result<Vec<PathBuf>, String> {
+        let path = validated_path(path)?;
+        let value = self.session()?.request_long(Method::POST, "/imports/folder", Some(&json!({ "path": path })))?;
+        serde_json::from_value(value).map_err(|_| REQUEST_FAILED.to_string())
+    }
+
     pub fn export(&self, path: PathBuf, include_private: bool) -> Result<Value, String> {
         let path = validated_path(path)?;
         let body = json!({ "path": path, "include_private": include_private });
         let session = self.session()?;
-        session.request(Method::POST, "/exports", Some(&body))
+        session.request_long(Method::POST, "/exports", Some(&body))
     }
 
     pub fn create_backup(&self, path: PathBuf, include_private: bool) -> Result<Value, String> {
@@ -184,6 +233,22 @@ impl Sidecar {
     pub fn search(&self, data: &Value) -> Result<Value, String> {
         let session = self.session()?;
         session.request(Method::POST, "/search", Some(data))
+    }
+
+    pub fn organization(&self, data: Option<&Value>) -> Result<Value, String> {
+        let method = if data.is_some() { Method::POST } else { Method::GET };
+        self.session()?.request(method, "/organization", data)
+    }
+
+    pub fn cloud_audit(&self, request_id: Option<&str>, offset: Option<u32>) -> Result<Value, String> {
+        let path = match (request_id, offset) {
+            (None, offset) => format!("/cloud-audit?offset={}", offset.unwrap_or(0)),
+            (Some(id), None) if !id.is_empty() && id.len() <= 80 && id.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+            }) => format!("/cloud-audit/{id}"),
+            _ => return Err(VALIDATION_FAILED.to_string()),
+        };
+        self.session()?.request(Method::GET, &path, None)
     }
 
     pub fn rebuild_search(&self) -> Result<Value, String> {
@@ -207,6 +272,42 @@ impl Sidecar {
         let path = summary_path(action)?;
         let session = self.session()?;
         session.request(Method::POST, path, Some(data))
+    }
+
+    pub fn model_settings(&self, action: &str, data: Option<&Value>) -> Result<Value, String> {
+        let (method, route) = match (action, data.is_some()) {
+            ("list", false) => (Method::GET, "/model-settings"),
+            ("save", true) => (Method::POST, "/model-settings/save"),
+            ("delete", true) => (Method::POST, "/model-settings/delete"),
+            ("assign", true) => (Method::POST, "/model-settings/assign"),
+            ("test", true) => (Method::POST, "/model-settings/test"),
+            _ => return Err(VALIDATION_FAILED.to_string()),
+        };
+        self.session()?.request_long(method, route, data)
+    }
+
+    pub fn backup_schedule(&self, action: &str, data: Option<&Value>) -> Result<Value, String> {
+        let (method, route) = match (action, data.is_some()) {
+            ("status", false) => (Method::GET, "/backup-schedule"),
+            ("enable", true) => (Method::POST, "/backup-schedule/enable"),
+            ("disable", false) => (Method::POST, "/backup-schedule/disable"),
+            _ => return Err(VALIDATION_FAILED.to_string()),
+        };
+        self.session()?.request_long(method, route, data)
+    }
+
+    pub fn automatic_organization(&self, action: &str, data: Option<&Value>) -> Result<Value, String> {
+        let (method, path, body) = match action {
+            "list" => {
+                let offset = data.and_then(|value| value.get("offset")).and_then(Value::as_u64).unwrap_or(0);
+                (Method::GET, format!("/automatic-organization?offset={offset}"), None)
+            }
+            "enable" if data.is_some() => (Method::POST, "/automatic-organization/enable".to_string(), data),
+            "disable" if data.is_none() => (Method::POST, "/automatic-organization/disable".to_string(), None),
+            "result" if data.is_some() => (Method::POST, "/automatic-organization/result".to_string(), data),
+            _ => return Err(VALIDATION_FAILED.to_string()),
+        };
+        self.session()?.request(method, &path, body)
     }
 
     pub fn questions(&self, action: &str, data: &Value) -> Result<Value, String> {
@@ -318,6 +419,16 @@ fn entry_path(id: &str, suffix: &str) -> Result<String, String> {
     Ok(format!("/entries/{id}{suffix}"))
 }
 
+fn attachment_path(id: &str, attachment_id: &str, suffix: &str) -> Result<String, String> {
+    let is_original = attachment_id.strip_prefix("original-").is_some_and(|value| {
+        value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    });
+    if !is_entry_id(attachment_id) && !is_original {
+        return Err(VALIDATION_FAILED.to_string());
+    }
+    entry_path(id, &format!("/attachments/{attachment_id}{suffix}"))
+}
+
 fn is_entry_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     bytes.len() == 36
@@ -417,6 +528,7 @@ fn summary_path(action: &str) -> Result<&'static str, String> {
         "budget" => Ok("/summary/budget"),
         "preview" => Ok("/summary/preview"),
         "generate" => Ok("/summary/generate"),
+        "cancel" => Ok("/summary/cancel"),
         _ => Err(VALIDATION_FAILED.to_string()),
     }
 }
@@ -426,6 +538,7 @@ fn questions_path(action: &str) -> Result<&'static str, String> {
     match action {
         "preview" => Ok("/questions/preview"),
         "generate" => Ok("/questions/generate"),
+        "cancel" => Ok("/questions/cancel"),
         _ => Err(VALIDATION_FAILED.to_string()),
     }
 }
@@ -435,6 +548,7 @@ fn memory_candidate_path(action: &str) -> Result<&'static str, String> {
     match action {
         "preview" => Ok("/memory-candidates/preview"),
         "generate" => Ok("/memory-candidates/generate"),
+        "cancel" => Ok("/memory-candidates/cancel"),
         _ => Err(VALIDATION_FAILED.to_string()),
     }
 }

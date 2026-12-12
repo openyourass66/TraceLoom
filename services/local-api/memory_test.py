@@ -58,7 +58,7 @@ def verify(command, root):
         with closing(sqlite3.connect(backup)) as connection:
             assert connection.execute("PRAGMA user_version").fetchone() == (2,)
         with closing(sqlite3.connect(database)) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone() == (4,)
+            assert connection.execute("PRAGMA user_version").fetchone() == (11,)
             assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
             assert connection.execute("SELECT entry_id FROM entry_originals").fetchone() == (source_id,)
         assert blob.read_bytes() == raw
@@ -88,13 +88,26 @@ def verify(command, root):
         assert call(port, "GET", entry_path) == first
         call(port, "PUT", entry_path, {"kind": "note", "title": "越过记忆规则", "expected_version": 1}, expect=409)
 
+        source_private = call(port, "PUT", f"/entries/{source_id}", {
+            "kind": "note", "title": "旧库笔记", "body": "现行版本改写过", "privacy_level": "private",
+            "expected_version": 1,
+        })
+        temporarily_private = call(port, "GET", entry_path)
+        assert temporarily_private["privacy_level"] == "private"
+        assert temporarily_private["version"] > first["version"]
+        source_local = call(port, "PUT", f"/entries/{source_id}", {
+            "kind": "note", "title": "旧库笔记", "body": "现行版本改写过", "privacy_level": "local_only",
+            "expected_version": source_private["version"],
+        })
         call(port, "PUT", f"/entries/{source_id}", {
-            "kind": "note", "title": "旧库笔记", "body": "现行版本改写过", "private": True, "expected_version": 1,
+            "kind": "note", "title": "旧库笔记", "body": "现行版本改写过", "privacy_level": "normal",
+            "expected_version": source_local["version"],
         })
         call(port, "POST", f"/entries/{journal['id']}/trash", {"expected_version": 1})
         promoted = call(port, "GET", entry_path)
         sources = promoted["memory"]["sources"]
         assert promoted["private"] and promoted["version"] > first["version"]
+        assert promoted["privacy_level"] == "local_only" and promoted["version"] > temporarily_private["version"]
         assert [row["status"] for row in sources] == ["changed", "unavailable"]
         assert sources[0]["excerpt"] == "😀乙"
         call(port, "PUT", path, {**data_v1, "expected_version": first["version"]}, expect=409)
@@ -110,6 +123,7 @@ def verify(command, root):
         assert [row["version"] for row in history] == [second["version"], first["version"]]
         old = call(port, "POST", path + "/revision", {"version": first["version"]})
         assert old["snapshot"]["body"] == first["body"]
+        assert old["snapshot"]["privacy_level"] == "local_only"
         assert old["snapshot"]["sources"][0]["excerpt"] == "😀乙"
 
         # A failure while recording a revision must undo the entry and index changes.

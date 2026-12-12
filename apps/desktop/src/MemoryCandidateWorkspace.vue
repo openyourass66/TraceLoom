@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import ModelPicker from './ModelPicker.vue'
 import {
   getEntry,
   memoryCandidateGenerate,
   memoryCandidatePreview,
+  memoryCandidateCancel,
   summaryBudget,
   summaryStatus,
   workspaceErrorText,
@@ -11,8 +13,10 @@ import {
   type CandidateResult,
   type SummaryUsage,
 } from './workspace'
+import type { PrivacyLevel } from './workspace'
 
-const props = defineProps<{ entryId: string; version: number }>()
+const props = defineProps<{ entryId: string; version: number; privacyLevel: PrivacyLevel }>()
+const profileId = ref('')
 const emit = defineEmits<{ close: []; 'use-draft': [result: CandidateResult] }>()
 
 const MIN_SELECTION = 1
@@ -230,6 +234,8 @@ function selectionMatches(target: CandidateSelection, current: CandidateSelectio
 }
 
 function clearOutput(notice = ''): void {
+  const ticket = preview.value?.preview_id
+  if (ticket) void memoryCandidateCancel(ticket).catch(() => undefined)
   preview.value = null
   result.value = null
   frozenSelection.value = null
@@ -279,7 +285,7 @@ async function loadSource(): Promise<void> {
       sourceError.value = '记忆条目不能作为记忆候选的原文。'
       return
     }
-    if (entry.private) {
+    if (entry.private && entry.privacy_level !== 'private') {
       sourceError.value = '私密条目不能生成记忆候选。'
       return
     }
@@ -316,17 +322,18 @@ function describeCandidateError(
     CANDIDATE_SOURCE_UNAVAILABLE: '原文已不可用，请选择其他条目。',
     CANDIDATE_FORGOTTEN: '选段与同一原文版本中已遗忘记忆的出处重叠，不能再次生成记忆候选。',
     CANDIDATE_INVALID_RANGE: '选段范围无效，或超过 2,000 个字符，请重新选择原文。',
-    CANDIDATE_INVALID_RESPONSE: 'DeepSeek 返回了无法识别的候选格式，请重新预览。',
+    CANDIDATE_INVALID_RESPONSE: '服务商返回了无法识别的候选格式，请重新预览。',
     SUMMARY_BUDGET_EXCEEDED: '本月可用美元额度不足以覆盖本次预留，请调整月度预算后重新预览。',
     SUMMARY_BUDGET_INVALID: '美元预算必须保留两位小数，且不超过 10,000 美元。',
     SUMMARY_BUSY: '这次云端预览已提交，请刷新用量后重新预览。',
     SUMMARY_UNCERTAIN: '云端请求状态待核对，本次预留继续占用月度美元额度。',
     SUMMARY_USAGE_UNAVAILABLE: '无法读取美元额度账本，请稍后重试。',
-    SUMMARY_CLOUD_CONFIG_UNAVAILABLE: '无法从 CC Switch 读取可用的 DeepSeek 配置。请先在 CC Switch 中配置 DeepSeek，再重新预览。',
-    SUMMARY_CLOUD_CONFIG_CHANGED: 'CC Switch 中的 DeepSeek 配置已变更，请重新预览并确认。',
-    SUMMARY_CLOUD_AUTH: 'DeepSeek 鉴权失败，请检查 CC Switch 中的 DeepSeek 配置。',
-    SUMMARY_CLOUD_UNAVAILABLE: '暂时无法连接 DeepSeek，请稍后重新预览。',
-    SUMMARY_CLOUD_REJECTED: 'DeepSeek 拒绝了本次记忆候选请求，请稍后重新预览。',
+    SUMMARY_CLOUD_CONFIG_UNAVAILABLE: '所选模型配置不可用。请检查模型设置或 CC Switch 后再重新预览。',
+    SUMMARY_CLOUD_CONFIG_CHANGED: '所选模型配置已变更，请重新预览并确认。',
+    SUMMARY_CLOUD_AUTH: '服务商鉴权失败，请检查模型配置与 API 密钥。',
+    SUMMARY_CLOUD_UNAVAILABLE: '暂时无法连接所选服务商，请稍后重新预览。',
+    SUMMARY_CLOUD_REJECTED: '服务商拒绝了本次记忆候选请求，请稍后重新预览。',
+    CLOUD_AUDIT_UNAVAILABLE: '无法写入本机发送记录，请检查资料库后重试。',
   }
   const fallback: Record<'status' | 'preview' | 'budget' | 'generate', string> = {
     status: '无法读取美元额度状态，请重试。',
@@ -372,9 +379,7 @@ async function requestPreview(): Promise<void> {
   selectionNotice.value = ''
   previewError.value = ''
   generateError.value = ''
-  preview.value = null
-  result.value = null
-  frozenSelection.value = null
+  clearOutput()
   requestedSelection.value = selected.range
   selectionLength.value = selected.range.length
 
@@ -387,8 +392,13 @@ async function requestPreview(): Promise<void> {
       props.version,
       expected.start,
       expected.end,
+      props.privacyLevel === 'private',
+      profileId.value || undefined,
     )
-    if (ticket !== previewRequest) return
+    if (ticket !== previewRequest) {
+      if (next.preview_id) void memoryCandidateCancel(next.preview_id).catch(() => undefined)
+      return
+    }
     if (next.usage.mode && next.usage.mode !== 'deepseek') {
       previewError.value = '服务返回的额度模式不一致，请重试。'
       return
@@ -506,6 +516,8 @@ function closeDialog(): void {
   dialog.value?.close()
 }
 
+watch(profileId, () => clearOutput())
+
 onMounted(() => {
   dialog.value?.showModal()
   void nextTick(() => closeButton.value?.focus())
@@ -514,6 +526,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  clearOutput()
   sourceRequest += 1
   statusRequest += 1
   previewRequest += 1
@@ -543,7 +556,7 @@ onBeforeUnmount(() => {
           <h3 id="candidate-source-title">选段</h3>
           <p class="candidate-hint">
             从原文中选中 {{ formatPoints(MIN_SELECTION) }}–{{ formatPoints(MAX_SELECTION) }} 个字符。
-            发送预览只在本机准备，不会自动调用 DeepSeek。
+            发送预览只在本机准备，仅在确认后发送云端请求。
           </p>
 
           <p v-if="sourceLoading" class="candidate-status" role="status">正在读取原文…</p>
@@ -584,15 +597,16 @@ onBeforeUnmount(() => {
                 :disabled="busy || sourceLoading || !sourceBody"
                 @click="requestPreview"
               >
-                {{ previewLoading ? '正在准备预览…' : '预览选段' }}
+                {{ previewLoading ? '正在准备预览…' : privacyLevel === 'private' ? '授权本次选段预览' : '预览选段' }}
               </button>
             </div>
           </template>
         </section>
 
         <section class="candidate-budget" aria-labelledby="candidate-budget-title">
-          <h3 id="candidate-budget-title">DeepSeek 预算</h3>
-          <p class="candidate-hint">与摘要共享同一个 DeepSeek 美元账本，每个自然月单独设定。</p>
+          <h3 id="candidate-budget-title">云端预算</h3>
+          <ModelPicker v-model="profileId" task="memory_candidate" :disabled="busy" />
+          <p class="candidate-hint">与摘要共享同一个云端美元账本，每个自然月单独设定。</p>
 
           <p v-if="statusLoading" class="candidate-status" role="status">正在读取美元额度状态…</p>
           <div v-else-if="statusError" class="candidate-error" role="alert">
@@ -661,7 +675,7 @@ onBeforeUnmount(() => {
             <dl class="candidate-facts">
               <div>
                 <dt>服务</dt>
-                <dd>{{ preview.provider || 'DeepSeek' }}</dd>
+                <dd>{{ preview.provider || '未配置' }}</dd>
               </div>
               <div>
                 <dt>模型</dt>
@@ -683,7 +697,7 @@ onBeforeUnmount(() => {
             <p class="candidate-hint">发送至 {{ preview.endpoint }}</p>
 
             <p v-if="!preview.configured" class="candidate-warning" role="note">
-              未检测到可用的 DeepSeek 配置，无法生成记忆候选。
+              所选模型配置不可用，无法生成记忆候选。
             </p>
             <p v-else-if="!preview.preview_id" class="candidate-warning" role="note">
               当前选段尚未形成可发送预览，请调整选段后重新预览。
@@ -704,7 +718,7 @@ onBeforeUnmount(() => {
             </div>
 
             <p class="candidate-consent" role="note">
-              仅点击下方确认按钮，才会把本预览中的标题和片段发送给 DeepSeek。
+              仅点击下方确认按钮，才会把本预览中的标题和片段发送给所示服务商。
               账本先按费用上限保守预留，生成后按模型实报用量估算结算；结果不明确时保留待核对。
             </p>
           </template>

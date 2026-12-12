@@ -105,10 +105,21 @@ impl Library {
         &self,
         task: impl FnOnce(&Sidecar) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.with_sidecar_at(None, task)
+    }
+
+    pub fn with_sidecar_at<T>(
+        &self,
+        expected_path: Option<&str>,
+        task: impl FnOnce(&Sidecar) -> Result<T, String>,
+    ) -> Result<T, String> {
         let state = self
             .state
             .read()
             .map_err(|_| REQUEST_FAILED.to_string())?;
+        if expected_path.is_some_and(|expected| state.workspace.to_string_lossy() != expected) {
+            return Err(REQUEST_FAILED.to_string());
+        }
         state
             .sidecar
             .as_ref()

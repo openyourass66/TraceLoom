@@ -4,6 +4,7 @@ import { EditorView, minimalSetup } from 'codemirror'
 import MarkdownIt from 'markdown-it'
 import {
   computed,
+  defineAsyncComponent,
   nextTick,
   onBeforeUnmount,
   onMounted,
@@ -13,7 +14,7 @@ import {
 
 const props = defineProps<{
   modelValue: string
-  mode: 'source' | 'preview'
+  mode: 'source' | 'rich' | 'preview'
 }>()
 
 const emit = defineEmits<{
@@ -36,12 +37,18 @@ md.renderer.rules.link_open = () => ''
 md.renderer.rules.link_close = () => ''
 
 const editorHost = ref<HTMLDivElement | null>(null)
+const RichTextEditor = defineAsyncComponent(() => import('./RichTextEditor.vue'))
+const richEditor = ref<{ focus: () => void } | null>(null)
 let view: EditorView | null = null
 let applyingExternal = false
 
 const previewHtml = computed(() => md.render(props.modelValue))
 
 function focus(): void {
+  if (props.mode === 'rich') {
+    richEditor.value?.focus()
+    return
+  }
   view?.focus()
 }
 
@@ -124,6 +131,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="markdown-editor">
     <div v-show="mode === 'source'" ref="editorHost" class="markdown-source"></div>
+    <RichTextEditor v-if="mode === 'rich'" ref="richEditor" :model-value="modelValue" @update:model-value="emit('update:modelValue', $event)" />
     <div v-if="mode === 'preview'" class="markdown-preview" role="region" aria-label="Markdown 预览">
       <div v-if="previewHtml" class="md-preview" v-html="previewHtml"></div>
       <p v-else class="empty-preview">正文为空</p>

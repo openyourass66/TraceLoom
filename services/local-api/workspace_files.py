@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import mimetypes
 import os
 import re
 import sqlite3
@@ -30,11 +31,22 @@ from entries import (
     write_transaction,
 )
 from memories import export_memory_details
+from organization import organization_snapshot
+from privacy import entry_privacy
 from relationships import export_relationship_data
 
-SUPPORTED_EXTENSIONS = frozenset({".md", ".markdown", ".txt"})
+TEXT_EXTENSIONS = frozenset({".md", ".markdown", ".txt"})
+DOCUMENT_EXTENSIONS = frozenset({".pdf", ".docx", ".xlsx"})
+MEDIA_EXTENSIONS = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic", ".tiff", ".tif",
+    ".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac", ".opus",
+    ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v",
+})
+SUPPORTED_EXTENSIONS = TEXT_EXTENSIONS | DOCUMENT_EXTENSIONS | MEDIA_EXTENSIONS
 MAX_IMPORT_FILES = 100
+MAX_FOLDER_FILES = 5000
 MAX_IMPORT_BYTES = 10 * 1024 * 1024
+MAX_ORIGINAL_BYTES = 512 * 1024 * 1024
 MAX_PATH_LENGTH = 32767
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 FORMAT_VERSION = 1
@@ -75,6 +87,11 @@ class ExportRequest(BaseModel):
         return value
 
 
+class FolderImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(min_length=1, max_length=MAX_PATH_LENGTH)
+
+
 class _ExportFailure(Exception):
     """An export-only failure with a stable, non-sensitive detail label."""
 
@@ -85,6 +102,10 @@ class _ExportFailure(Exception):
 
 class _OriginalConflict(Exception):
     """Raised when a hash path already holds different bytes."""
+
+
+class _OriginalTooLarge(Exception):
+    """The source exceeds the byte limit while being copied."""
 
 
 def _import_result(
@@ -130,41 +151,40 @@ def _lookup_original(
     return str(row["id"]), int(row["version"]), row["deleted_at"]
 
 
-def _publish_original(workspace: Workspace, data: bytes, sha256: str) -> None:
-    """Publish immutable bytes under a strict hash path via same-volume staging."""
+def _copy_hashed(source: Path, target: Path, maximum: int) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    with source.open("rb") as input_file, target.open("xb") as output_file:
+        for block in iter(lambda: input_file.read(1024 * 1024), b""):
+            size += len(block)
+            if size > maximum:
+                raise _OriginalTooLarge
+            digest.update(block)
+            output_file.write(block)
+        output_file.flush()
+        os.fsync(output_file.fileno())
+    return digest.hexdigest(), size
+
+
+def _publish_staged_original(workspace: Workspace, staging_path: Path, sha256: str) -> None:
+    """Publish an already hashed and flushed staging file under the write lock."""
 
     target = workspace.originals_dir / sha256[:2] / sha256
-    if target.is_file():
-        if _hash_file(target) != sha256:
+    if target.exists():
+        if target.resolve(strict=True) != target or not target.is_file() or _hash_file(target) != sha256:
             raise _OriginalConflict
         return
     target.parent.mkdir(parents=True, exist_ok=True)
-    staging_path = workspace.staging_dir / f"{uuid.uuid4().hex}.part"
-    try:
-        with open(staging_path, "xb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if target.exists():
-            if not target.is_file() or _hash_file(target) != sha256:
-                raise _OriginalConflict
-            staging_path.unlink(missing_ok=True)
-            return
-        os.replace(staging_path, target)
-    except _OriginalConflict:
-        with contextlib.suppress(OSError):
-            staging_path.unlink()
-        raise
-    except OSError:
-        with contextlib.suppress(OSError):
-            staging_path.unlink()
-        raise
+    if target.parent.resolve(strict=True) != target.parent:
+        raise _OriginalConflict
+    os.replace(staging_path, target)
 
 
 def _import_one(workspace: Workspace, raw_path: str) -> dict[str, Any]:
     try:
         path = Path(raw_path)
         name = path.name or "unknown"
+        suffix = path.suffix.lower()
     except (TypeError, ValueError):
         return _import_result("unknown", FAILED, detail="invalid_path")
 
@@ -173,38 +193,52 @@ def _import_one(workspace: Workspace, raw_path: str) -> dict[str, Any]:
             return _import_result(name, FAILED, detail="invalid_path")
         if not path.is_absolute():
             return _import_result(name, FAILED, detail="invalid_path")
-        if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+        if suffix not in SUPPORTED_EXTENSIONS:
             return _import_result(name, FAILED, detail="unsupported_extension")
         if not path.is_file():
             return _import_result(name, FAILED, detail="not_a_file")
     except (OSError, ValueError):
         return _import_result(name, FAILED, detail="read_failed")
 
+    maximum = MAX_ORIGINAL_BYTES if suffix in MEDIA_EXTENSIONS else MAX_IMPORT_BYTES
+    stage = workspace.staging_dir / f"{uuid.uuid4().hex}.part"
     try:
-        with path.open("rb") as file:
-            data = file.read(MAX_IMPORT_BYTES + 1)
-    except OSError:
-        return _import_result(name, FAILED, detail="read_failed")
-    if len(data) > MAX_IMPORT_BYTES:
-        return _import_result(name, FAILED, detail="file_too_large")
+        if path.stat().st_size > maximum:
+            raise _OriginalTooLarge
+        sha256, size = _copy_hashed(path, stage, maximum)
+        text = ""
+        if suffix in TEXT_EXTENSIONS:
+            text = stage.read_bytes().decode("utf-8-sig")
+            if "\x00" in text:
+                return _import_result(name, FAILED, detail="invalid_encoding")
+        elif suffix in DOCUMENT_EXTENSIONS:
+            from document_import import TextExtractionError, extract_document
 
-    try:
-        text = data.decode("utf-8-sig")
+            try:
+                text = extract_document(stage.read_bytes(), suffix, BODY_MAX_LENGTH)
+            except TextExtractionError as error:
+                return _import_result(name, FAILED, detail=str(error))
+        if len(text) > BODY_MAX_LENGTH:
+            return _import_result(name, FAILED, detail="content_too_large")
+        media_type = "text/markdown" if suffix in {".md", ".markdown"} else (
+            mimetypes.guess_type(name)[0] or "application/octet-stream"
+        )
+        title = (path.stem.strip() or name.strip() or "未命名")[:TITLE_MAX_LENGTH]
+        return _commit_import(workspace, stage, sha256, size, media_type, name, title, text)
+    except _OriginalTooLarge:
+        return _import_result(name, FAILED, detail="file_too_large")
     except UnicodeDecodeError:
         return _import_result(name, FAILED, detail="invalid_encoding")
-    if len(text) > BODY_MAX_LENGTH:
-        return _import_result(name, FAILED, detail="content_too_large")
-    if "\x00" in text:
-        return _import_result(name, FAILED, detail="invalid_encoding")
+    except OSError:
+        return _import_result(name, FAILED, detail="read_failed")
+    finally:
+        _remove_quietly(stage)
 
-    sha256 = hashlib.sha256(data).hexdigest()
-    suffix = path.suffix.lower()
-    media_type = "text/markdown" if suffix in {".md", ".markdown"} else "text/plain"
-    title = path.stem.strip()
-    if not title:
-        title = name.strip()[:TITLE_MAX_LENGTH] or "未命名"
-    if len(title) > TITLE_MAX_LENGTH:
-        title = title[:TITLE_MAX_LENGTH]
+
+def _commit_import(
+    workspace: Workspace, stage: Path, sha256: str, size: int,
+    media_type: str, name: str, title: str, text: str,
+) -> dict[str, Any]:
 
     # One lock covers dedupe lookup, immutable publish and the metadata commit.
     with workspace.lock:
@@ -214,7 +248,7 @@ def _import_one(workspace: Workspace, raw_path: str) -> dict[str, Any]:
             return _import_result(name, FAILED, detail="transaction_failed")
 
         try:
-            _publish_original(workspace, data, sha256)
+            _publish_staged_original(workspace, stage, sha256)
         except _OriginalConflict:
             return _import_result(name, FAILED, detail="original_conflict")
         except OSError:
@@ -256,7 +290,7 @@ def _import_one(workspace: Workspace, raw_path: str) -> dict[str, Any]:
                         entry_id,
                         name,
                         media_type,
-                        len(data),
+                        size,
                         _original_relative_path(sha256),
                         now,
                     ),
@@ -328,6 +362,8 @@ def _write_export_archive(
 ) -> tuple[int, int]:
     manifest_entries: list[dict[str, Any]] = []
     manifest_originals: list[dict[str, Any]] = []
+    written_originals: dict[str, int] = {}
+    organization = organization_snapshot(connection)
 
     with zipfile.ZipFile(
         temp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6
@@ -337,11 +373,14 @@ def _write_export_archive(
             canonical_id = _canonical_entry_id(entry["id"])
             body_path = f"entries/{canonical_id}.md"
             entry_originals: list[dict[str, Any]] = []
+            attachments: list[dict[str, Any]] = []
 
             originals = connection.execute(
-                "SELECT sha256, name, media_type, byte_size FROM entry_originals "
-                "WHERE entry_id = ? ORDER BY sha256",
-                (entry["id"],),
+                "SELECT sha256, name, media_type, byte_size, NULL AS attachment_id FROM entry_originals "
+                "WHERE entry_id = ? UNION ALL "
+                "SELECT sha256, name, media_type, byte_size, id FROM entry_attachments "
+                "WHERE entry_id = ? ORDER BY sha256, attachment_id",
+                (entry["id"], entry["id"]),
             ).fetchall()
             for original in originals:
                 sha256 = str(original["sha256"])
@@ -349,7 +388,12 @@ def _write_export_archive(
                     raise _ExportFailure("EXPORT_FAILED")
                 archive_path = f"originals/{sha256[:2]}/{sha256}"
                 source_path = workspace.originals_dir / sha256[:2] / sha256
-                _write_original(archive, source_path, archive_path, sha256, original["byte_size"])
+                byte_size = int(original["byte_size"])
+                if sha256 not in written_originals:
+                    _write_original(archive, source_path, archive_path, sha256, byte_size)
+                    written_originals[sha256] = byte_size
+                elif written_originals[sha256] != byte_size:
+                    raise _ExportFailure("ORIGINAL_UNAVAILABLE")
                 metadata = {
                     "sha256": sha256,
                     "name": original["name"],
@@ -358,7 +402,12 @@ def _write_export_archive(
                     "path": archive_path,
                     "entry_id": canonical_id,
                 }
-                entry_originals.append(metadata)
+                attachment_id = original["attachment_id"]
+                if attachment_id:
+                    metadata = {**metadata, "attachment_id": _canonical_entry_id(attachment_id)}
+                    attachments.append(metadata)
+                else:
+                    entry_originals.append(metadata)
                 manifest_originals.append(metadata)
 
             archive.writestr(body_path, entry["body"].encode("utf-8"))
@@ -376,11 +425,14 @@ def _write_export_archive(
                     "category": entry["category"],
                     "tags": entry["tags"],
                     "private": entry["private"],
+                    "privacy_level": entry_privacy(connection, entry["id"], entry["private"]),
                     "version": entry["version"],
                     "created_at": entry["created_at"],
                     "updated_at": entry["updated_at"],
                     "deleted_at": entry["deleted_at"],
                     "originals": entry_originals,
+                    **organization["entries"].get(entry["id"], {}),
+                    **({"attachments": attachments} if attachments else {}),
                     **memory,
                 }
             )
@@ -390,6 +442,7 @@ def _write_export_archive(
             "exported_at": utc_now(),
             "entries": manifest_entries,
             "originals": manifest_originals,
+            "categories": organization["categories"],
             **relationship_data,
         }
         archive.writestr(
@@ -397,7 +450,7 @@ def _write_export_archive(
             json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
         )
 
-    return len(manifest_entries), len(manifest_originals)
+    return len(manifest_entries), len(written_originals)
 
 
 def _write_original(
@@ -444,6 +497,28 @@ def create_workspace_files_router(workspace: Workspace) -> APIRouter:
     @router.post("/imports")
     def import_files(payload: ImportRequest) -> list[dict[str, Any]]:
         return [_import_one(workspace, raw_path) for raw_path in payload.paths]
+
+    @router.post("/imports/folder")
+    def list_import_folder(payload: FolderImportRequest) -> list[str]:
+        directory = Path(payload.path)
+        try:
+            if not directory.is_absolute() or not directory.is_dir():
+                raise HTTPException(status_code=400, detail="IMPORT_FOLDER_INVALID")
+            directory = directory.resolve(strict=True)
+            if directory.is_relative_to(workspace.data_dir):
+                raise HTTPException(status_code=400, detail="IMPORT_FOLDER_INVALID")
+            paths: list[str] = []
+            for root, children, files in directory.walk(on_error=_raise_walk_error):
+                children[:] = sorted(name for name in children if not _skip_import_path(root / name, workspace))
+                for name in sorted(files):
+                    file = root / name
+                    if file.suffix.lower() in SUPPORTED_EXTENSIONS and not _skip_import_path(file, workspace):
+                        paths.append(str(file))
+                        if len(paths) > MAX_FOLDER_FILES:
+                            raise HTTPException(status_code=422, detail="IMPORT_FOLDER_TOO_LARGE")
+            return paths
+        except OSError:
+            raise HTTPException(status_code=400, detail="IMPORT_FOLDER_UNAVAILABLE") from None
 
     @router.post("/exports")
     def export_workspace(payload: ExportRequest) -> dict[str, Any]:
@@ -495,3 +570,11 @@ def create_workspace_files_router(workspace: Workspace) -> APIRouter:
         }
 
     return router
+
+
+def _skip_import_path(path: Path, workspace: Workspace) -> bool:
+    return path == workspace.data_dir or path.is_symlink() or path.is_junction()
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise error

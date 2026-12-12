@@ -18,9 +18,11 @@ from typing import Any, Iterator, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from markdown_projection import create_markdown_schema, queue_markdown_repair
+from privacy import PrivacyLevel, create_privacy_schema, entry_privacy, set_entry_privacy, strongest_privacy
 from search import rebuild_search_index, sync_search_entry
 
-DATA_VERSION = 4
+DATA_VERSION = 11
 DATABASE_FILENAME = "zhiji.sqlite3"
 ORIGINALS_DIRNAME = "originals"
 STAGING_DIRNAME = "staging"
@@ -70,6 +72,38 @@ SCHEMA_V1: tuple[str, ...] = (
     """,
     "CREATE INDEX entry_originals_entry_index ON entry_originals (entry_id)",
 )
+
+ENTRY_REVISION_COLUMNS = "kind, title, body, event_date, category, tags, is_private"
+ENTRY_REVISIONS_SCHEMA = """
+    CREATE TABLE entry_revisions (
+        entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL CHECK (version >= 1),
+        kind TEXT NOT NULL CHECK (kind IN ('note', 'journal')),
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        event_date TEXT,
+        category TEXT,
+        tags TEXT NOT NULL,
+        is_private INTEGER NOT NULL CHECK (is_private IN (0, 1)),
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (entry_id, version),
+        CHECK (kind <> 'journal' OR event_date IS NOT NULL)
+    )
+"""
+
+ATTACHMENTS_SCHEMA = """
+    CREATE TABLE entry_attachments (
+        id TEXT PRIMARY KEY NOT NULL,
+        entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+        sha256 TEXT NOT NULL,
+        name TEXT NOT NULL,
+        media_type TEXT NOT NULL,
+        byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
+        relative_path TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (entry_id, sha256)
+    )
+"""
 
 
 class WorkspaceError(Exception):
@@ -156,6 +190,8 @@ def open_workspace(data_dir: Path) -> Workspace:
     try:
         _initialize_database(workspace)
         _clear_staging(workspace)
+        with write_transaction(workspace) as connection:
+            queue_markdown_repair(connection)
     except WorkspaceError:
         raise
     except (OSError, sqlite3.Error):
@@ -197,6 +233,26 @@ def _initialize_database(workspace: Workspace) -> None:
                 from relationships import create_relationship_schema
 
                 create_relationship_schema(connection)
+            if version < 5:
+                connection.execute(ENTRY_REVISIONS_SCHEMA)
+            if version < 6:
+                connection.execute(ATTACHMENTS_SCHEMA)
+            if version < 7:
+                from organization import create_organization_schema
+
+                create_organization_schema(connection)
+            if version < 8:
+                from cloud_audit import create_audit_schema
+
+                create_audit_schema(connection)
+            if version < 9:
+                create_privacy_schema(connection)
+            if version < 10:
+                from auto_organizer import create_organizer_schema
+
+                create_organizer_schema(connection)
+            if version < 11:
+                create_markdown_schema(connection)
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise WorkspaceError("E_DB_UNREADABLE")
             connection.execute(f"PRAGMA user_version = {DATA_VERSION}")
@@ -304,6 +360,20 @@ def _verify_schema(workspace: Workspace, version: int) -> None:
         required.update(("memory_state", "memory_revisions", "memory_source_history"))
     if version >= 4:
         required.update(("entities", "relations"))
+    if version >= 5:
+        required.add("entry_revisions")
+    if version >= 6:
+        required.add("entry_attachments")
+    if version >= 7:
+        required.update(("categories", "entry_categories", "entry_organization"))
+    if version >= 8:
+        required.update(("cloud_audit", "cloud_audit_sources"))
+    if version >= 9:
+        required.update(("entry_private_mode", "revision_private_mode"))
+    if version >= 10:
+        required.update(("automatic_consent", "automatic_results"))
+    if version >= 11:
+        required.add("markdown_pending")
     if not required <= names:
         raise WorkspaceError("E_DB_UNREADABLE")
 
@@ -333,6 +403,7 @@ class EntryCreate(BaseModel):
     category: str | None = None
     tags: list[str] = Field(default_factory=list)
     private: bool = False
+    privacy_level: PrivacyLevel | None = None
 
     @field_validator("title")
     @classmethod
@@ -397,6 +468,14 @@ class EntryCreate(BaseModel):
             raise ValueError("journal entries require event_date")
         return self
 
+    @model_validator(mode="after")
+    def _apply_privacy_level(self) -> "EntryCreate":
+        if self.privacy_level is not None:
+            if self.kind == "memory":
+                raise ValueError("memory privacy follows its sources")
+            self.private = self.privacy_level != "normal"
+        return self
+
 
 class EntryUpdate(EntryCreate):
     expected_version: int = Field(ge=1)
@@ -406,6 +485,10 @@ class VersionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_version: int = Field(ge=1)
+
+
+class EntryRevisionRestore(VersionRequest):
+    version: int = Field(ge=1)
 
 
 def _dump_tags(tags: list[str]) -> str:
@@ -461,8 +544,93 @@ def _load_state(
     return int(row["version"]), row["deleted_at"], row["kind"]
 
 
+def _regular_entry(connection: sqlite3.Connection, entry_id: str) -> sqlite3.Row:
+    row = connection.execute(
+        f"SELECT {ENTRY_COLUMNS} FROM entries WHERE id = ? AND {VISIBLE_ENTRY}", (entry_id,)
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="ENTRY_NOT_FOUND")
+    if row["kind"] == "memory":
+        raise HTTPException(status_code=409, detail="MEMORY_EDITOR_REQUIRED")
+    return row
+
+
+def _save_current_revision(connection: sqlite3.Connection, entry_id: str) -> None:
+    connection.execute(
+        f"INSERT INTO entry_revisions (entry_id, version, {ENTRY_REVISION_COLUMNS}, updated_at) "
+        f"SELECT id, version, {ENTRY_REVISION_COLUMNS}, updated_at FROM entries WHERE id = ?",
+        (entry_id,),
+    )
+    connection.execute(
+        "INSERT INTO revision_private_mode (entry_id, version) "
+        "SELECT e.id, e.version FROM entries e JOIN entry_private_mode p ON p.entry_id = e.id WHERE e.id = ?",
+        (entry_id,),
+    )
+
+
+def _find_revision(connection: sqlite3.Connection, entry_id: str, version: int) -> sqlite3.Row:
+    revision = connection.execute(
+        "SELECT r.*, EXISTS (SELECT 1 FROM revision_private_mode p WHERE p.entry_id = r.entry_id "
+        "AND p.version = r.version) AS permits_consent "
+        "FROM entry_revisions r WHERE r.entry_id = ? AND r.version = ?", (entry_id, version)
+    ).fetchone()
+    if revision is None:
+        raise HTTPException(status_code=404, detail="ENTRY_REVISION_NOT_FOUND")
+    return revision
+
+
+def _revision_snapshot(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "kind": row["kind"], "title": row["title"], "body": row["body"],
+        "event_date": row["event_date"], "category": row["category"],
+        "tags": json.loads(row["tags"]), "private": bool(row["is_private"]),
+    }
+
+
+def _historical_privacy(row: sqlite3.Row) -> PrivacyLevel:
+    if not row["is_private"]:
+        return "normal"
+    return "private" if row["permits_consent"] else "local_only"
+
+
+def _check_editable_version(current: sqlite3.Row, expected_version: int) -> None:
+    if current["deleted_at"] is not None:
+        raise HTTPException(status_code=409, detail="ENTRY_STATE_CONFLICT")
+    if current["version"] != expected_version:
+        raise HTTPException(status_code=409, detail="VERSION_CONFLICT")
+
+
+def _replace_entry(
+    connection: sqlite3.Connection, current: sqlite3.Row, payload: EntryCreate
+) -> dict[str, Any]:
+    from memories import promote_source_privacy
+
+    entry_id = current["id"]
+    now = utc_now()
+    level = payload.privacy_level
+    if level is None:
+        if not payload.private:
+            level = "normal"
+        elif entry_privacy(connection, entry_id, bool(current["is_private"])) == "private":
+            level = "private"
+        else:
+            level = "local_only"
+    _save_current_revision(connection, entry_id)
+    connection.execute(
+        "UPDATE entries SET kind = ?, title = ?, body = ?, event_date = ?, "
+        "category = ?, tags = ?, is_private = ?, version = version + 1, updated_at = ? "
+        "WHERE id = ?",
+        (*_payload_values(payload), now, entry_id),
+    )
+    set_entry_privacy(connection, entry_id, level)
+    if payload.private:
+        promote_source_privacy(connection, entry_id, now)
+    sync_search_entry(connection, entry_id)
+    return {**row_to_entry(_regular_entry(connection, entry_id)), "privacy_level": level}
+
+
 def create_entry_router(workspace: Workspace) -> APIRouter:
-    from memories import memory_details, promote_source_privacy
+    from memories import memory_details
 
     router = APIRouter()
 
@@ -489,12 +657,14 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
             entry = row_to_entry(row)
             if entry["kind"] == "memory":
                 entry["memory"] = memory_details(connection, entry_id)
+            entry["privacy_level"] = entry_privacy(connection, entry_id, entry["private"])
             return entry
 
     @router.post("/entries", status_code=201)
     def create_entry(payload: EntryCreate) -> dict[str, Any]:
         entry_id = str(uuid.uuid4())
         now = utc_now()
+        level = payload.privacy_level or ("local_only" if payload.private else "normal")
         with write_transaction(workspace) as connection:
             connection.execute(
                 "INSERT INTO entries "
@@ -504,49 +674,62 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
                 (entry_id, *_payload_values(payload), now, now),
             )
             sync_search_entry(connection, entry_id)
+            set_entry_privacy(connection, entry_id, level)
             row = connection.execute(
                 f"SELECT {ENTRY_COLUMNS} FROM entries WHERE id = ?", (entry_id,)
             ).fetchone()
-        return row_to_entry(row)
+        return {**row_to_entry(row), "privacy_level": level}
 
     @router.put("/entries/{entry_id}")
     def update_entry(entry_id: str, payload: EntryUpdate) -> dict[str, Any]:
         with write_transaction(workspace) as connection:
-            version, deleted_at, kind = _load_state(connection, entry_id)
-            if kind == "memory":
-                raise HTTPException(status_code=409, detail="MEMORY_EDITOR_REQUIRED")
-            if deleted_at is not None:
-                raise HTTPException(
-                    status_code=409, detail="ENTRY_STATE_CONFLICT"
-                )
-            if version != payload.expected_version:
-                raise HTTPException(status_code=409, detail="VERSION_CONFLICT")
-            now = utc_now()
-            next_version = version + 1
-            connection.execute(
-                "UPDATE entries SET kind = ?, title = ?, body = ?, event_date = ?, "
-                "category = ?, tags = ?, is_private = ?, version = ?, updated_at = ? "
-                "WHERE id = ?",
-                (*_payload_values(payload), next_version, now, entry_id),
+            current = _regular_entry(connection, entry_id)
+            _check_editable_version(current, payload.expected_version)
+            return _replace_entry(connection, current, payload)
+
+    @router.get("/entries/{entry_id}/history")
+    def entry_history(entry_id: str) -> list[dict[str, Any]]:
+        with read_connection(workspace) as connection:
+            current = _regular_entry(connection, entry_id)
+            previous = connection.execute(
+                "SELECT version, updated_at FROM entry_revisions "
+                "WHERE entry_id = ? ORDER BY version DESC", (entry_id,)
+            ).fetchall()
+        return [{"version": row["version"], "saved_at": row["updated_at"]} for row in (current, *previous)]
+
+    @router.get("/entries/{entry_id}/history/{version}")
+    def entry_revision(entry_id: str, version: int) -> dict[str, Any]:
+        with read_connection(workspace) as connection:
+            current = _regular_entry(connection, entry_id)
+            row = current if version == current["version"] else _find_revision(connection, entry_id, version)
+            snapshot = _revision_snapshot(row)
+            level = entry_privacy(connection, entry_id, snapshot["private"]) if row is current else _historical_privacy(row)
+            return {"version": version, "saved_at": row["updated_at"], "snapshot": {**snapshot, "privacy_level": level}}
+
+    @router.post("/entries/{entry_id}/history/restore")
+    def restore_entry_revision(entry_id: str, payload: EntryRevisionRestore) -> dict[str, Any]:
+        with write_transaction(workspace) as connection:
+            current = _regular_entry(connection, entry_id)
+            _check_editable_version(current, payload.expected_version)
+            revision = _find_revision(connection, entry_id, payload.version)
+            snapshot = _revision_snapshot(revision)
+            snapshot["privacy_level"] = strongest_privacy(
+                entry_privacy(connection, entry_id, bool(current["is_private"])), _historical_privacy(revision),
             )
-            if payload.private:
-                promote_source_privacy(connection, entry_id, now)
-            sync_search_entry(connection, entry_id)
-            row = connection.execute(
-                f"SELECT {ENTRY_COLUMNS} FROM entries WHERE id = ?", (entry_id,)
-            ).fetchone()
-        return row_to_entry(row)
+            return _replace_entry(connection, current, EntryCreate.model_validate(snapshot))
 
     @router.post("/entries/{entry_id}/trash")
     def trash_entry(entry_id: str, payload: VersionRequest) -> dict[str, Any]:
         with write_transaction(workspace) as connection:
-            version, deleted_at, _ = _load_state(connection, entry_id)
+            version, deleted_at, kind = _load_state(connection, entry_id)
             if deleted_at is not None:
                 raise HTTPException(
                     status_code=409, detail="ENTRY_STATE_CONFLICT"
                 )
             if version != payload.expected_version:
                 raise HTTPException(status_code=409, detail="VERSION_CONFLICT")
+            if kind != "memory":
+                _save_current_revision(connection, entry_id)
             now = utc_now()
             connection.execute(
                 "UPDATE entries SET deleted_at = ?, updated_at = ?, "

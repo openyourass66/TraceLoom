@@ -22,20 +22,18 @@ from pathlib import Path
 from typing import Any, Callable, Literal, NoReturn, Protocol
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator
 
 from cloud_workflow import (
-    SUMMARY_CLOUD_ENDPOINT,
-    SUMMARY_CLOUD_LEDGER_FILENAME,
     SUMMARY_CLOUD_LIMIT_SCALE,
-    SUMMARY_CLOUD_PROVIDER,
     open_cloud_ledger,
     run_cloud_request,
 )
 from entries import VISIBLE_ENTRY, Workspace, read_connection
+from model_settings import ModelSettings, select_profile
+from privacy import entry_privacy
 from relationships import UUID_PATTERN
 from summary_deepseek import (
-    RESERVATION_MICROUSD,
     DeepSeekConfigError,
     DeepSeekProfile,
     DeepSeekResult,
@@ -85,6 +83,8 @@ class _Preview:
     created_at: float
     mode: SummaryMode = "simulation"
     fingerprint: str | None = None
+    allow_private: bool = False
+    profile_id: str | None = None
 
 
 class _PreviewCache:
@@ -135,6 +135,8 @@ class SummaryPreviewRequest(BaseModel):
     entry_id: StrictStr
     version: StrictInt = Field(ge=1)
     mode: SummaryMode = "simulation"
+    allow_private: StrictBool = False
+    profile_id: StrictStr | None = Field(default=None, max_length=36)
 
     @field_validator("entry_id")
     @classmethod
@@ -193,7 +195,9 @@ def _source_payload(
     }
 
 
-def _read_source_row(connection: sqlite3.Connection, entry_id: str) -> sqlite3.Row:
+def _read_source_row(
+    connection: sqlite3.Connection, entry_id: str, mode: SummaryMode, allow_private: bool,
+) -> sqlite3.Row:
     row = connection.execute(
         "SELECT id, kind, title, body, version, is_private, deleted_at "
         "FROM entries WHERE id = ? AND " + VISIBLE_ENTRY,
@@ -205,7 +209,8 @@ def _read_source_row(connection: sqlite3.Connection, entry_id: str) -> sqlite3.R
         or row["deleted_at"] is not None
     ):
         _fail(404, "SUMMARY_SOURCE_UNAVAILABLE")
-    if bool(row["is_private"]):
+    level = entry_privacy(connection, entry_id, bool(row["is_private"]))
+    if level != "normal" and not (allow_private and (mode == "simulation" or level == "private")):
         _fail(403, "SUMMARY_SOURCE_PRIVATE")
     return row
 
@@ -224,10 +229,11 @@ def _preview_source(row: sqlite3.Row, requested_version: int) -> dict[str, Any]:
 
 
 def _read_checked_source(
-    workspace: Workspace, entry_id: str, version: int
+    workspace: Workspace, entry_id: str, version: int,
+    mode: SummaryMode = "simulation", allow_private: bool = False,
 ) -> dict[str, Any]:
     with read_connection(workspace) as connection:
-        row = _read_source_row(connection, entry_id)
+        row = _read_source_row(connection, entry_id, mode, allow_private)
         return _preview_source(row, version)
 
 
@@ -237,6 +243,7 @@ def create_summary_router(
     *,
     generate: GenerateCallable = simulate_summary,
     load_cloud: LoadCloudCallable = load_deepseek,
+    model_settings: ModelSettings | None = None,
     generate_cloud: GenerateCloudCallable = summarize,
 ) -> APIRouter:
     """Create the fixed summary routes for one workspace and two ledgers."""
@@ -255,18 +262,16 @@ def create_summary_router(
             _fail(409, "SUMMARY_USAGE_UNAVAILABLE")
         return {"mode": mode, **usage}
 
-    def load_cloud_profile() -> DeepSeekProfile:
+    def load_cloud_profile(profile_id: str | None) -> DeepSeekProfile:
         try:
-            return load_cloud()
+            return select_profile(model_settings, "summary", profile_id, load_cloud)
         except DeepSeekConfigError:
             _fail(409, "SUMMARY_CLOUD_CONFIG_UNAVAILABLE")
 
     def generate_simulation(preview: _Preview) -> dict[str, Any]:
         # Entry writes share this lock, including updates to source privacy.
         with workspace.lock:
-            source = _read_checked_source(
-                workspace, preview.entry_id, preview.version
-            )
+            source = _read_checked_source(workspace, preview.entry_id, preview.version, preview.mode, preview.allow_private)
             if source["title"] != preview.title or source["excerpt"] != preview.excerpt:
                 _fail(409, "SUMMARY_SOURCE_CHANGED")
 
@@ -316,10 +321,10 @@ def create_summary_router(
         }
 
     def checked_profile(preview: _Preview) -> DeepSeekProfile:
-        source = _read_checked_source(workspace, preview.entry_id, preview.version)
+        source = _read_checked_source(workspace, preview.entry_id, preview.version, preview.mode, preview.allow_private)
         if source["title"] != preview.title or source["excerpt"] != preview.excerpt:
             _fail(409, "SUMMARY_SOURCE_CHANGED")
-        profile = load_cloud_profile()
+        profile = load_cloud_profile(preview.profile_id)
         if profile.fingerprint != preview.fingerprint:
             _fail(409, "SUMMARY_CLOUD_CONFIG_CHANGED")
         return profile
@@ -336,7 +341,8 @@ def create_summary_router(
             )
 
         result, usage = run_cloud_request(
-            workspace, cloud_store, preview.preview_id, check, invoke
+            workspace, cloud_store, preview.preview_id, check, invoke,
+            workflow="summary", source_ids=(preview.entry_id,),
         )
 
         raw_text = getattr(result, "text", "")
@@ -346,9 +352,7 @@ def create_summary_router(
         # The charge is settled before this recheck; a source change during the
         # call must not refund money the provider already earned.
         with workspace.lock:
-            current_source = _read_checked_source(
-                workspace, preview.entry_id, preview.version
-            )
+            current_source = _read_checked_source(workspace, preview.entry_id, preview.version, preview.mode, preview.allow_private)
             if (
                 current_source["title"] != preview.title
                 or current_source["excerpt"] != preview.excerpt
@@ -394,27 +398,29 @@ def create_summary_router(
 
     @router.post("/summary/preview")
     def summary_preview(payload: SummaryPreviewRequest) -> dict[str, Any]:
-        source = _read_checked_source(workspace, payload.entry_id, payload.version)
+        source = _read_checked_source(workspace, payload.entry_id, payload.version, payload.mode, payload.allow_private)
 
         if payload.mode == "deepseek":
-            profile = load_cloud_profile()
+            profile = load_cloud_profile(payload.profile_id)
             preview = _Preview(
                 preview_id=str(uuid.uuid4()),
                 entry_id=source["entry_id"],
                 version=source["version"],
                 title=source["title"],
                 excerpt=source["excerpt"],
-                estimated_points=RESERVATION_MICROUSD,
+                estimated_points=profile.reservation,
                 created_at=time.monotonic(),
                 mode="deepseek",
                 fingerprint=profile.fingerprint,
+                allow_private=payload.allow_private,
+                profile_id=payload.profile_id,
             )
             previews.add(preview)
             return {
                 "preview_id": preview.preview_id,
-                "provider": SUMMARY_CLOUD_PROVIDER,
+                "provider": profile.provider,
                 "model": profile.model,
-                "endpoint": SUMMARY_CLOUD_ENDPOINT,
+                "endpoint": profile.url,
                 "source": source,
                 "estimated_points": preview.estimated_points,
                 "usage": usage_for("deepseek"),
@@ -431,6 +437,7 @@ def create_summary_router(
             estimated_points=points,
             created_at=time.monotonic(),
             mode="simulation",
+            allow_private=payload.allow_private,
         )
         previews.add(preview)
         return {
@@ -451,5 +458,9 @@ def create_summary_router(
         if preview.mode == "deepseek":
             return generate_deepseek(preview)
         return generate_simulation(preview)
+
+    @router.post("/summary/cancel")
+    def summary_cancel(payload: SummaryGenerateRequest) -> dict[str, bool]:
+        return {"canceled": previews.take(payload.preview_id) is not None}
 
     return router

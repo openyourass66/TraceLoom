@@ -145,12 +145,15 @@ def verify_transport(root):
 
 
 def verify_workflow(root, path):
+    from cloud_audit import create_cloud_audit_router
+
     workspace = open_workspace(root / "workspace")
     routes = create_entry_router(workspace).routes
     create = next(route.endpoint for route in routes if route.path == "/entries" and "POST" in route.methods)
     update = next(route.endpoint for route in routes if route.path == "/entries/{entry_id}" and "PUT" in route.methods)
     entry = create(EntryCreate(kind="note", title="公开资料", body="先核对资料，再确认保存。"))
     sent = []
+    request_bodies = []
     started, finish = Event(), Event()
     scenario = "normal"
 
@@ -162,6 +165,7 @@ def verify_workflow(root, path):
 
         def request(self, method, url, body=None, headers=None):
             sent.append(json.loads(json.loads(body)["input"]))
+            request_bodies.append(body)
             super().request(method, url, body, headers)
 
         def getresponse(self):
@@ -182,11 +186,12 @@ def verify_workflow(root, path):
 
     router = create_summary_router(workspace, load_cloud=lambda: load_deepseek(path), generate_cloud=generate)
     endpoint = {route.path.rsplit("/", 1)[-1]: route.endpoint for route in router.routes}
+    audit_list, audit_detail = [route.endpoint for route in create_cloud_audit_router(workspace).routes]
     mode = SummaryStatusRequest(mode="deepseek")
 
-    def preview(item=entry):
+    def preview(item=entry, *, allow_private=False, mode="deepseek"):
         return endpoint["preview"](SummaryPreviewRequest(
-            entry_id=item["id"], version=item["version"], mode="deepseek",
+            entry_id=item["id"], version=item["version"], mode=mode, allow_private=allow_private,
         ))
 
     def run(item):
@@ -205,6 +210,7 @@ def verify_workflow(root, path):
     assert initial["estimated_points"] == RESERVATION_MICROUSD
     expect(initial, "SUMMARY_BUDGET_EXCEEDED")
     assert not sent
+    assert audit_list()["records"] == []
     endpoint["budget"](SummaryBudgetRequest(monthly_limit=1_000_000, mode="deepseek"))
     assert endpoint["status"]()["monthly_limit"] == 0
     assert endpoint["status"](mode)["monthly_limit"] == 1_000_000
@@ -242,6 +248,11 @@ def verify_workflow(root, path):
     assert result["source"] == fresh["source"]
     assert len(sent) == 1
     assert set(sent[0].values()) == {fresh["source"]["title"], fresh["source"]["excerpt"]}
+    (record,) = audit_list()["records"]
+    assert record["workflow"] == "summary" and record["status"] == "responded"
+    assert not record["is_private"] and "request_body" not in record
+    audited = audit_detail(record["id"])["request_body"]
+    assert audited.encode() == request_bodies[0] and FIXTURE_TOKEN not in audited
     awaiting = preview(public)
     scenario = "handshake"
     started.clear()
@@ -258,6 +269,8 @@ def verify_workflow(root, path):
             finish.set()
         pending.result(timeout=5)
     assert len(sent) == 1 and endpoint["status"](mode)["reserved"] == 0
+    (private_record,) = audit_list()["records"]
+    assert private_record["is_private"]
     public = update(entry["id"], EntryUpdate(
         kind="note", title=entry["title"], body=entry["body"],
         expected_version=private["version"], private=False,
@@ -265,12 +278,49 @@ def verify_workflow(root, path):
     scenario = "rejected"
     expect(preview(public), "SUMMARY_CLOUD_AUTH")
     assert endpoint["status"](mode)["reserved"] == 0
+    assert [record["status"] for record in audit_list()["records"]] == ["rejected", "responded"]
+    assert audit_detail(record["id"])["is_private"]
+    with closing(workspace.connect()) as connection:
+        connection.execute("CREATE TRIGGER fail_audit BEFORE INSERT ON cloud_audit BEGIN SELECT RAISE(ABORT, 'test'); END")
+    scenario = "normal"
+    expect(preview(public), "CLOUD_AUDIT_UNAVAILABLE")
+    assert len(sent) == 2 and endpoint["status"](mode)["reserved"] == 0
+    with closing(workspace.connect()) as connection:
+        connection.execute("DROP TRIGGER fail_audit")
     scenario = "uncertain"
     expect(preview(public), "SUMMARY_UNCERTAIN")
     usage = endpoint["status"](mode)
     assert usage["reserved"] == RESERVATION_MICROUSD and usage["spent"] == 47
     assert endpoint["status"]()["spent"] == 0
+    restricted = create(EntryCreate(kind="note", title="合成私人记录", body="逐次授权正文", privacy_level="private"))
+    try:
+        preview(restricted)
+    except HTTPException as error:
+        assert error.detail == "SUMMARY_SOURCE_PRIVATE"
+    else:
+        raise AssertionError("expected a one-time private authorization")
+    one_use = preview(restricted, allow_private=True)
+    assert endpoint["cancel"](SummaryGenerateRequest(preview_id=one_use["preview_id"])) == {"canceled": True}
+    expect(one_use, "SUMMARY_PREVIEW_EXPIRED")
+    scenario = "normal"
+    authorized = preview(restricted, allow_private=True)
+    assert run(authorized)["source"]["entry_id"] == restricted["id"]
+    expect(authorized, "SUMMARY_PREVIEW_EXPIRED")
+    assert audit_list()["records"][0]["is_private"]
+    highest = update(restricted["id"], EntryUpdate(
+        kind="note", title=restricted["title"], body=restricted["body"],
+        expected_version=restricted["version"], privacy_level="local_only",
+    ))
+    try:
+        preview(highest, allow_private=True)
+    except HTTPException as error:
+        assert error.detail == "SUMMARY_SOURCE_PRIVATE"
+    else:
+        raise AssertionError("expected local-only restriction")
+    assert preview(highest, allow_private=True, mode="simulation")["source"]["entry_id"] == highest["id"]
     print("PASS source and profile rechecks, independent cloud budget, local writes during response, settlement and uncertain reserve", flush=True)
+    print("PASS exact audit payload, privacy inheritance, and audit failure blocks dispatch", flush=True)
+    print("PASS private consent, explicit revocation, one-time use and local-only simulation", flush=True)
 
 
 if __name__ == "__main__":

@@ -1,13 +1,13 @@
 """Previewed, source-grounded memory candidates.
 
-A preview freezes the exact public note or journal excerpt the caller selected
+A preview freezes the exact authorized note or journal excerpt the caller selected
 and the current profile fingerprint.  Generating consumes that one-time ticket,
 rechecks the source and all forgotten source references before reserving budget
 and again after the TLS handshake before any source bytes are sent.  The
 provider response is untrusted JSON: exactly one optional candidate is accepted
 and no source metadata supplied by the model is used.
 
-Nothing here writes the business database.  A confirmed candidate is handed to
+Candidate generation records dispatch in the cloud audit. A confirmed candidate is handed to
 the ordinary manual memory editor, which owns the existing write, privacy,
 revision, lock and forget rules.
 """
@@ -27,6 +27,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     StrictInt,
     StrictStr,
     field_validator,
@@ -40,6 +41,8 @@ from cloud_workflow import (
 )
 from entries import VISIBLE_ENTRY, Workspace, read_connection
 from memories import _load_sources
+from model_settings import ModelSettings, select_profile
+from privacy import entry_privacy
 from relationships import UUID_PATTERN
 from summary_deepseek import (
     DEEPSEEK_MODEL,
@@ -67,6 +70,8 @@ class _CandidatePreview:
     source: dict[str, Any]
     fingerprint: str
     created_at: float
+    allow_private: bool = False
+    profile_id: str | None = None
 
 
 class _CandidatePreviewCache:
@@ -105,6 +110,8 @@ class MemoryCandidatePreviewRequest(BaseModel):
     version: StrictInt = Field(ge=1)
     start: StrictInt
     end: StrictInt
+    allow_private: StrictBool = False
+    profile_id: StrictStr | None = Field(default=None, max_length=36)
 
     @field_validator("entry_id")
     @classmethod
@@ -227,8 +234,9 @@ def _read_candidate_source(
     version: int,
     start: int,
     end: int,
+    allow_private: bool = False,
 ) -> dict[str, Any]:
-    """Validate one public active original range and return its exact snapshot."""
+    """Validate an authorized active range and return its exact snapshot."""
 
     row = connection.execute(
         "SELECT id, kind, title, body, version, is_private, deleted_at "
@@ -241,7 +249,8 @@ def _read_candidate_source(
         or row["kind"] not in CANDIDATE_ENTRY_KINDS
     ):
         _fail(404, "CANDIDATE_SOURCE_UNAVAILABLE")
-    if bool(row["is_private"]):
+    level = entry_privacy(connection, entry_id, bool(row["is_private"]))
+    if level != "normal" and not (allow_private and level == "private"):
         _fail(403, "CANDIDATE_SOURCE_PRIVATE")
     if int(row["version"]) != version:
         _fail(409, "CANDIDATE_SOURCE_CHANGED")
@@ -271,14 +280,14 @@ def _read_candidate_source(
 
 
 def _read_checked_source(
-    workspace: Workspace, entry_id: str, version: int, start: int, end: int
+    workspace: Workspace, entry_id: str, version: int, start: int, end: int, allow_private: bool = False,
 ) -> dict[str, Any]:
     with read_connection(workspace) as connection:
-        return _read_candidate_source(connection, entry_id, version, start, end)
+        return _read_candidate_source(connection, entry_id, version, start, end, allow_private)
 
 
 def _verify_source(
-    workspace: Workspace, snapshot: dict[str, Any]
+    workspace: Workspace, snapshot: dict[str, Any], allow_private: bool,
 ) -> None:
     current = _read_checked_source(
         workspace,
@@ -286,6 +295,7 @@ def _verify_source(
         int(snapshot["version"]),
         int(snapshot["start"]),
         int(snapshot["end"]),
+        allow_private,
     )
     if current != snapshot:
         _fail(409, "CANDIDATE_SOURCE_CHANGED")
@@ -365,6 +375,7 @@ def create_memory_candidates_router(
     usage_dir: Path | None = None,
     *,
     load_cloud: Any = load_deepseek,
+    model_settings: ModelSettings | None = None,
     generate_cloud: Any = suggest_memory,
 ) -> APIRouter:
     """Create the fixed memory-candidate routes for one workspace."""
@@ -390,9 +401,10 @@ def create_memory_candidates_router(
             payload.version,
             payload.start,
             payload.end,
+            payload.allow_private,
         )
         usage_snapshot = usage()
-        profile = _try_load_profile(load_cloud)
+        profile = _try_load_profile(lambda: select_profile(model_settings, "memory_candidate", payload.profile_id, load_cloud))
 
         preview_id: str | None = None
         if profile is not None:
@@ -401,6 +413,8 @@ def create_memory_candidates_router(
                 source=dict(source),
                 fingerprint=profile.fingerprint,
                 created_at=time.monotonic(),
+                allow_private=payload.allow_private,
+                profile_id=payload.profile_id,
             )
             previews.add(preview)
             preview_id = preview.preview_id
@@ -408,10 +422,10 @@ def create_memory_candidates_router(
         return {
             "preview_id": preview_id,
             "source": source,
-            "provider": SUMMARY_CLOUD_PROVIDER,
-            "model": DEEPSEEK_MODEL,
-            "endpoint": SUMMARY_CLOUD_ENDPOINT,
-            "estimated_points": RESERVATION_MICROUSD,
+            "provider": profile.provider if profile else SUMMARY_CLOUD_PROVIDER,
+            "model": profile.model if profile else DEEPSEEK_MODEL,
+            "endpoint": profile.url if profile else SUMMARY_CLOUD_ENDPOINT,
+            "estimated_points": profile.reservation if profile else RESERVATION_MICROUSD,
             "configured": profile is not None,
             "usage": usage_snapshot,
         }
@@ -425,10 +439,10 @@ def create_memory_candidates_router(
             _fail(410, "CANDIDATE_PREVIEW_EXPIRED")
 
         def check() -> DeepSeekProfile:
-            profile = _load_profile(load_cloud)
+            profile = _load_profile(lambda: select_profile(model_settings, "memory_candidate", preview.profile_id, load_cloud))
             if profile.fingerprint != preview.fingerprint:
                 _fail(409, "SUMMARY_CLOUD_CONFIG_CHANGED")
-            _verify_source(workspace, preview.source)
+            _verify_source(workspace, preview.source, preview.allow_private)
             return profile
 
         def invoke(
@@ -442,13 +456,14 @@ def create_memory_candidates_router(
             )
 
         result, usage_snapshot = run_cloud_request(
-            workspace, cloud_store, preview.preview_id, check, invoke
+            workspace, cloud_store, preview.preview_id, check, invoke,
+            workflow="memory_candidate", source_ids=(preview.source["entry_id"],),
         )
 
         # The charge is settled.  A source or forgotten reference that changed
         # during the call must not be shown, but it is not refunded.
         with workspace.lock:
-            _verify_source(workspace, preview.source)
+            _verify_source(workspace, preview.source, preview.allow_private)
 
         candidate = _parse_candidate(result.text)
         return {
@@ -456,5 +471,9 @@ def create_memory_candidates_router(
             "source": dict(preview.source),
             "usage": usage_snapshot,
         }
+
+    @router.post("/memory-candidates/cancel")
+    def memory_candidate_cancel(payload: MemoryCandidateGenerateRequest) -> dict[str, bool]:
+        return {"canceled": previews.take(payload.preview_id) is not None}
 
     return router

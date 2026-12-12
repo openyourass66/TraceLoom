@@ -970,13 +970,33 @@ button:disabled {
 }
 
 .library-entities {
+  display: flex;
+  flex-wrap: wrap;
   padding: 0 12px 6px;
 }
 
 .library-entities .command-button {
   justify-content: flex-start;
-  min-width: 60px;
 }
+
+.library-entities .command-button[aria-current="page"] {
+  background: var(--active);
+}
+
+.library-organization {
+  display: flex;
+  gap: 5px;
+  padding: 0 12px 6px;
+}
+
+.library-organization select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.clipboard-dialog { width: min(38rem, calc(100% - 2rem)); }
+.clipboard-fields { display: grid; gap: .45rem; }
+.clipboard-fields textarea { resize: vertical; }
 
 .dialog__header,
 .confirmation-dialog__actions {

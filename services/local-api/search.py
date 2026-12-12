@@ -219,6 +219,8 @@ class SearchRequest(BaseModel):
     date_from: str | None = None
     date_to: str | None = None
     tag: str | None = Field(default=None, max_length=64)
+    category: str | None = Field(default=None, max_length=100)
+    organization: Literal["active", "favorite", "archived"] | None = None
     limit: int = Field(default=30, ge=1, le=50)
     offset: int = Field(default=0, ge=0, le=2_147_483_647)
 
@@ -284,6 +286,18 @@ def create_search_router(workspace: Workspace) -> APIRouter:
                 "WHERE tag_value.value = :tag)"
             )
             params["tag"] = _normalize(payload.tag)
+        if payload.category is not None:
+            clauses.append(
+                "(e.category = :category OR EXISTS (SELECT 1 FROM entry_categories c "
+                "WHERE c.entry_id = e.id AND c.category = :category))"
+            )
+            params["category"] = payload.category
+        if payload.organization in ("active", "favorite"):
+            clauses.append("NOT EXISTS (SELECT 1 FROM entry_organization o WHERE o.entry_id = e.id AND o.archived = 1)")
+        if payload.organization == "favorite":
+            clauses.append("EXISTS (SELECT 1 FROM entry_organization o WHERE o.entry_id = e.id AND o.favorite = 1)")
+        if payload.organization == "archived":
+            clauses.append("EXISTS (SELECT 1 FROM entry_organization o WHERE o.entry_id = e.id AND o.archived = 1)")
         literal_match = "(instr(title_norm, :q) > 0 OR instr(body_norm, :q) > 0)"
         if uses_fts:
             params["match"] = _literal_fts_phrase(query_norm)

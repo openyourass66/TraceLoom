@@ -39,6 +39,7 @@ from entries import (
     utc_now,
     write_transaction,
 )
+from privacy import PrivacyLevel, entry_privacy, set_entry_privacy, strongest_privacy
 from search import sync_search_entry
 
 if TYPE_CHECKING:
@@ -240,19 +241,19 @@ def _load_state(
 
 def _source_privacy(
     connection: sqlite3.Connection, entry_id: str
-) -> bool:
+) -> PrivacyLevel:
     row = connection.execute(
         "SELECT is_private FROM entries WHERE id = ?", (entry_id,)
     ).fetchone()
-    return bool(row is not None and row["is_private"])
+    return entry_privacy(connection, entry_id, bool(row is not None and row["is_private"]))
 
 
 def _resolve_source(
     connection: sqlite3.Connection,
     request: MemorySourceRequest,
     existing: dict[tuple[Any, Any, Any, Any], dict[str, Any]],
-) -> tuple[dict[str, Any], bool]:
-    """Return the source snapshot and whether its current entry is private.
+) -> tuple[dict[str, Any], PrivacyLevel]:
+    """Return the source snapshot and its current entry privacy.
 
     An identical source key already held by this memory is retained verbatim,
     even when the original entry has since changed or moved to the trash.  A
@@ -300,7 +301,7 @@ def _resolve_source(
             excerpt,
             str(row["title"]),
         ),
-        bool(row["is_private"]),
+        entry_privacy(connection, request.entry_id, bool(row["is_private"])),
     )
 
 
@@ -308,28 +309,28 @@ def _resolve_sources(
     connection: sqlite3.Connection,
     requests: list[MemorySourceRequest],
     existing_sources: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], bool]:
+) -> tuple[list[dict[str, Any]], PrivacyLevel]:
     existing: dict[tuple[Any, Any, Any, Any], dict[str, Any]] = {}
     for source in existing_sources:
         existing[_source_key(source)] = source
 
     resolved: list[dict[str, Any]] = []
     seen_entry_ids: set[str] = set()
-    any_private = False
+    privacy: PrivacyLevel = "normal"
     for request in requests:
         if request.entry_id in seen_entry_ids:
             _source_duplicate()
         seen_entry_ids.add(request.entry_id)
-        snapshot, source_private = _resolve_source(connection, request, existing)
+        snapshot, source_level = _resolve_source(connection, request, existing)
         resolved.append(snapshot)
-        any_private = any_private or source_private
-    return resolved, any_private
+        privacy = strongest_privacy(privacy, source_level)
+    return resolved, privacy
 
 
 def _snapshot_from_payload(
     payload: MemoryWrite,
     sources: list[dict[str, Any]],
-    private: bool,
+    privacy: PrivacyLevel,
 ) -> dict[str, Any]:
     return {
         "title": payload.title,
@@ -337,7 +338,8 @@ def _snapshot_from_payload(
         "event_date": payload.event_date,
         "category": payload.category,
         "tags": list(payload.tags),
-        "private": private,
+        "private": privacy != "normal",
+        "privacy_level": privacy,
         "nature": payload.nature,
         "sources": [_copy_source(source) for source in sources],
     }
@@ -359,7 +361,7 @@ def _snapshot_values(snapshot: dict[str, Any], private: bool) -> tuple[Any, ...]
 
 
 def _saved_snapshot(
-    values: tuple[Any, ...], nature: str, sources: list[dict[str, Any]]
+    values: tuple[Any, ...], nature: str, sources: list[dict[str, Any]], privacy: PrivacyLevel
 ) -> dict[str, Any]:
     _kind, title, body, event_date, category, tags, is_private = values
     return {
@@ -369,6 +371,7 @@ def _saved_snapshot(
         "category": category,
         "tags": json.loads(tags),
         "private": bool(is_private),
+        "privacy_level": privacy,
         "nature": nature,
         "sources": [_copy_source(source) for source in sources],
     }
@@ -460,6 +463,7 @@ def _entry_with_memory(
     if state is None:
         _not_found()
     entry = row_to_entry(row)
+    entry["privacy_level"] = entry_privacy(connection, memory_id, entry["private"])
     entry["memory"] = _memory_payload(connection, state)
     return entry
 
@@ -485,19 +489,31 @@ def export_memory_details(
 def promote_source_privacy(
     connection: sqlite3.Connection, source_id: str, now: str
 ) -> int:
-    """Upgrade every associated memory to private after a source becomes private.
+    """Upgrade every associated memory when its source becomes more restricted.
 
-    Privacy is one-way here: already-private memories are left untouched.  The
-    entry version advances so an edit that started from an older version raises
-    VERSION_CONFLICT, while content revisions and source snapshots are kept.
+    Each higher restriction advances the entry version so existing editors
+    cannot save against an older restriction. Content and source snapshots stay.
     """
 
-    return connection.execute(
-        "UPDATE entries SET is_private = 1, version = version + 1, updated_at = ? "
-        "WHERE is_private = 0 AND id IN "
-        "(SELECT memory_id FROM memory_source_history WHERE source_id = ?)",
-        (now, source_id),
-    ).rowcount
+    inherited = _source_privacy(connection, source_id)
+    targets = connection.execute(
+        "SELECT e.id, e.is_private FROM entries e "
+        "JOIN memory_source_history h ON h.memory_id = e.id WHERE h.source_id = ?",
+        (source_id,),
+    ).fetchall()
+    changed = 0
+    for row in targets:
+        current = entry_privacy(connection, row["id"], bool(row["is_private"]))
+        level = strongest_privacy(current, inherited)
+        if level == current:
+            continue
+        connection.execute(
+            "UPDATE entries SET is_private = 1, version = version + 1, updated_at = ? WHERE id = ?",
+            (now, row["id"]),
+        )
+        set_entry_privacy(connection, row["id"], level)
+        changed += 1
+    return changed
 
 
 def create_memory_router(workspace: Workspace) -> APIRouter:
@@ -511,12 +527,12 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
         now = utc_now()
         try:
             with write_transaction(workspace) as connection:
-                sources, inherited_private = _resolve_sources(
+                sources, inherited = _resolve_sources(
                     connection, payload.sources, []
                 )
-                private = bool(payload.private or inherited_private)
+                privacy = strongest_privacy("local_only" if payload.private else "normal", inherited)
                 values = _payload_values(
-                    payload.model_copy(update={"private": private})
+                    payload.model_copy(update={"private": privacy != "normal"})
                 )
                 connection.execute(
                     "INSERT INTO entries "
@@ -531,7 +547,8 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
                     "VALUES (?, ?, 0, NULL, ?)",
                     (memory_id, payload.nature, _dump_sources(sources)),
                 )
-                snapshot = _snapshot_from_payload(payload, sources, private)
+                set_entry_privacy(connection, memory_id, privacy)
+                snapshot = _snapshot_from_payload(payload, sources, privacy)
                 _save_revision(connection, memory_id, 1, now, snapshot)
                 _register_sources(connection, memory_id, sources)
                 sync_search_entry(connection, memory_id)
@@ -550,18 +567,18 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
                 state = _load_state(connection, memory_id, allow_deleted=False)
                 if int(state["version"]) != payload.expected_version:
                     _version_conflict()
-                sources, inherited_private = _resolve_sources(
+                sources, inherited = _resolve_sources(
                     connection,
                     payload.sources,
                     _load_sources(state["sources"]),
                 )
-                private = bool(
-                    payload.private or state["is_private"] or inherited_private
-                )
+                current = entry_privacy(connection, memory_id, bool(state["is_private"]))
+                chosen = "local_only" if payload.private and current == "normal" else current
+                privacy = strongest_privacy(chosen, inherited)
                 version = int(state["version"]) + 1
                 now = utc_now()
                 values = _payload_values(
-                    payload.model_copy(update={"private": private})
+                    payload.model_copy(update={"private": privacy != "normal"})
                 )
                 connection.execute(
                     "UPDATE entries SET kind = ?, title = ?, body = ?, "
@@ -574,7 +591,8 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
                     "WHERE entry_id = ?",
                     (payload.nature, _dump_sources(sources), memory_id),
                 )
-                snapshot = _snapshot_from_payload(payload, sources, private)
+                set_entry_privacy(connection, memory_id, privacy)
+                snapshot = _snapshot_from_payload(payload, sources, privacy)
                 _save_revision(connection, memory_id, version, now, snapshot)
                 _register_sources(connection, memory_id, sources)
                 sync_search_entry(connection, memory_id)
@@ -623,6 +641,7 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
                 # Privacy is sticky: the current final value always wins over
                 # the historical snapshot value.
                 snapshot["private"] = bool(state["is_private"])
+                snapshot["privacy_level"] = entry_privacy(connection, memory_id, snapshot["private"])
                 snapshot["sources"] = _decorate_sources(
                     connection, _load_sources(snapshot.get("sources"))
                 )
@@ -663,20 +682,17 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
                     _copy_source(source)
                     for source in _load_sources(snapshot.get("sources"))
                 ]
-                source_private = any(
-                    _source_privacy(connection, str(source.get("entry_id")))
-                    for source in sources
-                    if source.get("entry_id")
-                )
-                private = bool(
-                    state["is_private"]
-                    or snapshot.get("private")
-                    or source_private
-                )
+                historical = snapshot.get("privacy_level")
+                if historical not in ("normal", "private", "local_only"):
+                    historical = "local_only" if snapshot.get("private") else "normal"
+                privacy = strongest_privacy(entry_privacy(connection, memory_id, bool(state["is_private"])), historical)
+                for source in sources:
+                    if source["entry_id"]:
+                        privacy = strongest_privacy(privacy, _source_privacy(connection, source["entry_id"]))
                 nature = snapshot.get("nature")
                 if nature not in MEMORY_NATURES:
                     nature = state["nature"]
-                values = _snapshot_values(snapshot, private)
+                values = _snapshot_values(snapshot, privacy != "normal")
                 version = int(state["version"]) + 1
                 now = utc_now()
                 connection.execute(
@@ -690,7 +706,8 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
                     "WHERE entry_id = ?",
                     (nature, _dump_sources(sources), memory_id),
                 )
-                restored = _saved_snapshot(values, nature, sources)
+                set_entry_privacy(connection, memory_id, privacy)
+                restored = _saved_snapshot(values, nature, sources, privacy)
                 _save_revision(connection, memory_id, version, now, restored)
                 _register_sources(connection, memory_id, sources)
                 sync_search_entry(connection, memory_id)
