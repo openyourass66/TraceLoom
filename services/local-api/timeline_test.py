@@ -64,7 +64,7 @@ def verify(command, root):
 
         assert call(port, "POST", "/timeline", {}, expect=401, authorized=False)
         with closing(sqlite3.connect(database)) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone() == (11,)
+            assert connection.execute("PRAGMA user_version").fetchone() == (12,)
         assert not list((data / "backups").glob("pre-v5-*"))
 
         tied = sorted([same_a["id"], same_b["id"]])

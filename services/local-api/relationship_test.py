@@ -75,7 +75,7 @@ def verify(command, root):
             return call(port, "POST", "/exports", {"path": str(export_path), "include_private": private}, expect=expect)
 
         (backup,) = (data_dir / "backups").glob("pre-v4-*.sqlite3")
-        for path, version in ((backup, 3), (database, 11)):
+        for path, version in ((backup, 3), (database, 12)):
             with closing(sqlite3.connect(path)) as connection:
                 assert connection.execute("PRAGMA user_version").fetchone() == (version,)
                 assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
@@ -188,6 +188,8 @@ def verify(command, root):
         with ZipFile(export_path) as archive:
             manifest = json.loads(archive.read("manifest.json"))
         assert namesake["id"] not in {item["id"] for item in manifest["entities"]}
+        assert next(x for x in manifest["entities"] if x["id"] == secret["id"])["privacy_level"] == "local_only"
+        assert next(x for x in manifest["relations"] if x["id"] == later_private["id"])["privacy_level"] == "local_only"
         assert secret["id"] in {item["id"] for item in manifest["entities"]}
         assert {shared["id"], updated["id"], later_private["id"], directed["id"]} == {
             item["id"] for item in manifest["relations"]
@@ -201,10 +203,39 @@ def verify(command, root):
         assert not list(root.glob(".zhiji-export-*.tmp"))
         print("PASS archive and restore, trash and restore, forgetting, sticky privacy and ZIP filtering", flush=True)
 
+        src = call(port, "POST", "/entries", {"kind": "note", "title": "evidence", "body": "abc"}, expect=201)
+        obj = action("entity-create", {"kind": "topic", "name": "privacy", "privacy_level": "normal"})
+        target = endpoint("entity", obj)
+        edge = action("create", draft(n, target, source={"entry_id": src["id"], "version": 1}))
+        assert edge["privacy_level"] == "normal" and not edge["private"]
+        obj = action("entity-update", {**revision(obj), "name": obj["name"], "privacy_level": "private"})
+        assert obj["private"] and by_id(n, edge)["privacy_level"] == "private"
+        obj = edit_entity(obj, obj["name"])
+        assert by_id(n, edge)["privacy_level"] == "private"
+        for level in ("private", "local_only", "normal"):
+            if level == "local_only":
+                obj = action("entity-archive", revision(obj))
+            src = call(port, "PUT", f"/entries/{src['id']}", {
+                "kind": "note", "title": "evidence", "body": "abc",
+                "expected_version": src["version"], "privacy_level": level,
+            })
+            if level == "local_only":
+                obj = action("entity-restore", revision(obj))
+            expected = "private" if level == "private" else "local_only"
+            assert by_id(n, edge)["privacy_level"] == expected
+            if level == "private":
+                direct = action("create", draft(endpoint("entry", src), target))
+                assert direct["privacy_level"] == "private" and direct["private"]
+        assert by_id(target, direct)["privacy_level"] == "local_only"
+        edited = action("update", {**revision(edge), "type": "related", "source": None})
+        assert edited["privacy_level"] == "local_only" and edited["private"]
+        print("PASS exact privacy, source and endpoint promotion, sticky edits", flush=True)
+
     with backend(command, data_dir) as port:
         rows = call(port, "POST", "/relationships/list", {"endpoint": t})
         assert not rows
         persisted = call(port, "POST", "/relationships/list", {"endpoint": n})
+        assert by_id(n, edge)["privacy_level"] == "local_only"
         assert any(row["id"] == updated["id"] and row["private"] for row in persisted)
     print("PASS persistence and forgotten relation stays hidden after restart", flush=True)
 

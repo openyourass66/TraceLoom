@@ -9,6 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
+from relationships import create_relationship_schema
 from workspace_test import backend, call
 
 
@@ -26,6 +27,9 @@ def verify(command: list[str], root: Path) -> None:
     # Remove the additive tables to stage a v4 fixture.
     database_path = data / "zhiji.sqlite3"
     with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.execute("DROP TABLE relations")
+        connection.execute("DROP TABLE entities")
+        create_relationship_schema(connection)
         for action in ("insert", "update", "delete"):
             connection.execute(f"DROP TRIGGER markdown_entry_{action}")
         connection.execute("DROP TABLE markdown_pending")
@@ -59,7 +63,7 @@ def verify(command: list[str], root: Path) -> None:
 
     restore_parent = root / "恢复位置"
     restore_parent.mkdir()
-    backup = root / "知迹 v11.zip"
+    backup = root / "知迹 v12.zip"
     history_path = entry_path + "/history"
     restore_path = history_path + "/restore"
     with backend(command, data) as port:
@@ -111,7 +115,7 @@ def verify(command: list[str], root: Path) -> None:
         restored_path = Path(restored["path"])
         assert (restored_path / original_name).read_bytes() == source.read_bytes()
         with closing(sqlite3.connect(restored_path / "zhiji.sqlite3")) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone() == (11,)
+            assert connection.execute("PRAGMA user_version").fetchone() == (12,)
         with backend(command, restored_path) as port:
             assert call(port, "GET", history_path + "/1")["snapshot"] == original
             if restored is restored_current:

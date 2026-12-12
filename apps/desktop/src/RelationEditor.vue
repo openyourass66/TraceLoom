@@ -6,7 +6,7 @@ import {
   relationTypes, updateRelation, type Endpoint, type Entity, type EntityKind,
   type NamedEndpoint, type Relation, type RelationType,
 } from './relationships'
-import type { EntrySummary, MemorySource } from './workspace'
+import { privacyLabels, type PrivacyLevel, type EntrySummary, type MemorySource } from './workspace'
 
 const props = defineProps<{ origin: NamedEndpoint; entries: EntrySummary[]; relation: Relation | null }>()
 const emit = defineEmits<{ saved: []; cancel: [] }>()
@@ -19,6 +19,7 @@ const entitiesError = ref('')
 const entitiesLoading = ref(false)
 const newKind = ref<EntityKind>('person')
 const newName = ref('')
+const newPrivacy = ref<PrivacyLevel>('normal')
 const creating = ref(false)
 const reversed = ref(false)
 const type = ref<RelationType>(props.relation?.type ?? 'related')
@@ -83,13 +84,17 @@ async function addEntity(): Promise<void> {
   busy.value = true
   error.value = ''
   try {
-    const entity = await createEntity(newKind.value, { name: newName.value.trim(), description: '', private: false })
+    const entity = await createEntity(newKind.value, {
+      name: newName.value.trim(), description: '',
+      private: newPrivacy.value !== 'normal', privacy_level: newPrivacy.value,
+    })
     query.value = entity.name
     await refreshTargets()
     if (!entities.value.some((item) => item.id === entity.id)) entities.value = [entity, ...entities.value]
     target.value = entity.id
     creating.value = false
     newName.value = ''
+    newPrivacy.value = 'normal'
   } catch (reason) {
     error.value = relationshipError(reason)
   } finally {
@@ -154,6 +159,11 @@ async function save(): Promise<void> {
           <label>类别
             <select v-model="newKind">
               <option v-for="(label, key) in entityKinds" :key="key" :value="key">{{ label }}</option>
+            </select>
+          </label>
+          <label>隐私等级
+            <select v-model="newPrivacy">
+              <option v-for="(label, level) in privacyLabels" :key="level" :value="level">{{ label }}</option>
             </select>
           </label>
           <label>实体名称 <input v-model="newName" maxlength="150" @keydown.enter.prevent="addEntity" /></label>

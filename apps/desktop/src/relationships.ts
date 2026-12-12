@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import { isWorkspaceError, type EntryKind, type MemorySource, type MemorySourceRequest } from './workspace'
+import { isWorkspaceError, type EntryKind, type PrivacyLevel, type MemorySource, type MemorySourceRequest } from './workspace'
 
 export const entityKinds = { person: '人物', project: '项目', topic: '主题' } as const
 export const itemKinds = { ...entityKinds, note: '笔记', journal: '日记', memory: '记忆' } as const
@@ -12,6 +12,7 @@ export interface EntityDraft {
   name: string
   description: string
   private: boolean
+  privacy_level: PrivacyLevel
 }
 
 export interface Entity extends EntityDraft {
@@ -39,6 +40,7 @@ export interface Relation {
   description: string
   source: MemorySource | null
   private: boolean
+  privacy_level: PrivacyLevel
   version: number
 }
 

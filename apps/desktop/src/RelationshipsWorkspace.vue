@@ -6,7 +6,7 @@ import {
   removeRelation, reverseTypes, setEntityArchived, updateEntity, type Endpoint, type Entity,
   type EntityKind, type NamedEndpoint, type Relation,
 } from './relationships'
-import type { EntrySummary } from './workspace'
+import { privacyLabels, type PrivacyLevel, type EntrySummary } from './workspace'
 
 const props = defineProps<{ entry: NamedEndpoint | null; entries: EntrySummary[] }>()
 const emit = defineEmits<{ close: []; openEntry: [id: string] }>()
@@ -29,7 +29,7 @@ const entityForm = ref<'create' | 'update' | null>(null)
 const entityKind = ref<EntityKind>('person')
 const entityName = ref('')
 const entityDescription = ref('')
-const entityPrivate = ref(false)
+const entityPrivacy = ref<PrivacyLevel>('normal')
 let entityRequest = 0
 let relationRequest = 0
 
@@ -129,7 +129,7 @@ function startEntityForm(mode: 'create' | 'update'): void {
   entityKind.value = item?.kind ?? 'person'
   entityName.value = item?.name ?? ''
   entityDescription.value = item?.description ?? ''
-  entityPrivate.value = item?.private ?? false
+  entityPrivacy.value = item?.privacy_level ?? (item?.private ? 'local_only' : 'normal')
   detailError.value = ''
   entityForm.value = mode
 }
@@ -139,7 +139,7 @@ async function saveEntity(): Promise<void> {
   busy.value = true
   detailError.value = ''
   try {
-    const data = { name: entityName.value.trim(), description: entityDescription.value.trim(), private: entityPrivate.value }
+    const data = { name: entityName.value.trim(), description: entityDescription.value.trim(), private: entityPrivacy.value !== 'normal', privacy_level: entityPrivacy.value }
     const item = entityForm.value === 'update' && entity.value
       ? await updateEntity(entity.value, data)
       : await createEntity(entityKind.value, data)
@@ -229,7 +229,7 @@ onBeforeUnmount(() => {
             <li v-for="item in entities" :key="item.id">
               <button class="entity-row" type="button" :aria-current="entity?.id === item.id ? 'true' : undefined" :disabled="busy || !!entityForm || !!relationForm" @click="selectEntity(item)">
                 <span>{{ item.name }}</span>
-                <small>{{ entityKinds[item.kind] }} · {{ item.id.slice(-8) }}{{ item.private ? ' · 私密' : '' }}</small>
+                <small>{{ entityKinds[item.kind] }} · {{ item.id.slice(-8) }}{{ ' · ' + privacyLabels[item.privacy_level] }}</small>
               </button>
             </li>
           </ul>
@@ -246,7 +246,11 @@ onBeforeUnmount(() => {
               </label>
               <label>名称 <input v-model="entityName" required maxlength="150" /></label>
               <label>说明 <textarea v-model="entityDescription" rows="3" maxlength="2000"></textarea></label>
-              <label class="relationship-check"><input v-model="entityPrivate" type="checkbox" /> 私密实体</label>
+              <label>隐私等级
+                <select v-model="entityPrivacy">
+                  <option v-for="(label, level) in privacyLabels" :key="level" :value="level">{{ label }}</option>
+                </select>
+              </label>
               <div class="relationship-actions">
                 <button type="submit" class="button button--primary" :disabled="!entityName.trim()">保存实体</button>
                 <button type="button" class="button" @click="entityForm = null; detailError = ''">取消</button>
@@ -257,7 +261,7 @@ onBeforeUnmount(() => {
             <div class="relationship-heading">
               <div>
                 <h3>{{ endpoint.label }}</h3>
-                <span class="relationship-muted">{{ itemKinds[endpoint.item_kind] }}{{ entity?.archived_at ? ' · 已归档' : '' }}{{ entity?.private ? ' · 私密' : '' }}</span>
+                <span class="relationship-muted">{{ itemKinds[endpoint.item_kind] }}{{ entity?.archived_at ? ' · 已归档' : '' }}{{ entity ? ' · ' + privacyLabels[entity.privacy_level] : '' }}</span>
               </div>
               <div v-if="entity" class="relationship-actions">
                 <button type="button" class="button" :disabled="busy || !!relationForm" @click="startEntityForm('update')">编辑实体</button>
@@ -287,7 +291,7 @@ onBeforeUnmount(() => {
                       <div class="relation-object">
                         <span>{{ label }}</span>
                         <button class="relationship-link" type="button" :disabled="busy" @click="navigate(other)">{{ other.label }}</button>
-                        <small>{{ itemKinds[other.item_kind] }}{{ relation.private ? ' · 私密关系' : '' }}</small>
+                        <small>{{ itemKinds[other.item_kind] }} · 关系隐私等级为{{ privacyLabels[relation.privacy_level] }}</small>
                       </div>
                       <div class="relationship-actions">
                         <button type="button" class="button" :disabled="busy" @click="editRelation(relation)">编辑</button>

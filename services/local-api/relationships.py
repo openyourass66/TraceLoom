@@ -10,9 +10,8 @@ edges so the same pair may be linked again after an explicit removal.  For
 ``related`` edges the two endpoints are ordered by ``(kind, id)`` so the
 reverse duplicate is stored identically and rejected by that index.
 
-Privacy is one-way for relations.  A relation is private when either endpoint
-or its source is private, and SQLite triggers promote every dependent edge as
-soon as an entity or entry is marked private, including hidden edges.  Title,
+Relations retain the strictest level of either endpoint and their source.
+Changes propagate in the same transaction, including to hidden edges.  Title,
 version, range, and excerpt snapshots of a source are retained so an unchanged
 source selection can still be edited after the original changed or was trashed.
 """
@@ -28,6 +27,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from entries import VISIBLE_ENTRY, read_connection, utc_now, write_transaction
+from privacy import PrivacyLevel, entry_privacy, promote_relation_privacy, strongest_privacy
 from memories import (
     MemorySourceRequest,
     _decorate_sources,
@@ -137,6 +137,18 @@ class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+def migrate_relationship_privacy(connection: sqlite3.Connection) -> None:
+    # v4 triggers only observe boolean changes, missing private -> local_only.
+    connection.execute("DROP TRIGGER IF EXISTS entities_promote_relation_privacy")
+    connection.execute("DROP TRIGGER IF EXISTS entries_promote_relation_privacy")
+    for table in ("entities", "relations"):
+        connection.execute(
+            f"ALTER TABLE {table} ADD COLUMN privacy_level TEXT NOT NULL DEFAULT 'normal' "
+            "CHECK (privacy_level IN ('normal', 'private', 'local_only'))"
+        )
+        connection.execute(f"UPDATE {table} SET privacy_level = 'local_only' WHERE is_private = 1")
+
+
 def _clean_uuid(value: str) -> str:
     if not isinstance(value, str) or UUID_PATTERN.fullmatch(value) is None:
         raise ValueError("must be a canonical UUID")
@@ -170,6 +182,16 @@ class _EntityFields(_StrictModel):
     name: str = Field(min_length=1)
     description: str = ""
     private: bool = False
+    privacy_level: PrivacyLevel | None = None
+
+    def level(self, current: PrivacyLevel = "normal") -> PrivacyLevel:
+        if self.privacy_level is not None:
+            return self.privacy_level
+        if "private" not in self.model_fields_set:
+            return current
+        if not self.private:
+            return "normal"
+        return "private" if current == "private" else "local_only"
 
     @field_validator("name")
     @classmethod
@@ -321,6 +343,7 @@ def _row_to_entity(row: sqlite3.Row) -> dict[str, Any]:
         "name": row["name"],
         "description": row["description"],
         "private": bool(row["is_private"]),
+        "privacy_level": row["privacy_level"],
         "version": row["version"],
         "archived_at": row["archived_at"],
     }
@@ -328,7 +351,7 @@ def _row_to_entity(row: sqlite3.Row) -> dict[str, Any]:
 
 def _load_entity(connection: sqlite3.Connection, entity_id: str) -> sqlite3.Row:
     row = connection.execute(
-        "SELECT id, kind, name, description, is_private, version, archived_at "
+        "SELECT id, kind, name, description, is_private, privacy_level, version, archived_at "
         "FROM entities WHERE id = ?",
         (entity_id,),
     ).fetchone()
@@ -355,11 +378,11 @@ def _endpoint_info(
             "id": row["id"],
             "label": row["title"],
             "item_kind": row["kind"],
-            "private": bool(row["is_private"]),
+            "privacy_level": entry_privacy(connection, endpoint_id, bool(row["is_private"])),
         }
 
     row = connection.execute(
-        "SELECT id, kind, name, is_private, archived_at FROM entities "
+        "SELECT id, kind, name, privacy_level, archived_at FROM entities "
         "WHERE id = ?",
         (endpoint_id,),
     ).fetchone()
@@ -370,7 +393,7 @@ def _endpoint_info(
         "id": row["id"],
         "label": row["name"],
         "item_kind": row["kind"],
-        "private": bool(row["is_private"]),
+        "privacy_level": row["privacy_level"],
     }
 
 
@@ -410,16 +433,19 @@ def _resolve_relation_source(
     connection: sqlite3.Connection,
     request: MemorySourceRequest | None,
     existing_sources: list[dict[str, Any]],
-) -> tuple[dict[str, Any] | None, bool]:
+) -> tuple[dict[str, Any] | None, PrivacyLevel]:
     """Resolve at most one source snapshot, reusing the memory rules."""
 
     if request is None:
-        return None, False
+        return None, "normal"
     existing: dict[tuple[Any, Any, Any, Any], dict[str, Any]] = {}
     for source in existing_sources:
         existing[_source_key(source)] = source
-    snapshot, source_private = _resolve_source(connection, request, existing)
-    return snapshot, source_private
+    return _resolve_source(connection, request, existing)
+
+
+def _relation_level(left: dict[str, Any], right: dict[str, Any], source: PrivacyLevel) -> PrivacyLevel:
+    return strongest_privacy(strongest_privacy(left["privacy_level"], right["privacy_level"]), source)
 
 
 def _ensure_unique_relation(
@@ -487,6 +513,7 @@ def _relation_payload(
         "description": row["description"],
         "source": source,
         "private": bool(row["is_private"]),
+        "privacy_level": row["privacy_level"],
         "version": row["version"],
     }
 
@@ -515,7 +542,7 @@ def export_relationship_data(
     """
 
     entity_rows = connection.execute(
-        "SELECT id, kind, name, description, is_private, version, archived_at "
+        "SELECT id, kind, name, description, is_private, privacy_level, version, archived_at "
         "FROM entities WHERE archived_at IS NULL ORDER BY created_at ASC, id ASC"
     ).fetchall()
     entities = [_row_to_entity(row) for row in entity_rows]
@@ -549,7 +576,7 @@ def create_relationship_router(workspace: Workspace) -> APIRouter:
         condition = "archived_at IS NOT NULL" if payload.archived else "archived_at IS NULL"
         parameters: list[Any] = []
         statement = (
-            "SELECT id, kind, name, description, is_private, version, archived_at "
+            "SELECT id, kind, name, description, is_private, privacy_level, version, archived_at "
             "FROM entities WHERE " + condition
         )
         if payload.query:
@@ -563,19 +590,21 @@ def create_relationship_router(workspace: Workspace) -> APIRouter:
     @router.post("/entity-create")
     def create_entity(payload: EntityCreateRequest) -> dict[str, Any]:
         entity_id = str(uuid.uuid4())
+        level = payload.level()
         now = utc_now()
         with write_transaction(workspace) as connection:
             connection.execute(
                 "INSERT INTO entities "
-                "(id, kind, name, description, is_private, version, archived_at, "
+                "(id, kind, name, description, is_private, privacy_level, version, archived_at, "
                 "created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, 1, NULL, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)",
                 (
                     entity_id,
                     payload.kind,
                     payload.name,
                     payload.description,
-                    1 if payload.private else 0,
+                    level != "normal",
+                    level,
                     now,
                     now,
                 ),
@@ -596,22 +625,20 @@ def create_relationship_router(workspace: Workspace) -> APIRouter:
                 if "description" in payload.model_fields_set
                 else row["description"]
             )
-            private = (
-                payload.private
-                if "private" in payload.model_fields_set
-                else bool(row["is_private"])
-            )
+            level = payload.level(row["privacy_level"])
             connection.execute(
-                "UPDATE entities SET name = ?, description = ?, is_private = ?, "
+                "UPDATE entities SET name = ?, description = ?, is_private = ?, privacy_level = ?, "
                 "version = version + 1, updated_at = ? WHERE id = ?",
                 (
                     payload.name,
                     description,
-                    1 if private else 0,
+                    level != "normal",
+                    level,
                     utc_now(),
                     payload.id,
                 ),
             )
+            promote_relation_privacy(connection, "entity", payload.id, level)
             row = _load_entity(connection, payload.id)
         return _row_to_entity(row)
 
@@ -678,12 +705,10 @@ def create_relationship_router(workspace: Workspace) -> APIRouter:
                 from_info, to_info = _normalize_endpoints(
                     from_info, to_info, payload.type
                 )
-                source, source_private = _resolve_relation_source(
+                source, source_level = _resolve_relation_source(
                     connection, payload.source, []
                 )
-                private = bool(
-                    from_info["private"] or to_info["private"] or source_private
-                )
+                level = _relation_level(from_info, to_info, source_level)
                 _ensure_unique_relation(
                     connection,
                     from_kind=from_info["kind"],
@@ -695,9 +720,9 @@ def create_relationship_router(workspace: Workspace) -> APIRouter:
                 connection.execute(
                     "INSERT INTO relations "
                     "(id, from_kind, from_id, to_kind, to_id, type, description, "
-                    "source, source_entry_id, is_private, version, created_at, "
+                    "source, source_entry_id, is_private, privacy_level, version, created_at, "
                     "updated_at, removed_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL)",
                     (
                         relation_id,
                         from_info["kind"],
@@ -708,7 +733,8 @@ def create_relationship_router(workspace: Workspace) -> APIRouter:
                         payload.description,
                         _dump_sources([source]) if source is not None else "[]",
                         source.get("entry_id") if source is not None else None,
-                        1 if private else 0,
+                        level != "normal",
+                        level,
                         now,
                         now,
                     ),
@@ -736,7 +762,7 @@ def create_relationship_router(workspace: Workspace) -> APIRouter:
                 )
                 stored_source = _load_relation_source(row)
                 if "source" in payload.model_fields_set:
-                    source, source_private = _resolve_relation_source(
+                    source, source_level = _resolve_relation_source(
                         connection,
                         payload.source,
                         [stored_source] if stored_source is not None else [],
@@ -745,18 +771,9 @@ def create_relationship_router(workspace: Workspace) -> APIRouter:
                     # Editing other fields never drops or revalidates the
                     # existing source snapshot.
                     source = stored_source
-                    source_private = bool(
-                        stored_source is not None
-                        and isinstance(stored_source.get("entry_id"), str)
-                        and _source_privacy(
-                            connection, stored_source["entry_id"]
-                        )
-                    )
-                private = bool(
-                    row["is_private"]
-                    or from_info["private"]
-                    or to_info["private"]
-                    or source_private
+                    source_level = _source_privacy(connection, source["entry_id"]) if source else "normal"
+                level = strongest_privacy(
+                    row["privacy_level"], _relation_level(from_info, to_info, source_level)
                 )
                 _ensure_unique_relation(
                     connection,
@@ -770,7 +787,7 @@ def create_relationship_router(workspace: Workspace) -> APIRouter:
                 connection.execute(
                     "UPDATE relations SET from_kind = ?, from_id = ?, "
                     "to_kind = ?, to_id = ?, type = ?, description = ?, "
-                    "source = ?, source_entry_id = ?, is_private = ?, "
+                    "source = ?, source_entry_id = ?, is_private = ?, privacy_level = ?, "
                     "version = version + 1, updated_at = ? WHERE id = ?",
                     (
                         from_info["kind"],
@@ -781,7 +798,8 @@ def create_relationship_router(workspace: Workspace) -> APIRouter:
                         payload.description,
                         _dump_sources([source]) if source is not None else "[]",
                         source.get("entry_id") if source is not None else None,
-                        1 if private else 0,
+                        level != "normal",
+                        level,
                         utc_now(),
                         payload.id,
                     ),

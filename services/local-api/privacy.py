@@ -35,6 +35,23 @@ def set_entry_privacy(connection: sqlite3.Connection, entry_id: str, level: Priv
     else:
         connection.execute("DELETE FROM entry_private_mode WHERE entry_id = ?", (entry_id,))
 
+    promote_relation_privacy(connection, "entry", entry_id, level)
+
+
+def promote_relation_privacy(
+    connection: sqlite3.Connection, kind: Literal["entry", "entity"], item_id: str, level: PrivacyLevel
+) -> None:
+    """Tighten even hidden edges inside the same transaction as their endpoint."""
+    if level == "normal":
+        return
+    connection.execute("""
+        UPDATE relations SET is_private = 1, privacy_level = :level
+        WHERE (privacy_level = 'normal' OR (privacy_level = 'private' AND :level = 'local_only'))
+          AND ((from_kind = :kind AND from_id = :id)
+            OR (to_kind = :kind AND to_id = :id)
+            OR (:kind = 'entry' AND source_entry_id = :id))
+    """, {"kind": kind, "id": item_id, "level": level})
+
 
 def strongest_privacy(first: PrivacyLevel, second: PrivacyLevel) -> PrivacyLevel:
     if "local_only" in (first, second):

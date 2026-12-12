@@ -651,12 +651,20 @@ def _extract_archive(
     return database_path
 
 
-def _reference_schema() -> set[tuple[str, str, str, str | None]]:
+def _reference_schema(data_version: int) -> set[tuple[str, str, str, str | None]]:
     """Read the canonical schema from a freshly created reference library."""
 
     try:
         with tempfile.TemporaryDirectory(prefix=".zhiji-schema-") as temporary:
             reference = open_workspace(Path(temporary))
+            if data_version < 12:
+                # Compare old backups against the original v4 tables and triggers.
+                from relationships import create_relationship_schema
+
+                with write_transaction(reference) as connection:
+                    connection.execute("DROP TABLE relations")
+                    connection.execute("DROP TABLE entities")
+                    create_relationship_schema(connection)
             with read_connection(reference) as connection:
                 rows = connection.execute(
                     "SELECT type, name, tbl_name, sql FROM sqlite_master"
@@ -671,7 +679,7 @@ def _validate_restored_database(
     specs: dict[str, tuple[int, str]],
     data_version: int,
 ) -> tuple[int, int]:
-    reference_schema = _reference_schema()
+    reference_schema = _reference_schema(data_version)
     if data_version == 4:
         reference_schema = {row for row in reference_schema if row[2] != "entry_revisions"}
     if data_version < 6:
