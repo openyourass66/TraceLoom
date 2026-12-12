@@ -114,7 +114,7 @@ def verify(command: list[str], root: Path) -> None:
             files = {name: archive.read(name) for name in archive.namelist()}
         manifest = json.loads(files["manifest.json"])
         assert manifest["format"] == "zhiji-backup" and manifest["format_version"] == 1
-        assert manifest["data_version"] == 15
+        assert manifest["data_version"] == 16
         assert set(files) == {"manifest.json", *(member["path"] for member in manifest["files"])}
         assert files[object_name] == source_bytes
         for member in manifest["files"]:
@@ -197,6 +197,109 @@ def verify(command: list[str], root: Path) -> None:
         print("PASS a new library reopens with search, relationships, original bytes, history and forgetting", flush=True)
 
 
+def verify_chat_privacy(command: list[str], root: Path) -> None:
+    data = root / "对话 资料库"
+    parent = root / "对话恢复位置"
+    parent.mkdir()
+    backup = root / "对话备份.zip"
+    payload = {"path": str(backup)}
+    stamp = "2026-12-12T00:00:00.000000Z"
+    turn = (
+        "thread-a", 1, "library", "合成问题", "合成回答", "deepseek-chat", stamp,
+        json.dumps([], ensure_ascii=False), json.dumps(["第一段"], ensure_ascii=False),
+    )
+
+    def rewrite_snapshot(source: Path, destination: Path, *, data_version: int) -> None:
+        # Build a package whose SQLite snapshot lacks chat_turns.
+        with ZipFile(source) as archive:
+            files = {name: archive.read(name) for name in archive.namelist()}
+        with TemporaryDirectory(prefix="zhiji-chat-snapshot-") as temporary:
+            database = Path(temporary) / "zhiji.sqlite3"
+            database.write_bytes(files["zhiji.sqlite3"])
+            with closing(sqlite3.connect(database)) as connection, connection:
+                connection.execute("DROP TABLE chat_turns")
+                connection.execute(f"PRAGMA user_version = {data_version}")
+            database_bytes = database.read_bytes()
+        manifest = json.loads(files["manifest.json"])
+        manifest["data_version"] = data_version
+        manifest["files"] = [
+            {**member, "size": len(database_bytes), "sha256": sha256(database_bytes).hexdigest()}
+            if member["path"] == "zhiji.sqlite3" else member
+            for member in manifest["files"]
+        ]
+        files["zhiji.sqlite3"] = database_bytes
+        files["manifest.json"] = json.dumps(manifest).encode()
+        with ZipFile(destination, "w") as archive:
+            for name, content in files.items():
+                archive.writestr(name, content)
+
+    with backend(command, data) as port:
+        def request(method, path, body=None, **expectation):
+            return call(port, method, path, body, **expectation)
+
+        request("POST", "/entries", {"kind": "note", "title": "公开笔记"}, expect=201)
+        with closing(sqlite3.connect(data / "zhiji.sqlite3")) as connection, connection:
+            connection.execute(
+                "INSERT INTO chat_turns "
+                "(thread_id, seq, mode, question, answer, model, created_at, sources, paragraphs) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                turn,
+            )
+            assert connection.execute("PRAGMA user_version").fetchone() == (16,)
+        assert request("POST", "/backups/create", payload, expect=409)["detail"] == "PRIVATE_CONFIRMATION_REQUIRED"
+        assert not backup.exists()
+        summary = request("POST", "/backups/create", {**payload, "include_private": True})
+        with ZipFile(backup) as archive:
+            manifest = json.loads(archive.read("manifest.json"))
+            with TemporaryDirectory(prefix="zhiji-chat-check-") as temporary:
+                snapshot = Path(temporary) / "snapshot.sqlite3"
+                snapshot.write_bytes(archive.read("zhiji.sqlite3"))
+                with closing(sqlite3.connect(snapshot)) as connection:
+                    assert connection.execute(
+                        "SELECT thread_id, seq, question, answer FROM chat_turns"
+                    ).fetchall() == [("thread-a", 1, "合成问题", "合成回答")]
+        assert manifest["data_version"] == 16
+
+        restored = request("POST", "/backups/restore", {
+            "path": str(backup), "parent": str(parent),
+        })
+        restored_dir = Path(restored["path"])
+        assert restored["entries"] == summary["entries"]
+        with closing(sqlite3.connect(restored_dir / "zhiji.sqlite3")) as connection:
+            assert connection.execute(
+                "SELECT thread_id, seq, question, answer FROM chat_turns"
+            ).fetchall() == [("thread-a", 1, "合成问题", "合成回答")]
+
+        # A v15 package legitimately lacks chat_turns and still restores.
+        legacy = root / "旧版对话备份.zip"
+        rewrite_snapshot(backup, legacy, data_version=15)
+        legacy_restored = request("POST", "/backups/restore", {
+            "path": str(legacy), "parent": str(parent),
+        })
+        with backend(command, Path(legacy_restored["path"])) as legacy_port:
+            with closing(sqlite3.connect(Path(legacy_restored["path"]) / "zhiji.sqlite3")) as connection:
+                assert connection.execute("PRAGMA user_version").fetchone() == (16,)
+                assert connection.execute("SELECT COUNT(*) FROM chat_turns").fetchone() == (0,)
+            assert call(legacy_port, "GET", "/entries")[0]["title"] == "公开笔记"
+
+        # A v16 package must carry the chat schema.
+        broken = root / "缺少对话表.zip"
+        rewrite_snapshot(backup, broken, data_version=16)
+        assert request("POST", "/backups/restore", {
+            "path": str(broken), "parent": str(parent),
+        }, expect=400)["detail"] == "RESTORE_INVALID"
+
+        # The restored chat data still blocks an unconfirmed backup.
+        assert request("POST", "/backups/create", {"path": str(root / "再次备份.zip")}, expect=409)[
+            "detail"
+        ] == "PRIVATE_CONFIRMATION_REQUIRED"
+        with backend(command, restored_dir) as restored_port:
+            assert call(restored_port, "POST", "/backups/create", {"path": str(root / "再次备份.zip")}, expect=409)[
+                "detail"
+            ] == "PRIVATE_CONFIRMATION_REQUIRED"
+    print("PASS synthetic chat turns force private backups and survive v15/v16 restore validation", flush=True)
+
+
 def verify_migration_rollback(command: list[str], root: Path) -> None:
     data = root / "迁移回滚资料库"
     database, source_id, original, original_bytes = seed_v2(data)
@@ -231,4 +334,5 @@ if __name__ == "__main__":
     with TemporaryDirectory(prefix="zhiji-backup-test-") as directory:
         root = Path(directory)
         verify(executable, root)
+        verify_chat_privacy(executable, root)
         verify_migration_rollback(executable, root)

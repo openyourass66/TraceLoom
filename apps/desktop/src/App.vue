@@ -10,6 +10,7 @@ import {
 } from 'vue'
 import { createDraftStorage } from './draftStorage'
 import CloudAudit from './CloudAudit.vue'
+import Conversations from './Conversations.vue'
 import AutomaticOrganization from './AutomaticOrganization.vue'
 import BackupSchedule from './BackupSchedule.vue'
 import EntryAttachments from './EntryAttachments.vue'
@@ -224,6 +225,7 @@ const relationshipTarget = ref<{ entry: NamedEndpoint | null } | null>(null)
 const timelineOpen = ref(false)
 const journalCalendarOpen = ref(false)
 const questionsOpen = ref(false)
+const conversationsOpen = ref(false)
 const cloudAuditOpen = ref(false)
 const modelSettingsOpen = ref(false)
 const autoOrganizationOpen = ref(false)
@@ -1512,6 +1514,7 @@ function openTimelineWorkspace(): void {
     return
   }
   questionsOpen.value = false
+  conversationsOpen.value = false
   summaryTarget.value = null
   memoryCandidateTarget.value = null
   timelineOpen.value = true
@@ -1521,14 +1524,28 @@ function openQuestionsWorkspace(): void {
   if (!isReady.value || fileTransferBusy.value || libraryActionBusy.value || libraryWriteBusy.value) {
     return
   }
+  conversationsOpen.value = false
   timelineOpen.value = false
   summaryTarget.value = null
   memoryCandidateTarget.value = null
   questionsOpen.value = true
 }
 
+function openConversationsWorkspace(): void {
+  if (!isReady.value || fileTransferBusy.value || libraryActionBusy.value || libraryWriteBusy.value) {
+    return
+  }
+  questionsOpen.value = false
+  timelineOpen.value = false
+  summaryTarget.value = null
+  memoryCandidateTarget.value = null
+  navigationOpen.value = false
+  conversationsOpen.value = true
+}
+
 async function openQuestionSource(source: { entry_id: string; version: number }): Promise<void> {
   questionsOpen.value = false
+  conversationsOpen.value = false
   if (!isReady.value) {
     setFeedback('本地服务暂不可用，未能打开引用条目。', 'error')
     return
@@ -1554,6 +1571,7 @@ function openSummaryWorkspace(): void {
     return
   }
   questionsOpen.value = false
+  conversationsOpen.value = false
   timelineOpen.value = false
   memoryCandidateTarget.value = null
   summaryTarget.value = { entryId: current.id, version: current.version, privacyLevel: current.privacyLevel }
@@ -1569,6 +1587,7 @@ function openMemoryCandidateWorkspace(): void {
     return
   }
   questionsOpen.value = false
+  conversationsOpen.value = false
   timelineOpen.value = false
   summaryTarget.value = null
   memoryCandidateTarget.value = { entryId: current.id, version: current.version, privacyLevel: current.privacyLevel }
@@ -2104,6 +2123,7 @@ function resetLibraryState(): void {
   timelineOpen.value = false
   journalCalendarOpen.value = false
   questionsOpen.value = false
+  conversationsOpen.value = false
   cloudAuditOpen.value = false
   modelSettingsOpen.value = false
   autoOrganizationOpen.value = false
@@ -2385,6 +2405,14 @@ onBeforeUnmount(() => {
             @click="openQuestionsWorkspace"
           >
             问答
+          </button>
+          <button
+            type="button"
+            class="command-button"
+            :disabled="!isReady || fileTransferBusy || libraryActionBusy || libraryWriteBusy"
+            @click="openConversationsWorkspace"
+          >
+            对话
           </button>
         </div>
 
@@ -2873,6 +2901,13 @@ onBeforeUnmount(() => {
       v-if="questionsOpen"
       @close="questionsOpen = false"
       @open-source="openQuestionSource"
+    />
+
+    <Conversations
+      v-if="conversationsOpen"
+      @close="conversationsOpen = false"
+      @open-source="openQuestionSource"
+      @saved="refreshLists"
     />
 
     <CloudAudit v-if="cloudAuditOpen" @close="cloudAuditOpen = false" />

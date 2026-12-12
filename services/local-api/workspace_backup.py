@@ -85,6 +85,7 @@ BUSINESS_TABLES = frozenset(
         "automatic_consent",
         "automatic_results",
         "markdown_pending",
+        "chat_turns",
     }
 )
 
@@ -278,7 +279,8 @@ def _has_private_content(workspace: Workspace) -> bool:
             "(SELECT COUNT(*) FROM automatic_results WHERE is_private = 1) + "
             "(SELECT COUNT(*) FROM entities WHERE is_private = 1) + "
             "(SELECT COUNT(*) FROM memory_reviews WHERE is_private = 1) + "
-            "(SELECT COUNT(*) FROM relations WHERE is_private = 1)"
+            "(SELECT COUNT(*) FROM relations WHERE is_private = 1) + "
+            "(SELECT COUNT(*) FROM chat_turns)"
         ).fetchone()
     return bool(row and int(row[0]) > 0)
 
@@ -685,6 +687,8 @@ def _validate_restored_database(
     data_version: int,
 ) -> tuple[int, int]:
     reference_schema = _reference_schema(data_version)
+    if data_version < 16:
+        reference_schema = {row for row in reference_schema if row[2] != "chat_turns"}
     if data_version < 15:
         reference_schema = {row for row in reference_schema if row[2] != "report_decisions"}
     if data_version < 14:

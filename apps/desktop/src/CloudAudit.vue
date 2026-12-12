@@ -10,7 +10,14 @@ const opened = ref<CloudAuditRecord & { request_body: string } | null>(null)
 const busy = ref(false)
 const error = ref('')
 const statuses = { attempted: '已尝试', responded: '已响应', rejected: '已拒绝', uncertain: '结果未知' }
-const workflows: Record<string, string> = { summary: '摘要', question: '问答', memory_candidate: '记忆候选', organization: '自动整理' }
+const workflows: Record<string, string> = {
+  summary: '摘要',
+  question: '问答',
+  chat: '普通对话',
+  library_chat: '资料库对话',
+  memory_candidate: '记忆候选',
+  organization: '自动整理',
+}
 const time = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium' })
 
 async function load(): Promise<void> {

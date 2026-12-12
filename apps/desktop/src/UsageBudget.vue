@@ -13,6 +13,8 @@ const TASK_LABELS: Record<string, string> = {
   uncategorized: '未分类',
   summary: '摘要',
   question: '资料库问答',
+  chat: '普通对话',
+  library_chat: '资料库对话',
   memory_candidate: '记忆候选',
   organization: '自动整理',
 }

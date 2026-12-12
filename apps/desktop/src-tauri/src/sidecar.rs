@@ -550,6 +550,7 @@ fn questions_path(action: &str) -> Result<&'static str, String> {
         "preview" => Ok("/questions/preview"),
         "generate" => Ok("/questions/generate"),
         "cancel" => Ok("/questions/cancel"),
+        "chat" => Ok("/questions/chat"),
         _ => Err(VALIDATION_FAILED.to_string()),
     }
 }
@@ -722,8 +723,8 @@ fn verify_health(client: &reqwest::blocking::Client, port: u16, token: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        is_entry_id, is_stable_error_code, memory_candidate_path, memory_target, read_ready,
-        relationship_target, summary_path, timeline_target, VALIDATION_FAILED,
+        is_entry_id, is_stable_error_code, memory_candidate_path, memory_target, questions_path,
+        read_ready, relationship_target, summary_path, timeline_target, VALIDATION_FAILED,
     };
 
     const MEMORY_ID: &str = "123e4567-e89b-12d3-a456-426614174000";
@@ -931,6 +932,28 @@ mod tests {
         }
         for action in ["unknown", "../entries", "status?x=1", "", "STATUS"] {
             assert_eq!(summary_path(action).unwrap_err(), VALIDATION_FAILED);
+        }
+    }
+
+    #[test]
+    fn maps_question_actions_to_fixed_routes() {
+        for (action, path) in [
+            ("preview", "/questions/preview"),
+            ("generate", "/questions/generate"),
+            ("cancel", "/questions/cancel"),
+            ("chat", "/questions/chat"),
+        ] {
+            assert_eq!(questions_path(action).unwrap(), path);
+        }
+        for action in [
+            "unknown",
+            "../entries",
+            "preview?x=1",
+            "",
+            "PREVIEW",
+            "chat/../preview",
+        ] {
+            assert_eq!(questions_path(action).unwrap_err(), VALIDATION_FAILED);
         }
     }
 }

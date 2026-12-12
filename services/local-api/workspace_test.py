@@ -95,7 +95,7 @@ def verify(command, root):
         backup_files = [p for p in data.rglob("*") if p.is_file() and p != database and "backup" in p.parent.name.lower()]
         assert backup_files, "Existing v0 DB has no migration backup"
         with closing(sqlite3.connect(database)) as con:
-            assert con.execute("pragma user_version").fetchone() == (15,)
+            assert con.execute("pragma user_version").fetchone() == (16,)
             assert con.execute("pragma journal_mode").fetchone() == ("wal",)
         print("PASS v0 migration, backup, schema version, WAL and authenticated entry API", flush=True)
         draft = {

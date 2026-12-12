@@ -50,6 +50,7 @@ def verify(command: list[str], root: Path) -> None:
         connection.execute("DROP TABLE cloud_audit")
         connection.execute("DROP TABLE revision_private_mode")
         connection.execute("DROP TABLE entry_private_mode")
+        connection.execute("DROP TABLE chat_turns")
         connection.execute("PRAGMA user_version = 4")
     members = {"zhiji.sqlite3": database_path.read_bytes(), original_name: source.read_bytes()}
     manifest = {
@@ -119,7 +120,7 @@ def verify(command: list[str], root: Path) -> None:
         restored_path = Path(restored["path"])
         assert (restored_path / original_name).read_bytes() == source.read_bytes()
         with closing(sqlite3.connect(restored_path / "zhiji.sqlite3")) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone() == (15,)
+            assert connection.execute("PRAGMA user_version").fetchone() == (16,)
         with backend(command, restored_path) as port:
             assert call(port, "GET", history_path + "/1")["snapshot"] == original
             if restored is restored_current:

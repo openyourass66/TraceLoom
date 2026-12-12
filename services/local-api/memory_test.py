@@ -58,7 +58,7 @@ def verify(command, root):
         with closing(sqlite3.connect(backup)) as connection:
             assert connection.execute("PRAGMA user_version").fetchone() == (2,)
         with closing(sqlite3.connect(database)) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone() == (15,)
+            assert connection.execute("PRAGMA user_version").fetchone() == (16,)
             assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
             assert connection.execute("SELECT entry_id FROM entry_originals").fetchone() == (source_id,)
         assert blob.read_bytes() == raw

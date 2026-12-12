@@ -303,6 +303,7 @@ def create_questions_router(
     load_cloud: Any = load_deepseek,
     model_settings: ModelSettings | None = None,
     generate_cloud: Any = answer_question,
+    chat_reply: Any | None = None,
 ) -> APIRouter:
     """Create the fixed question routes for one workspace and shared ledger."""
 
@@ -403,4 +404,14 @@ def create_questions_router(
     def question_cancel(payload: QuestionTicketRequest) -> dict[str, bool]:
         return {"canceled": previews.take(payload.preview_id) is not None}
 
+    from conversations import install_chat
+
+    install_chat(
+        router,
+        workspace,
+        cloud_store,
+        model_settings,
+        load_cloud,
+        reply=chat_reply,
+    )
     return router

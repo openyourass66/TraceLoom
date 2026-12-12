@@ -22,7 +22,7 @@ from markdown_projection import create_markdown_schema, queue_markdown_repair
 from privacy import PrivacyLevel, create_privacy_schema, entry_privacy, set_entry_privacy, strongest_privacy
 from search import rebuild_search_index, sync_search_entry
 
-DATA_VERSION = 15
+DATA_VERSION = 16
 DATABASE_FILENAME = "zhiji.sqlite3"
 ORIGINALS_DIRNAME = "originals"
 STAGING_DIRNAME = "staging"
@@ -110,6 +110,21 @@ ATTACHMENTS_SCHEMA = """
         relative_path TEXT NOT NULL,
         created_at TEXT NOT NULL,
         UNIQUE (entry_id, sha256)
+    )
+"""
+
+CHAT_TURNS_SCHEMA = """
+    CREATE TABLE chat_turns (
+        thread_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        mode TEXT NOT NULL CHECK (mode IN ('plain', 'library')),
+        question TEXT NOT NULL,
+        answer TEXT NOT NULL,
+        model TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        sources TEXT NOT NULL,
+        paragraphs TEXT NOT NULL,
+        PRIMARY KEY (thread_id, seq)
     )
 """
 
@@ -278,6 +293,8 @@ def _initialize_database(workspace: Workspace) -> None:
                 create_dismissals(connection)
             if version < 15:
                 connection.execute(REPORT_DECISIONS_SCHEMA)
+            if version < 16:
+                connection.execute(CHAT_TURNS_SCHEMA)
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise WorkspaceError("E_DB_UNREADABLE")
             connection.execute(f"PRAGMA user_version = {DATA_VERSION}")
@@ -405,6 +422,8 @@ def _verify_schema(workspace: Workspace, version: int) -> None:
         required.add("relation_dismissals")
     if version >= 15:
         required.add("report_decisions")
+    if version >= 16:
+        required.add("chat_turns")
     if not required <= names:
         raise WorkspaceError("E_DB_UNREADABLE")
 

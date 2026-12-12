@@ -51,9 +51,12 @@ def record_dispatch(
 ) -> None:
     with write_transaction(workspace) as connection:
         entry_ids = tuple(dict.fromkeys(source_ids))
-        private = any(connection.execute(
-            "SELECT is_private FROM entries WHERE id = ?", (entry_id,)
-        ).fetchone()[0] for entry_id in entry_ids)
+        private = workflow in ("chat", "library_chat") or any(
+            connection.execute(
+                "SELECT is_private FROM entries WHERE id = ?", (entry_id,)
+            ).fetchone()[0]
+            for entry_id in entry_ids
+        )
         connection.execute(
             "INSERT INTO cloud_audit "
             "(id, workflow, provider, model, endpoint, sent_at, status, is_private, request_body) "
