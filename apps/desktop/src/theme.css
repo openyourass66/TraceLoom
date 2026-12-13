@@ -1,0 +1,45 @@
+:root {
+  --ink: #23527b;
+  --glow: #98cbfa;
+  --accent: var(--ink);
+  --on-accent: #fff;
+  --surface: #fff;
+  --text: #202730;
+  --muted: #505967;
+  --error: #9a2736;
+  --warning: #754312;
+  --success: #266442;
+  --chrome: color-mix(in srgb, var(--accent) 6%, var(--surface));
+  --sidebar: color-mix(in srgb, var(--accent) 4%, var(--surface));
+  --hover: color-mix(in srgb, var(--accent) 9%, var(--surface));
+  --active: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  --accent-hover: color-mix(in srgb, var(--accent) 82%, var(--text));
+  --line: color-mix(in srgb, var(--muted) 23%, var(--surface));
+  --border: color-mix(in srgb, var(--muted) 46%, var(--surface));
+  --error-line: color-mix(in srgb, var(--error) 40%, var(--surface));
+  --error-bg: color-mix(in srgb, var(--error) 7%, var(--surface));
+  --warning-line: color-mix(in srgb, var(--warning) 40%, var(--surface));
+  --warning-bg: color-mix(in srgb, var(--warning) 8%, var(--surface));
+  --serif: "STZhongsong", "SimSun", serif;
+  font: 14px/1.5 "Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI", sans-serif;
+  color: var(--text);
+  background: var(--surface);
+  accent-color: var(--accent);
+  color-scheme: light;
+  font-synthesis: none;
+}
+:root[data-palette="red"] { --ink: #963b30; --glow: #ffab98; }
+:root[data-palette="apricot"] { --ink: #884716; --glow: #ffc58e; }
+:root[data-palette="gray"] { --ink: #414853; --glow: #ced3dc; }
+:root[data-palette="violet"] { --ink: #634690; --glow: #d3b8ff; }
+:root[data-mode="dark"] {
+  color-scheme: dark;
+  --surface: #191d24;
+  --text: #ecedf3;
+  --muted: #bdc5d2;
+  --accent: var(--glow);
+  --on-accent: #171b22;
+  --error: #ffacae;
+  --warning: #ffd39e;
+  --success: #94dab4;
+}

@@ -1,0 +1,196 @@
+# TraceLoom · 知迹
+
+TraceLoom（中文名“知迹”）是一款面向 Windows 的本地优先个人知识管理与长期记忆桌面应用。它把日记、知识资料、附件、人物关系、时间线、长期记忆和有来源的 AI 工作流放在同一套隐私边界内，帮助用户记录生活、整理知识，并从过去的记录中重新发现线索。
+
+数据默认保存在本机。断网时仍可记录、整理、搜索、查看关系和时间线；只有用户明确配置并确认发送后，资料才会交给所选模型服务。
+
+## 主要能力
+
+- **日记与日历**：按日期记录、补写、自动保存草稿、崩溃恢复、历史版本对比与恢复。
+- **个人知识库**：笔记、文件、网页与聊天记录导入，分类、标签、收藏、归档、批量管理、回收站和附件。
+- **本地检索**：中文全文检索、短词字面匹配、日期/分类/标签筛选、关联检索和本地语义检索。
+- **长期记忆**：人物、事件、想法、状态和知识五类记忆，支持来源核对、演变、冲突提示、锁定、遗忘和恢复。
+- **关系与时间线**：人物、项目、主题和条目之间的可追溯关系，以及按事件时间和记录时间组合浏览的时间线。
+- **AI 工作流**：资料摘要、库内问答、多轮对话、记忆候选、自动整理、周月/年度回顾。
+- **隐私与预算**：三级隐私、发送预览、来源勾选、敏感信息脱敏、每日/月度预算、云端调用审计。
+- **本地数据管理**：完整备份、每日备份、加密备份、加密资料库、Markdown 投影和原始附件保留。
+- **统一桌面界面**：全局首页、日记、知识库三个主场景；记忆、关系、时间线和回顾整合到“日记 › 回望”；AI 从全局搜索或正文上下文进入。
+
+## 信息架构
+
+```text
+全局首页
+├── 日记
+│   ├── 日历与最近记录
+│   ├── 纸张式正文、附件、来源和历史
+│   └── 回望
+│       ├── 时间
+│       ├── 记忆
+│       ├── 关系
+│       └── 回顾
+├── 知识库
+│   ├── 分类与标签
+│   ├── 资料列表与批量管理
+│   └── 正文、来源、附件与整理建议
+└── AI 上下文面板
+    ├── 当前内容
+    ├── 全部日记
+    ├── 知识库
+    └── 仅对话
+```
+
+## 技术架构
+
+```text
+Vue 3 + TypeScript frontend
+          │
+          │ restricted Tauri IPC
+          ▼
+Rust / Tauri desktop shell
+          │
+          │ random loopback port + per-launch token
+          ▼
+Python FastAPI sidecar
+          │
+          ├── SQLite / FTS5
+          ├── Markdown projection
+          ├── encrypted attachments and backups
+          └── optional model provider APIs
+```
+
+- **Vue 3 + TypeScript**：桌面界面、编辑器、主题、日记/知识库/AI 交互。
+- **Tauri v2 + Rust**：窗口生命周期、受限 IPC、sidecar 启动与关闭、Windows 本机能力。
+- **Python FastAPI sidecar**：资料库、检索、记忆、关系、AI 发送检查和备份的唯一写入者。
+- **SQLite / FTS5**：业务数据、历史和检索索引的权威来源。
+- **Markdown 与原件目录**：提供可独立读取的正文和不可变附件。
+- **本地 ONNX 模型**：语义检索和部分本地能力，默认无需云端服务。
+
+## 构建要求
+
+Windows x64 开发环境需要：
+
+- Node.js 22.12 或更新版本
+- 64 位 Python 3.12
+- Rust `x86_64-pc-windows-msvc`
+- Visual Studio C++ Build Tools
+- Windows SDK
+- Microsoft Edge WebView2 Runtime
+
+安装包会封装 Python sidecar 和 WebView2 离线安装器，最终用户不需要单独安装 Python。
+
+## 开发运行
+
+```powershell
+Set-Location apps/desktop
+npm ci
+npm run tauri dev
+```
+
+`tauri dev` 会：
+
+1. 创建或复用 Python sidecar 构建环境。
+2. 获取并校验本地语义模型。
+3. 打包 FastAPI sidecar。
+4. 构建 Vue 前端。
+5. 启动 Tauri 桌面窗口和本地后端。
+
+## 生产构建
+
+```powershell
+Set-Location apps/desktop
+npm run tauri build -- --target x86_64-pc-windows-msvc
+```
+
+安装包输出到：
+
+```text
+apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/
+```
+
+## 测试
+
+前端与 Rust：
+
+```powershell
+Set-Location apps/desktop
+npm run build
+cargo test --manifest-path src-tauri/Cargo.toml --locked
+pwsh -File scripts/smoke-desktop.ps1 `
+  -DesktopExe src-tauri/target/x86_64-pc-windows-msvc/release/zhiji.exe
+```
+
+后端自检：
+
+```powershell
+$env:PYTHONPATH = "services/local-api"
+python services/local-api/smoke_test.py
+python services/local-api/workspace_test.py
+python services/local-api/search_test.py
+python services/local-api/entry_history_test.py
+python services/local-api/questions_test.py
+python services/local-api/conversations_test.py
+python services/local-api/backup_test.py
+python services/local-api/attachments_test.py
+```
+
+测试使用临时资料库或隔离副本，不依赖真实个人数据。
+
+## 数据与隐私
+
+默认资料目录主要包含：
+
+```text
+zhiji.sqlite3
+markdown/
+originals/
+backups/
+model-settings.sqlite3
+report-schedule.sqlite3
+```
+
+- SQLite 是业务数据的权威来源。
+- 日记和笔记同时生成 UTF-8 Markdown。
+- 附件以 SHA-256 标识并保留原始字节。
+- 草稿通过 Windows DPAPI 保护。
+- 加密资料库和加密备份使用独立密码学实现。
+- 私密内容在云端发送前会再次检查版本、隐私等级和授权。
+- 每次云端发送可查看实际请求正文和独立审计记录。
+
+## AI 模型
+
+应用不会在启动时自动发送资料。问答和生成流程通常包括：
+
+1. 本机检索候选片段。
+2. 展示实际发送范围、模型、地址、预算和脱敏结果。
+3. 用户勾选来源并确认。
+4. 写入发送审计并按预算预留。
+5. 调用模型并校验回答引用。
+
+支持普通对话、资料库对话和按需联网模式。模型密钥保存在 Windows 凭据管理器，不进入项目源码或普通备份。
+
+## 目录结构
+
+```text
+apps/desktop/                 Vue 3 and Tauri desktop application
+├── src/                      UI, editors, workspace and AI components
+├── src-tauri/                Rust shell, IPC and sidecar lifecycle
+├── scripts/                  sidecar and desktop smoke scripts
+└── package.json
+
+services/local-api/           FastAPI local service
+├── main.py                   service entry point
+├── entries.py                entries, history and SQLite storage
+├── search.py                 FTS5 and local search
+├── questions.py              grounded question workflow
+├── conversations.py          multi-turn chat workflow
+├── memories.py               long-term memory
+├── relationships.py          entities and relations
+├── workspace_backup.py       backup, restore and encryption
+└── *_test.py                 isolated backend regression tests
+```
+
+## 第三方组件
+
+主要运行时组件包括 Vue、Tauri、Cytoscape.js、CodeMirror、Milkdown、FastAPI、Cryptography 和 ONNX Runtime。相关依赖许可和署名文件会随对应源码与构建产物保留。
+
+本项目采用 [MIT License](LICENSE)。重新分发时仍需同时遵守各第三方组件的许可和署名要求。

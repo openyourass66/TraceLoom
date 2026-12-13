@@ -1,0 +1,31 @@
+{
+  "name": "zhiji-desktop",
+  "version": "0.5.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "sidecar:build": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-sidecar.ps1",
+    "desktop:serve": "npm run sidecar:build && npm run dev",
+    "desktop:prepare": "npm run sidecar:build && npm run build && node -e \"require('node:fs').copyFileSync('dist/frontend-licenses.md', 'src-tauri/binaries/zhiji-local-api/frontend-licenses.md')\"",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@codemirror/lang-markdown": "6.5.3",
+    "@milkdown/kit": "7.25.0",
+    "@tauri-apps/api": "^2.0.0",
+    "codemirror": "6.0.2",
+    "cytoscape": "3.35.1",
+    "markdown-it": "15.0.3",
+    "vue": "^3.5.47"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0",
+    "@types/markdown-it": "14.2.0",
+    "@vitejs/plugin-vue": "^6.1.1",
+    "typescript": "^5.9.0",
+    "vite": "^8.4.2",
+    "vue-tsc": "^3.0.0"
+  }
+}
