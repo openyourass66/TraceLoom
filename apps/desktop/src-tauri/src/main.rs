@@ -19,6 +19,26 @@ fn backend_status(library: State<'_, Library>) -> BackendStatus {
 }
 
 #[tauri::command(rename_all = "snake_case")]
+fn window_control(app: AppHandle, action: String) -> Result<bool, String> {
+    let window = app.get_webview_window("main").ok_or("REQUEST_FAILED")?;
+    match action.as_str() {
+        "minimize" => window.minimize().map_err(|_| "REQUEST_FAILED")?,
+        "toggle_maximize" => {
+            if window.is_maximized().map_err(|_| "REQUEST_FAILED")? {
+                window.unmaximize().map_err(|_| "REQUEST_FAILED")?;
+            } else {
+                window.maximize().map_err(|_| "REQUEST_FAILED")?;
+            }
+        }
+        "close" => window.close().map_err(|_| "REQUEST_FAILED")?,
+        "remove_decorations" => window.set_decorations(false).map_err(|_| "REQUEST_FAILED")?,
+        "state" => {}
+        _ => return Err("VALIDATION_FAILED".to_string()),
+    }
+    window.is_maximized().map_err(|_| "REQUEST_FAILED".to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
 fn workspace_library_path(library: State<'_, Library>) -> Option<String> {
     library.current_path()
 }
@@ -698,6 +718,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             backend_status,
+            window_control,
             draft_crypto::protect_draft,
             draft_crypto::unprotect_draft,
             workspace_library_path,

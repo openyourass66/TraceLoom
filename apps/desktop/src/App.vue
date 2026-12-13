@@ -264,6 +264,7 @@ const questionsOpen = ref(false)
 const conversationsOpen = ref(false)
 const assistantOpen = ref(false)
 const assistantScope = ref<'current' | 'journal' | 'knowledge' | 'plain'>('knowledge')
+const assistantInitialQuestion = ref('')
 const assistantReturnFocus = ref<HTMLElement | null>(null)
 const cloudAuditOpen = ref(false)
 const modelSettingsOpen = ref(false)
@@ -1061,13 +1062,17 @@ function filterKnowledgeByTag(tag: string) {
   void runSearch()
 }
 
-async function openAssistant(scope: 'current' | 'journal' | 'knowledge' | 'plain' = 'knowledge') {
+async function openAssistant(
+  scope: 'current' | 'journal' | 'knowledge' | 'plain' = 'knowledge',
+  initialQuestion = '',
+) {
   if (!isReady.value || fileTransferBusy.value || libraryWriteBusy.value) return
   if (!(await leaveWorkspacePage())) return
   management.value = null
   questionsOpen.value = false
   conversationsOpen.value = false
   assistantScope.value = scope === 'current' && !assistantContextTitle.value ? 'knowledge' : scope
+  assistantInitialQuestion.value = initialQuestion
   assistantReturnFocus.value = document.activeElement instanceof HTMLElement ? document.activeElement : null
   assistantOpen.value = true
 }
@@ -1087,6 +1092,7 @@ function closeAssistant() {
 
 function finishAssistantClose(target: HTMLElement | null) {
   assistantOpen.value = false
+  assistantInitialQuestion.value = ''
   assistantReturnFocus.value = null
   window.clearTimeout(assistantCloseTimer)
   assistantCloseTimer = undefined
@@ -1162,14 +1168,31 @@ async function newMemoryFromRevisit() {
   await requestNewEntry('memory')
 }
 
-async function searchFromBar() {
+async function searchFromBar(query = '') {
   if (!(await leaveWorkspacePage())) return
   management.value = null
   railOpen.value = false
   homeList.value = true
   browsingFilters.value = true
   kindFilter.value = 'all'
+  searchText.value = query
   await focusSearch()
+}
+
+async function searchAllFromBar(query: string) {
+  await searchFromBar(query)
+}
+
+async function askFromBar(query: string) {
+  await openAssistant(assistantContextTitle.value ? 'current' : 'knowledge', query)
+}
+
+async function openGlobalSearchEntry(entry: EntrySearchResult) {
+  if (!(await leaveWorkspacePage())) return
+  if (view.value !== 'active') await switchView('active')
+  management.value = null
+  railOpen.value = false
+  await selectEntry(entry)
 }
 
 async function openHome(): Promise<void> {
@@ -2395,14 +2418,6 @@ function handleWindowKeydown(event: KeyboardEvent): void {
     return
   }
   switch (event.key.toLowerCase()) {
-    case 'k':
-      if (!event.shiftKey) {
-        event.preventDefault()
-        if (!event.repeat) {
-          void openAssistant(assistantContextTitle.value ? 'current' : 'knowledge')
-        }
-      }
-      break
     case 'f':
       if (!event.shiftKey) {
         event.preventDefault()
@@ -3030,7 +3045,9 @@ onBeforeUnmount(() => {
       @home="navigate('home')"
       @journal="navigate('journal')"
       @knowledge="navigate('knowledge')"
-      @search="openAssistant(assistantContextTitle ? 'current' : 'knowledge')"
+      @open-search="openGlobalSearchEntry"
+      @search-all="searchAllFromBar"
+      @ask="askFromBar"
       @quick="topQuick"
       @settings="navigate('settings')"
     />
@@ -3785,6 +3802,7 @@ onBeforeUnmount(() => {
       key="assistant-dock"
       presentation="dock"
       :initial-scope="assistantScope"
+      :initial-question="assistantInitialQuestion"
       :current-content-title="assistantContextTitle"
       :current-content-id="currentEntrySummary?.id || ''"
       :current-content-kind="currentEntrySummary?.kind"

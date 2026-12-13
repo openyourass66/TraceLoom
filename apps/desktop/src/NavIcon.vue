@@ -31,5 +31,11 @@ defineProps<{ name: string }>()
     <g v-if="name === 'folder'"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"></path></g>
     <g v-if="name === 'pen'"><path d="M12 20h9"></path><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"></path></g>
     <g v-if="name === 'more'"><circle cx="5" cy="12" r="1"></circle><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle></g>
+    <g v-if="name === 'window-minimize'"><path d="M5 12h14"></path></g>
+    <g v-if="name === 'window-maximize'"><rect x="5" y="5" width="14" height="14" rx="1"></rect></g>
+    <g v-if="name === 'window-restore'"><rect x="8" y="5" width="11" height="11" rx="1"></rect><path d="M5 8v11h11"></path></g>
+    <g v-if="name === 'window-close'"><path d="m6 6 12 12"></path><path d="M18 6 6 18"></path></g>
+    <g v-if="name === 'x'"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></g>
+    <g v-if="name === 'sliders'"><path d="M4 21v-7"></path><path d="M4 10V3"></path><path d="M12 21v-9"></path><path d="M12 8V3"></path><path d="M20 21v-5"></path><path d="M20 12V3"></path><path d="M1 14h6"></path><path d="M9 8h6"></path><path d="M17 16h6"></path></g>
   </svg>
 </template>

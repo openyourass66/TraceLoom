@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import AppearanceMenu from './AppearanceMenu.vue'
+import GlobalSearch from './GlobalSearch.vue'
 import NavIcon from './NavIcon.vue'
+import WindowControls from './WindowControls.vue'
 import WorkspaceMenu from './WorkspaceMenu.vue'
+import type { EntrySearchResult } from './workspace'
 
 interface MenuItem {
   id: string
@@ -28,14 +31,16 @@ const emit = defineEmits<{
   home: []
   journal: []
   knowledge: []
-  search: []
+  openSearch: [entry: EntrySearchResult]
+  searchAll: [query: string]
+  ask: [query: string]
   quick: [id: string]
   settings: []
 }>()
 </script>
 
 <template>
-  <header class="desktop-topbar" aria-label="知迹主导航">
+  <header class="desktop-topbar" aria-label="知迹主导航" data-tauri-drag-region>
     <button
       type="button"
       class="brand-entry"
@@ -73,18 +78,13 @@ const emit = defineEmits<{
       </button>
     </nav>
 
-    <button
-      type="button"
-      class="assistant-command"
+    <GlobalSearch
+      :ready="!searchDisabled"
       :disabled="disabled || searchDisabled"
-      aria-keyshortcuts="Control+K"
-      aria-haspopup="dialog"
-      @click="emit('search')"
-    >
-      <NavIcon name="search" />
-      <span>搜索日记和资料，或直接问知迹</span>
-      <kbd>Ctrl K</kbd>
-    </button>
+      @open="emit('openSearch', $event)"
+      @search="emit('searchAll', $event)"
+      @ask="emit('ask', $event)"
+    />
 
     <div class="desktop-topbar__actions">
       <AppearanceMenu />
@@ -105,5 +105,6 @@ const emit = defineEmits<{
         <NavIcon name="settings" />
       </button>
     </div>
+    <WindowControls />
   </header>
 </template>

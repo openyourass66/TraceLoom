@@ -4,6 +4,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import OnlineSources from './OnlineSources.vue'
 import ModelPicker from './ModelPicker.vue'
 import RedactionToggle from './RedactionToggle.vue'
+import NavIcon from './NavIcon.vue'
 import {
   chatCancel,
   chatDelete,
@@ -32,6 +33,7 @@ type AssistantScope = 'current' | 'journal' | 'knowledge' | 'plain'
 const props = defineProps<{
   presentation?: AssistantPresentation
   initialScope?: AssistantScope
+  initialQuestion?: string
   currentContentTitle?: string
   currentContentId?: string
   currentContentKind?: 'journal' | 'note' | 'memory'
@@ -75,7 +77,7 @@ const activeThread = ref<ChatThread | null>(null)
 const threadLoading = ref(false)
 const threadError = ref('')
 
-const question = ref('')
+const question = ref(props.initialQuestion ?? '')
 const keywords = ref(scope.value === 'current' ? (props.currentContentTitle ?? '') : '')
 const webIds = ref<string[]>([])
 const webSession = ref(0)
@@ -124,6 +126,16 @@ let progressStopped = true
 
 const questionLength = computed(() => Array.from(question.value.trim()).length)
 const keywordLength = computed(() => Array.from(keywords.value.trim()).length)
+const showQuestionGuide = computed(() => questionLength.value > 0 || Boolean(questionError.value))
+const promptSuggestions = computed(() => {
+  if (mode.value === 'plain') {
+    return ['帮我把这个想法整理成三步。', '指出这个计划里最不确定的部分。', '给我一个更具体的行动建议。']
+  }
+  if (scope.value === 'current') {
+    return ['总结当前内容的关键线索。', '找出与这里相关的旧记录。', '指出我可能忽略的变化。']
+  }
+  return ['最近一周我在关注什么？', '找出和某个项目有关的记录。', '我以前有过哪些相似想法？']
+})
 const busy = computed(() =>
   threadLoading.value ||
   previewLoading.value ||
@@ -827,6 +839,20 @@ function handleCancel(event: Event): void {
   }
 }
 
+function usePrompt(prompt: string): void {
+  question.value = prompt
+  void nextTick(() => {
+    questionInput.value?.focus()
+    const end = question.value.length
+    questionInput.value?.setSelectionRange(end, end)
+  })
+}
+
+watch(() => props.initialQuestion, (value) => {
+  if (!value || value === question.value) return
+  usePrompt(value)
+})
+
 watch([question, keywords, webIds, includeHistory, profileId, redact, stream], () => {
   questionError.value = ''
   if (generating.value) return
@@ -886,9 +912,12 @@ onBeforeUnmount(() => {
     >
       <header class="dialog__header">
         <h2 id="conversations-title">{{ presentation === 'dock' ? '问问知迹' : 'AI 助手' }}</h2>
-        <button class="button switch-assistant" :disabled="busy" @click="emit('questions')">资料库问答</button>
-        <button type="button" class="button" :disabled="generating" @click="closeDialog">
-          关闭
+        <button class="button switch-assistant" :disabled="busy" @click="emit('questions')">
+          <NavIcon name="search" />
+          资料库问答
+        </button>
+        <button type="button" class="assistant-close" :disabled="generating" aria-label="关闭" title="关闭" @click="closeDialog">
+          <NavIcon name="x" />
         </button>
       </header>
 
@@ -1135,15 +1164,26 @@ onBeforeUnmount(() => {
                 </template>
               </article>
 
-              <p v-if="!turns.length" class="conversations-empty">
-                {{ activeThreadId
-                  ? '这段对话暂时没有可显示的轮次。'
-                  : '输入问题并生成发送预览，确认后才会创建新会话。' }}
-              </p>
+              <div v-if="!turns.length" class="conversations-empty-state">
+                <span class="conversations-empty-state__mark" aria-hidden="true"><NavIcon name="assistant" /></span>
+                <template v-if="activeThreadId">
+                  <h3>这段对话暂时没有可显示的轮次</h3>
+                  <p>可以重新读取，或开始一段新对话。</p>
+                </template>
+                <template v-else>
+                  <h3>从你的记录里找回线索</h3>
+                  <p>选择提问范围，然后直接输入问题。回答会标明实际使用的来源。</p>
+                  <div class="conversations-suggestions" aria-label="问题示例">
+                    <button v-for="prompt in promptSuggestions" :key="prompt" type="button" :disabled="busy" @click="usePrompt(prompt)">
+                      {{ prompt }}
+                    </button>
+                  </div>
+                </template>
+              </div>
             </div>
 
             <section class="conversations-compose" aria-labelledby="conversations-compose-title">
-              <h3 id="conversations-compose-title">{{ activeThreadId ? '继续对话' : '新对话' }}</h3>
+              <h3 id="conversations-compose-title" class="visually-hidden">{{ activeThreadId ? '继续对话' : '开始提问' }}</h3>
 
               <div v-if="blocked" class="conversations-blocked" role="alert">
                 <p>这段对话引用的原文已改版、删除、遗忘或隐私收紧，不能继续。请新建对话。</p>
@@ -1158,7 +1198,7 @@ onBeforeUnmount(() => {
                       id="conversations-question"
                       ref="questionInput"
                       v-model="question"
-                      rows="3"
+                      rows="2"
                       maxlength="500"
                       autocomplete="off"
                       :placeholder="mode === 'plain'
@@ -1169,46 +1209,52 @@ onBeforeUnmount(() => {
                       :aria-describedby="questionError ? 'conversations-question-error' : 'conversations-question-hint'"
                     ></textarea>
                   </label>
-                  <p id="conversations-question-hint" class="conversations-hint">
-                    {{ questionLength }}/{{ QUESTION_LIMIT }} 字。必须先预览，再明确确认发送。
+                  <p id="conversations-question-hint" class="conversations-hint" :class="{ 'visually-hidden': !showQuestionGuide }">
+                    {{ questionLength }}/{{ QUESTION_LIMIT }} · 发送前会核对来源和外发内容。
                   </p>
                   <p v-if="questionError" id="conversations-question-error" class="conversations-error-text" role="alert">
                     {{ questionError }}
                   </p>
 
-                  <OnlineSources :key="webSession" v-model="webIds" :disabled="busy" />
-                  <label v-if="mode === 'library'" class="conversations-field" for="conversations-keywords">
-                    <span>关键词（可选）</span>
-                    <input
-                      id="conversations-keywords"
-                      v-model="keywords"
-                      type="text"
-                      maxlength="128"
-                      autocomplete="off"
-                      placeholder="用空格分隔，仅用于本机检索普通来源"
-                      :disabled="busy"
-                    />
-                  </label>
-                  <p v-if="mode === 'library'" class="conversations-hint">
-                    {{ keywordLength }}/{{ KEYWORD_LIMIT }} · 关键词只影响本机候选来源。
-                  </p>
+                  <details class="conversations-advanced">
+                    <summary>
+                      <NavIcon name="sliders" />
+                      <span>发送设置</span>
+                      <small>{{ redact ? '已脱敏' : '未脱敏' }} · {{ mode === 'plain' ? '仅对话' : '资料库' }}</small>
+                    </summary>
+                    <div class="conversations-advanced__body">
+                      <OnlineSources :key="webSession" v-model="webIds" :disabled="busy" />
+                      <label v-if="mode === 'library'" class="conversations-field" for="conversations-keywords">
+                        <span>关键词（可选）</span>
+                        <input
+                          id="conversations-keywords"
+                          v-model="keywords"
+                          type="text"
+                          maxlength="128"
+                          autocomplete="off"
+                          placeholder="用空格分隔，仅用于本机检索普通来源"
+                          :disabled="busy"
+                        />
+                      </label>
+                      <p v-if="mode === 'library' && keywordLength" class="conversations-hint">
+                        {{ keywordLength }}/{{ KEYWORD_LIMIT }} · 仅影响本机候选来源
+                      </p>
 
-                  <div class="conversations-options">
-                    <label v-if="turns.length">
-                      <input v-model="includeHistory" type="checkbox" :disabled="busy" />
-                      附带最近历史（最多 3 轮，合计 4,000 字）
-                    </label>
-                    <label v-if="mode === 'plain'">
-                      <input v-model="stream" type="checkbox" :disabled="busy" />
-                      流式显示生成进度
-                    </label>
-                  </div>
-                  <p v-if="turns.length" class="conversations-hint">
-                    附带的历史会被裁剪；实际发送内容以预览为准。
-                  </p>
+                      <div class="conversations-options">
+                        <label v-if="turns.length">
+                          <input v-model="includeHistory" type="checkbox" :disabled="busy" />
+                          附带最近历史
+                        </label>
+                        <label v-if="mode === 'plain'">
+                          <input v-model="stream" type="checkbox" :disabled="busy" />
+                          流式显示生成进度
+                        </label>
+                      </div>
 
-                  <ModelPicker v-model="profileId" task="question" :disabled="busy" />
-                  <RedactionToggle v-model="redact" :disabled="busy" />
+                      <ModelPicker v-model="profileId" task="question" :disabled="busy" />
+                      <RedactionToggle v-model="redact" :disabled="busy" />
+                    </div>
+                  </details>
 
                   <div class="conversations-actions">
                     <button type="submit" class="button button--primary" :disabled="busy">
@@ -1377,6 +1423,28 @@ onBeforeUnmount(() => {
   padding-inline: 16px 12px;
   background: var(--paper, var(--surface));
 }
+.dialog__header .assistant-close {
+  display: grid;
+  width: 34px;
+  min-height: 34px;
+  flex: none;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+}
+.dialog__header .assistant-close:hover:not(:disabled) {
+  background: var(--active);
+  color: var(--text);
+}
+.conversations-dialog--dock .switch-assistant {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10px;
+}
 .assistant-dock-scope {
   display: flex;
   flex: none;
@@ -1418,14 +1486,17 @@ onBeforeUnmount(() => {
   min-height: 0;
   flex: 1;
   grid-template-columns: 1fr;
-  overflow: auto;
+  overflow: hidden;
   padding: 0;
 }
 .conversations-dialog--dock .conversations-history {
   display: none;
 }
 .conversations-dialog--dock .conversations-main {
+  display: flex;
   min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
   padding: 14px 16px 18px;
 }
 .conversations-dialog--dock .switch-assistant {
@@ -1537,6 +1608,14 @@ onBeforeUnmount(() => {
   display: grid;
   gap: 10px;
 }
+.conversations-dialog--dock .conversations-turns {
+  min-height: 0;
+  flex: 1;
+  align-content: start;
+  overflow: auto;
+  padding-right: 4px;
+  scrollbar-gutter: stable;
+}
 .conversations-turn {
   padding: 12px;
   border: 1px solid var(--line);
@@ -1642,12 +1721,69 @@ onBeforeUnmount(() => {
   color: var(--muted);
   font-size: 13px;
 }
+.conversations-empty-state {
+  display: grid;
+  justify-items: start;
+  gap: 9px;
+  padding: 22px 4px;
+}
+.conversations-empty-state__mark {
+  display: grid;
+  width: 38px;
+  height: 38px;
+  place-items: center;
+  border-radius: 11px;
+  background: var(--active);
+  color: var(--accent);
+}
+.conversations-empty-state h3 {
+  margin: 2px 0 0;
+  font: 650 16px/1.4 var(--serif);
+}
+.conversations-empty-state p {
+  max-width: 34em;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.65;
+}
+.conversations-suggestions {
+  display: grid;
+  width: 100%;
+  gap: 6px;
+  margin-top: 4px;
+}
+.conversations-suggestions button {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--paper) 72%, transparent);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+  text-align: left;
+}
+.conversations-suggestions button:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--line));
+  background: var(--active);
+  color: var(--text);
+}
 .conversations-compose {
   margin-top: 14px;
   padding: 14px;
   border: 1px solid var(--line);
   border-radius: 14px;
   background: var(--sidebar);
+}
+.conversations-dialog--dock .conversations-compose {
+  flex: none;
+  margin-top: 10px;
+  padding: 12px 0 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
 }
 .conversations-ask { margin: 0; }
 .conversations-field {
@@ -1678,6 +1814,43 @@ onBeforeUnmount(() => {
   gap: 6px 14px;
   margin-top: 8px;
 }
+.conversations-advanced {
+  margin-top: 9px;
+  border-top: 1px solid var(--line);
+}
+.conversations-advanced > summary {
+  display: flex;
+  min-height: 34px;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+  list-style: none;
+}
+.conversations-advanced > summary::-webkit-details-marker { display: none; }
+.conversations-advanced > summary::after {
+  margin-left: 2px;
+  content: "›";
+  color: var(--faint);
+  font-size: 18px;
+  transform: rotate(90deg);
+  transition: transform 160ms ease;
+}
+.conversations-advanced[open] > summary::after { transform: rotate(-90deg); }
+.conversations-advanced > summary small {
+  margin-left: auto;
+  color: var(--faint);
+  font-size: 10px;
+}
+.conversations-advanced__body {
+  display: grid;
+  gap: 10px;
+  padding: 2px 0 6px;
+}
+.conversations-advanced :deep(.redaction-toggle:not(.redaction-toggle--off) .redaction-toggle__text > span) {
+  display: none;
+}
 .conversations-options label {
   display: inline-flex;
   gap: 5px;
@@ -1689,6 +1862,7 @@ onBeforeUnmount(() => {
   gap: 8px;
   margin-top: 8px;
 }
+.conversations-actions .button--primary { min-width: 132px; }
 .conversations-preview {
   margin-top: 12px;
   padding-top: 10px;
