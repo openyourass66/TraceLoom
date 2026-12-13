@@ -48,7 +48,7 @@ const groups: ReadonlyArray<NavGroup> = [
   {
     title: '管理',
     items: [
-      { id: 'import', label: '导入资料' },
+      { id: 'import', label: '添加资料' },
       { id: 'auto', label: '自动整理' },
     ],
   },

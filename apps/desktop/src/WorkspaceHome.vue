@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   getAutomaticOrganization,
+  materialContentUrl,
   pendingReviews,
   type EntrySummary,
   type PendingReview,
@@ -27,6 +28,7 @@ const emit = defineEmits<{
   relations: []
   ask: []
   organize: []
+  autoOrganize: []
 }>()
 
 const now = ref(new Date())
@@ -61,6 +63,15 @@ const pendingHeadline = computed(() => {
   return first.private ? '有一条私密记忆候选' : first.title
 })
 const recentKnowledge = computed(() => props.entries.filter(entry => entry.kind === 'note').slice(0, 4))
+const materialLabels = {
+  image: '图片', pdf: 'PDF', audio: '音频', video: '视频',
+  word: 'Word 文档', spreadsheet: 'Excel 表格', text: '文本文档', file: '文件',
+} as const
+
+function libraryLabel(entry: EntrySummary): string {
+  if (entry.material) return materialLabels[entry.material.type]
+  return entry.category || '笔记'
+}
 const recentJournals = computed(() => props.entries.filter(entry => entry.kind === 'journal').slice(0, 4))
 
 function shortDate(value: string): string {
@@ -143,7 +154,7 @@ onBeforeUnmount(() => {
               <NavIcon name="pen" />新建笔记
             </button>
             <button type="button" class="home-action" :disabled="!canImport" @click="emit('import')">
-              <NavIcon name="import" />导入资料
+              <NavIcon name="import" />添加资料
             </button>
           </div>
         </div>
@@ -165,102 +176,107 @@ onBeforeUnmount(() => {
       </p>
 
       <div v-else class="home-grid">
-        <div class="home-column">
-          <section class="home-panel" aria-labelledby="home-recent-title">
-            <header class="home-panel__heading">
-              <div><p class="kicker">Recent</p><h2 id="home-recent-title">最近记录</h2></div>
-              <button type="button" @click="emit('timeline')">查看时间线</button>
-            </header>
-            <ol v-if="entries.length" class="home-recent-list">
-              <li v-for="entry in entries.slice(0, 6)" :key="entry.id">
-                <button type="button" class="home-recent-row" @click="emit('openEntry', entry)">
-                  <span class="home-recent-row__date">
-                    <strong>{{ dayNumber(entry.event_date || entry.updated_at) }}</strong>
-                    <span>{{ dayPart(entry.event_date || entry.updated_at) }}</span>
-                  </span>
-                  <span class="home-recent-row__copy">
-                    <strong>{{ entry.title || '未命名条目' }}</strong>
-                    <small>{{ entry.category || entry.tags.slice(0, 3).map(tag => `#${tag}`).join(' ') || '还没有分类和标签' }}</small>
-                  </span>
-                  <span class="home-recent-row__kind">{{ kindLabel(entry) }} · {{ shortDate(entry.updated_at) }}</span>
-                </button>
-              </li>
-            </ol>
-            <div v-else class="home-empty">
-              <NavIcon name="journal" />
-              <p>还没有记录。写下第一篇日记，知迹会从这里开始。</p>
-              <button type="button" class="home-action" @click="emit('newJournal')">写第一篇日记</button>
-            </div>
-          </section>
+        <section class="home-panel home-recent-panel" aria-labelledby="home-recent-title">
+          <header class="home-panel__heading">
+            <div><p class="kicker">Recent</p><h2 id="home-recent-title">最近记录</h2></div>
+            <button type="button" @click="emit('timeline')">查看时间线</button>
+          </header>
+          <ol v-if="entries.length" class="home-recent-list">
+            <li v-for="entry in entries.slice(0, 6)" :key="entry.id">
+              <button type="button" class="home-recent-row" @click="emit('openEntry', entry)">
+                <span class="home-recent-row__date">
+                  <strong>{{ dayNumber(entry.event_date || entry.updated_at) }}</strong>
+                  <span>{{ dayPart(entry.event_date || entry.updated_at) }}</span>
+                </span>
+                <span class="home-recent-row__copy">
+                  <strong>{{ entry.title || '未命名条目' }}</strong>
+                  <small>{{ entry.category || entry.tags.slice(0, 3).map(tag => `#${tag}`).join(' ') || '还没有分类和标签' }}</small>
+                </span>
+                <span class="home-recent-row__kind">{{ kindLabel(entry) }} · {{ shortDate(entry.updated_at) }}</span>
+              </button>
+            </li>
+          </ol>
+          <div v-else class="home-empty">
+            <NavIcon name="journal" />
+            <p>还没有记录。写下第一篇日记，知迹会从这里开始。</p>
+            <button type="button" class="home-action" @click="emit('newJournal')">写第一篇日记</button>
+          </div>
+        </section>
 
-          <section class="home-panel" aria-labelledby="home-library-title">
-            <header class="home-panel__heading">
-              <div><p class="kicker">Library</p><h2 id="home-library-title">最近收进知识库</h2></div>
-              <button type="button" @click="emit('organize')">整理资料</button>
-            </header>
-            <ul v-if="recentKnowledge.length" class="home-source-list">
-              <li v-for="entry in recentKnowledge" :key="entry.id">
-                <button type="button" @click="emit('openEntry', entry)">
-                  <span class="home-source-list__icon"><NavIcon name="note" /></span>
-                  <span class="home-source-list__copy">
-                    <strong>{{ entry.title || '未命名笔记' }}</strong>
-                    <small>{{ entry.category || '收集箱' }} · {{ entry.tags.slice(0, 3).map(tag => `#${tag}`).join(' ') || shortDate(entry.updated_at) }}</small>
-                  </span>
-                  <NavIcon name="chevron-right" />
-                </button>
-              </li>
-            </ul>
-            <div v-else class="home-empty home-empty--compact">
-              <p>知识库还是空的。新建笔记或导入一份资料。</p>
-              <button type="button" class="home-action" @click="emit('newNote')">新建笔记</button>
-            </div>
-          </section>
-        </div>
+        <section class="home-review-card" aria-labelledby="home-weekly-title">
+          <img src="./art/annual.webp" alt="" />
+          <p class="kicker">This week</p>
+          <h2 id="home-weekly-title">本周回望</h2>
+          <slot />
+        </section>
 
-        <div class="home-column">
-          <section class="home-review-card" aria-labelledby="home-weekly-title">
-            <img src="./art/annual.webp" alt="" />
-            <p class="kicker">This week</p>
-            <h2 id="home-weekly-title">本周回望</h2>
-            <slot />
-          </section>
+        <section class="home-panel home-library-panel" aria-labelledby="home-library-title">
+          <header class="home-panel__heading">
+            <div><p class="kicker">Library</p><h2 id="home-library-title">最近收进知识库</h2></div>
+            <button type="button" @click="emit('organize')">整理资料</button>
+          </header>
+          <ul v-if="recentKnowledge.length" class="home-source-list">
+            <li v-for="entry in recentKnowledge" :key="entry.id">
+              <button type="button" @click="emit('openEntry', entry)">
+                <span class="home-source-list__icon">
+                  <img
+                    v-if="entry.material?.type === 'image' && entry.material.state !== 'missing'"
+                    :src="materialContentUrl(entry.id)"
+                    alt=""
+                    loading="lazy"
+                  />
+                  <NavIcon v-else name="note" />
+                </span>
+                <span class="home-source-list__copy">
+                  <strong>{{ entry.title || '未命名资料' }}</strong>
+                  <small>{{ libraryLabel(entry) }} · {{ entry.category || '收集箱' }} · {{ entry.tags.slice(0, 3).map(tag => `#${tag}`).join(' ') || shortDate(entry.updated_at) }}</small>
+                </span>
+                <NavIcon name="chevron-right" />
+              </button>
+            </li>
+          </ul>
+          <div v-else class="home-empty home-empty--compact">
+            <p>知识库还是空的。添加一份资料，或自己写一篇笔记。</p>
+            <button type="button" class="home-action" :disabled="!canImport" @click="emit('import')">添加资料</button>
+            <button type="button" class="home-action" @click="emit('newNote')">新建笔记</button>
+          </div>
+        </section>
 
-          <section class="home-panel home-pending" aria-labelledby="home-pending-title">
-            <div class="home-pending__head">
-              <div><p class="kicker">Review</p><h2 id="home-pending-title">待你确认</h2></div>
-              <span>{{ loaded ? pendingCount : '—' }} 条</span>
-            </div>
-            <p v-if="reviewError" role="alert">待确认内容读取失败。<button type="button" @click="refreshReviews">重试</button></p>
-            <template v-else-if="pending.length">
-              <strong>{{ pendingHeadline }}</strong>
-              <p>记忆候选会保留原文和来源，只有确认后才会成为正式记忆。</p>
-              <button type="button" class="home-action" @click="emit('review')">查看并确认</button>
-            </template>
-            <template v-else-if="pendingOrganization">
-              <strong>{{ pendingOrganization }} 条整理建议待查看</strong>
-              <p>自动整理结果不会覆盖原文，可以逐条核对、编辑、撤销或锁定。</p>
-              <button type="button" class="home-action" @click="emit('organize')">查看整理结果</button>
-            </template>
-            <template v-else>
-              <strong>{{ loaded ? '现在没有待确认的内容' : '正在读取…' }}</strong>
-              <p>新的记忆候选和整理建议会连同原文、来源和隐私限制出现在这里。</p>
-            </template>
-          </section>
+        <section class="home-panel home-pending" aria-labelledby="home-pending-title">
+          <div class="home-pending__head">
+            <div><p class="kicker">Review</p><h2 id="home-pending-title">待你确认</h2></div>
+            <span>{{ loaded ? pendingCount : '—' }} 条</span>
+          </div>
+          <p v-if="reviewError" role="alert">待确认内容读取失败。<button type="button" @click="refreshReviews">重试</button></p>
+          <template v-else-if="pending.length">
+            <strong>{{ pendingHeadline }}</strong>
+            <p>记忆候选会保留原文和来源，只有确认后才会成为正式记忆。</p>
+            <button type="button" class="home-action" @click="emit('review')">查看并确认</button>
+          </template>
+          <template v-else-if="pendingOrganization">
+            <strong>{{ pendingOrganization }} 条整理建议待查看</strong>
+            <p>自动整理结果不会覆盖原文，可以逐条核对、编辑、撤销或锁定。</p>
+            <button type="button" class="home-action" @click="emit('autoOrganize')">查看整理结果</button>
+          </template>
+          <template v-else>
+            <strong>{{ loaded ? '现在没有待确认的内容' : '正在读取…' }}</strong>
+            <p>新的记忆候选和整理建议会连同原文、来源和隐私限制出现在这里。</p>
+          </template>
+        </section>
 
-          <section class="home-panel" aria-labelledby="home-quick-title">
-            <header class="home-panel__heading">
-              <div><p class="kicker">Continue</p><h2 id="home-quick-title">继续往前</h2></div>
-            </header>
-            <div class="home-actions home-actions--grid">
-              <button type="button" class="home-action" @click="emit('timeline')"><NavIcon name="timeline" />时间线</button>
-              <button type="button" class="home-action" @click="emit('relations')"><NavIcon name="graph" />关系</button>
-              <button type="button" class="home-action" @click="emit('ask')"><NavIcon name="assistant" />问问知迹</button>
-            </div>
-            <p v-if="recentJournals.length" class="home-quick-note">
-              最近写于 {{ shortDate(recentJournals[0].updated_at) }}：{{ recentJournals[0].title || '未命名日记' }}
-            </p>
-          </section>
-        </div>
+        <section class="home-panel home-quick-panel" aria-labelledby="home-quick-title">
+          <header class="home-panel__heading">
+            <div><p class="kicker">Continue</p><h2 id="home-quick-title">继续往前</h2></div>
+          </header>
+          <div class="home-actions home-actions--grid">
+            <button type="button" class="home-action" @click="emit('timeline')"><NavIcon name="timeline" />时间线</button>
+            <button type="button" class="home-action" @click="emit('relations')"><NavIcon name="graph" />关系</button>
+            <button type="button" class="home-action" @click="emit('ask')"><NavIcon name="assistant" />问问知迹</button>
+          </div>
+          <p v-if="recentJournals.length" class="home-quick-note">
+            最近写于 {{ shortDate(recentJournals[0].updated_at) }}：{{ recentJournals[0].title || '未命名日记' }}
+          </p>
+        </section>
       </div>
     </div>
   </div>

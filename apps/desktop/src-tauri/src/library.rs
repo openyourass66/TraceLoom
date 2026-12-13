@@ -20,6 +20,78 @@ const TEMP_FILE_ATTEMPTS: u8 = 16;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Resolve the directory that owns the startup library selection.
+///
+/// A fresh installation uses `<executable directory>/data`. Existing data in
+/// the legacy application-data directory is kept to avoid opening an empty
+/// library after an upgrade. If the installation directory is not writable,
+/// the legacy directory remains the safe fallback.
+pub fn resolve_library_root(executable: &Path, legacy_root: &Path) -> std::io::Result<PathBuf> {
+    let install_root = executable
+        .parent()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot determine the application installation directory",
+            )
+        })?
+        .join("data");
+
+    if has_library_state(&install_root) {
+        prepare_library_root(&install_root)?;
+        return Ok(install_root);
+    }
+    if has_library_state(legacy_root) {
+        prepare_library_root(legacy_root)?;
+        return Ok(legacy_root.to_path_buf());
+    }
+
+    match prepare_library_root(&install_root) {
+        Ok(()) => Ok(install_root),
+        Err(install_error) => prepare_library_root(legacy_root)
+            .map(|_| legacy_root.to_path_buf())
+            .map_err(|legacy_error| {
+                std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!(
+                        "unable to create a writable library directory; install data: \
+                         {install_error}; legacy data: {legacy_error}"
+                    ),
+                )
+            }),
+    }
+}
+
+fn has_library_state(root: &Path) -> bool {
+    [ACTIVE_LIBRARY_FILE, DATABASE_FILE, VAULT_FILE]
+        .iter()
+        .any(|name| root.join(name).exists())
+}
+
+fn prepare_library_root(root: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(root)?;
+    for _ in 0..TEMP_FILE_ATTEMPTS {
+        let probe = root.join(format!(
+            ".zhiji-write-probe-{}-{}.tmp",
+            std::process::id(),
+            TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let result = file.write_all(b"zhiji").and_then(|_| file.sync_all());
+        drop(file);
+        let _ = fs::remove_file(&probe);
+        return result;
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "unable to reserve a write probe",
+    ))
+}
+
 /// Owns the sidecar together with the directory it serves so that an ordinary
 /// request and a library switch can never observe different workspaces.
 pub struct Library {
@@ -72,10 +144,7 @@ impl Library {
         Self {
             root,
             executable,
-            state: RwLock::new(OpenLibrary {
-                workspace,
-                sidecar,
-            }),
+            state: RwLock::new(OpenLibrary { workspace, sidecar }),
             last_restored: Mutex::new(None),
         }
     }
@@ -114,10 +183,7 @@ impl Library {
         expected_path: Option<&str>,
         task: impl FnOnce(&Sidecar) -> Result<T, String>,
     ) -> Result<T, String> {
-        let state = self
-            .state
-            .read()
-            .map_err(|_| REQUEST_FAILED.to_string())?;
+        let state = self.state.read().map_err(|_| REQUEST_FAILED.to_string())?;
         if expected_path.is_some_and(|expected| state.workspace.to_string_lossy() != expected) {
             return Err(REQUEST_FAILED.to_string());
         }
@@ -182,10 +248,7 @@ impl Library {
 
     /// Only directories produced by a restore in this session are accepted.
     pub fn restored_library(&self) -> Option<PathBuf> {
-        self.last_restored
-            .lock()
-            .ok()
-            .and_then(|path| path.clone())
+        self.last_restored.lock().ok().and_then(|path| path.clone())
     }
 
     /// Switch the active library under the write guard.
@@ -327,11 +390,7 @@ fn write_active_library(root: &Path, workspace: &Path) -> Result<(), ()> {
             std::process::id(),
             TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-        {
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => return Err(()),
@@ -356,8 +415,8 @@ fn write_active_library(root: &Path, workspace: &Path) -> Result<(), ()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_library_dir, read_library_selection, write_active_library, LibrarySelection,
-        DATABASE_FILE, VAULT_FILE,
+        is_library_dir, read_library_selection, resolve_library_root, write_active_library,
+        LibrarySelection, DATABASE_FILE, VAULT_FILE,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -439,6 +498,78 @@ mod tests {
             read_library_selection(&root),
             LibrarySelection::Invalid
         ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fresh_install_uses_the_install_data_directory() {
+        let root = unique_root("fresh-install");
+        let install = root.join("install");
+        let legacy = root.join("legacy");
+        fs::create_dir_all(&install).expect("install directory");
+
+        let resolved = resolve_library_root(&install.join("zhiji.exe"), &legacy)
+            .expect("resolved library root");
+
+        assert_eq!(resolved, install.join("data"));
+        assert!(resolved.is_dir());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn existing_legacy_library_is_preserved() {
+        let root = unique_root("legacy");
+        let install = root.join("install");
+        let legacy = root.join("legacy");
+        fs::create_dir_all(&install).expect("install directory");
+        fs::create_dir_all(&legacy).expect("legacy directory");
+        fs::write(legacy.join(DATABASE_FILE), b"db").expect("legacy database");
+
+        let resolved = resolve_library_root(&install.join("zhiji.exe"), &legacy)
+            .expect("resolved library root");
+
+        assert_eq!(resolved, legacy);
+        assert!(!install.join("data").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn install_selection_takes_precedence_over_legacy_state() {
+        let root = unique_root("selection");
+        let install = root.join("install");
+        let data = install.join("data");
+        let legacy = root.join("legacy");
+        let selected = root.join("selected");
+        fs::create_dir_all(&install).expect("install directory");
+        fs::create_dir_all(&legacy).expect("legacy directory");
+        fs::create_dir_all(&selected).expect("selected directory");
+        fs::write(legacy.join(DATABASE_FILE), b"legacy db").expect("legacy database");
+        write_active_library(&data, &selected).expect("install selection");
+
+        let resolved = resolve_library_root(&install.join("zhiji.exe"), &legacy)
+            .expect("resolved library root");
+
+        assert_eq!(resolved, data);
+        match read_library_selection(&resolved) {
+            LibrarySelection::Configured(path) => assert_eq!(path, selected),
+            _ => panic!("expected configured library"),
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unwritable_install_data_falls_back_to_legacy_root() {
+        let root = unique_root("fallback");
+        let install = root.join("install");
+        let legacy = root.join("legacy");
+        fs::create_dir_all(&install).expect("install directory");
+        fs::write(install.join("data"), b"not a directory").expect("blocking file");
+
+        let resolved = resolve_library_root(&install.join("zhiji.exe"), &legacy)
+            .expect("resolved library root");
+
+        assert_eq!(resolved, legacy);
+        assert!(legacy.is_dir());
         let _ = fs::remove_dir_all(root);
     }
 }

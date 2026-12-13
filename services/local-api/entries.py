@@ -35,7 +35,7 @@ from privacy import (
 from search import rebuild_search_index, sync_search_entry
 from vault import Vault
 
-DATA_VERSION = 18
+DATA_VERSION = 19
 DATABASE_FILENAME = "zhiji.sqlite3"
 ORIGINALS_DIRNAME = "originals"
 STAGING_DIRNAME = "staging"
@@ -379,6 +379,10 @@ def _initialize_database(workspace: Workspace) -> None:
             if version < 18:
                 connection.execute(CHAT_NOTE_SOURCE_SNAPSHOTS_SCHEMA)
                 connection.execute(CHAT_NOTE_SOURCE_SNAPSHOTS_INDEX)
+            if version < 19:
+                from knowledge import create_knowledge_schema
+
+                create_knowledge_schema(connection)
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise WorkspaceError("E_DB_UNREADABLE")
             connection.execute(f"PRAGMA user_version = {DATA_VERSION}")
@@ -525,6 +529,8 @@ def _verify_schema(workspace: Workspace, version: int) -> None:
         required.add("chat_note_sources")
     if version >= 18:
         required.add("chat_note_source_snapshots")
+    if version >= 19:
+        required.update({"knowledge_sources", "linked_materials"})
     if not required <= names:
         raise WorkspaceError("E_DB_UNREADABLE")
 
@@ -923,6 +929,12 @@ def _entry_with_privacy(connection: sqlite3.Connection, row: sqlite3.Row) -> dic
     entry["privacy_level"] = entry_privacy(connection, row["id"], entry["private"])
     if entry["kind"] != "memory" and is_derived_note(connection, row["id"]):
         entry["privacy_floor"] = entry["privacy_level"]
+    if entry["kind"] == "note":
+        from knowledge import material_details
+
+        material = material_details(connection, str(row["id"]))
+        if material is not None:
+            entry["material"] = material
     return entry
 
 
@@ -997,7 +1009,16 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
         )
         with read_connection(workspace) as connection:
             rows = connection.execute(statement).fetchall()
-        return [row_to_entry(row) for row in rows]
+            entries = [row_to_entry(row) for row in rows]
+            note_ids = [str(entry["id"]) for entry in entries if entry["kind"] == "note"]
+            from knowledge import material_details_map
+
+            materials = material_details_map(connection, note_ids)
+        for entry in entries:
+            material = materials.get(str(entry["id"]))
+            if material is not None:
+                entry["material"] = material
+        return entries
 
     @router.get("/entries/{entry_id}")
     def get_entry(entry_id: str) -> dict[str, Any]:

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import DesktopTopBar from './DesktopTopBar.vue'
 import KnowledgeCollections from './KnowledgeCollections.vue'
+import KnowledgeAddMenu from './KnowledgeAddMenu.vue'
+import MaterialViewer from './MaterialViewer.vue'
 import NavIcon from './NavIcon.vue'
 import ManagementPage from './ManagementPage.vue'
 import ReviewReports from './ReviewReports.vue'
@@ -52,8 +54,11 @@ import {
   getAutomaticOrganization,
   getOrganization,
   importEntries,
+  importLinkedMaterial,
   importWebPage,
   isWorkspaceError,
+  listKnowledgeSources,
+  materialContentUrl,
   listEntries,
   lockMemory,
   memoryNatureLabels,
@@ -88,6 +93,8 @@ import {
   type ImportMode,
   type ImportProgress,
   type ImportStatus,
+  type KnowledgeSource,
+  type MaterialDetails,
   type MemoryNature,
   type MemorySource,
   type MemorySourceRequest,
@@ -264,6 +271,7 @@ const questionsOpen = ref(false)
 const conversationsOpen = ref(false)
 const assistantOpen = ref(false)
 const assistantScope = ref<'current' | 'journal' | 'knowledge' | 'plain'>('knowledge')
+const assistantInitialQuestion = ref('')
 const assistantReturnFocus = ref<HTMLElement | null>(null)
 const cloudAuditOpen = ref(false)
 const modelSettingsOpen = ref(false)
@@ -271,6 +279,12 @@ const autoOrganizationOpen = ref(false)
 const extensionPage = ref<'chat_import' | 'offsite' | 'access' | null>(null)
 const folderWatchOpen = ref(false)
 const folderWatching = ref(false)
+const knowledgeSources = ref<KnowledgeSource[]>([])
+const activeKnowledgeSource = ref('')
+const addMaterialOpen = ref(false)
+const currentMaterial = ref<MaterialDetails | null>(null)
+const materialTextVisible = ref(false)
+const importingMaterial = ref(false)
 const automaticPendingCount = ref<number | null>(null)
 const automaticResults = ref<AutomaticResult[]>([])
 const memoryPendingCount = ref<number | null>(null)
@@ -365,6 +379,7 @@ let libraryEncryptionRequest = 0
 let documentSequence = 0
 
 const recentEntries = computed(() => activeEntries.value.filter((entry) => !organization.value.entries[entry.id]?.archived))
+const knowledgeEntries = computed(() => activeEntries.value.filter(entry => entry.kind === 'note'))
 const filteredEntries = computed<Array<EntrySummary & Partial<Pick<EntrySearchResult, 'snippet' | 'recall_reason'>>>>(() => {
   if (showingSearch.value) {
     return searchResults.value
@@ -375,10 +390,17 @@ const filteredEntries = computed<Array<EntrySummary & Partial<Pick<EntrySearchRe
     return (kindFilter.value === 'all' || entry.kind === kindFilter.value)
       && (Boolean(state?.archived) === (organizationView.value === 'archived'))
       && (organizationView.value !== 'favorite' || state?.favorite)
+      && (!activeKnowledgeSource.value || entry.material?.source_id === activeKnowledgeSource.value)
       && (kindFilter.value !== 'memory' || !memoryTypeFilter.value || entry.memory_type === memoryTypeFilter.value)
       && (!categoryFilter.value || entry.category === categoryFilter.value || state?.categories.includes(categoryFilter.value))
   })
 })
+
+const isMaterialEntry = computed(() =>
+  Boolean(draft.value?.id && currentMaterial.value?.entry_id === draft.value.id),
+)
+
+const materialText = computed(() => draft.value?.body?.trim() ?? '')
 
 const shelfTabs = [
   { id: 'active', label: '全部' }, { id: 'favorite', label: '收藏' }, { id: 'archived', label: '归档' },
@@ -438,6 +460,7 @@ const currentEntrySummary = computed<EntrySummary | null>(() => {
       updated_at: current.updatedAt ?? '',
       deleted_at: current.deletedAt,
       version: current.version ?? 0,
+      ...(currentMaterial.value ? { material: currentMaterial.value } : {}),
       ...(current.kind === 'memory' ? { memory_type: current.memoryType || null } : {}),
     }
   }
@@ -574,7 +597,7 @@ const fileCommands = computed(() => [
   { id: 'save', label: '保存', shortcut: 'Ctrl+S', disabled: !canSave.value },
   { id: 'import', label: '导入文件…', disabled: !isReady.value || fileTransferBusy.value, separatorBefore: true },
   { id: 'chat_import', label: '导入聊天记录…', disabled: !isReady.value || fileTransferBusy.value },
-  { id: 'folder-watch', label: folderWatching.value ? '文件夹监控中…' : '文件夹监控…', disabled: !isReady.value || fileTransferBusy.value },
+  { id: 'folder-watch', label: folderWatching.value ? '资料源监控中…' : '关联资料目录…', disabled: !isReady.value || fileTransferBusy.value },
   { id: 'import-folder', label: '导入文件夹…', disabled: !isReady.value || fileTransferBusy.value },
   { id: 'import-web', label: '导入网址…', disabled: !isReady.value || fileTransferBusy.value || libraryWriteBusy.value },
   { id: 'import-clipboard', label: '导入剪贴板…', disabled: !isReady.value || fileTransferBusy.value },
@@ -604,6 +627,16 @@ const fileCommands = computed(() => [
 ])
 
 const entryKindLabels: Record<EntryKind, string> = { note: '笔记', journal: '日记', memory: '记忆' }
+const materialTypeLabels: Record<MaterialDetails['type'], string> = {
+  image: '图片',
+  pdf: 'PDF',
+  audio: '音频',
+  video: '视频',
+  word: 'Word 文档',
+  spreadsheet: 'Excel 表格',
+  text: '文本文档',
+  file: '文件',
+}
 const sourceStatusLabels: Record<EntrySourceStatus, string> = {
   current: '保存时版本',
   changed: '原文已更新',
@@ -907,6 +940,8 @@ function clearEditor(): void {
   baseline.value = null
   trashedEntry.value = null
   selectedId.value = null
+  currentMaterial.value = null
+  materialTextVisible.value = false
   conflictMessage.value = ''
   editorError.value = ''
   editorDocumentKey.value = ''
@@ -915,7 +950,7 @@ function clearEditor(): void {
 }
 
 const pageLabels: Record<string, string> = {
-  organize: '整理与批量管理',
+  organize: '批量整理',
   home: '首页', journal: '日记', note: '知识库', knowledge: '知识库', memory: '记忆', graph: '关系图谱',
   timeline: '时间线', assistant: 'AI 助手', reports: 'AI 回顾', import: '导入资料',
   auto: '自动整理', trash: '回收站', settings: '设置',
@@ -936,7 +971,7 @@ const navDisabled = computed(() => {
 })
 const tools = computed(() => [
   { id: 'calendar', label: '日记日历', disabled: !isReady.value || listLoading.value || !!listError.value },
-  { id: 'organize', label: '整理与批量管理', disabled: !isReady.value || listLoading.value || !!listError.value || libraryWriteBusy.value },
+  { id: 'organize', label: '批量整理', disabled: !isReady.value || listLoading.value || !!listError.value || libraryWriteBusy.value },
   { id: 'entities', label: '实体管理', disabled: !isReady.value },
   { id: 'review', label: '待审核记忆', disabled: !isReady.value },
   { id: 'questions', label: '资料库问答', disabled: navDisabled.value.includes('assistant') },
@@ -945,28 +980,7 @@ const tools = computed(() => [
 const quickEntryCommands = computed(() => [
   { id: 'journal', label: '写日记', disabled: !isReady.value || saving.value || memoryBusy.value },
   { id: 'note', label: '新建笔记', disabled: !isReady.value || saving.value || memoryBusy.value },
-  { id: 'import', label: '导入资料', disabled: !isReady.value || fileTransferBusy.value },
-])
-
-const topMoreItems = computed(() => [
-  { id: 'organize', label: '整理与批量管理', disabled: !isReady.value || libraryWriteBusy.value },
-  { id: 'entities', label: '人物与关系', disabled: !isReady.value },
-  { id: 'calendar', label: '日记日历', disabled: !isReady.value },
-  { id: 'review', label: '待审核记忆', disabled: !isReady.value },
-  { id: 'import-file', label: '导入文件…', disabled: !isReady.value || fileTransferBusy.value },
-  { id: 'import-folder', label: '导入文件夹…', disabled: !isReady.value || fileTransferBusy.value },
-  { id: 'import-web', label: '导入网址…', disabled: !isReady.value || fileTransferBusy.value || libraryWriteBusy.value },
-  { id: 'import-clipboard', label: '导入剪贴板…', disabled: !isReady.value || fileTransferBusy.value },
-  { id: 'chat_import', label: '导入聊天记录…', disabled: !isReady.value || fileTransferBusy.value },
-  { id: 'auto-organization', label: '自动整理…', disabled: !isReady.value, separatorBefore: true },
-  { id: 'model-settings', label: '模型设置…', disabled: !isReady.value },
-  { id: 'cloud-audit', label: '云端发送记录…', disabled: !isReady.value },
-  { id: 'backup', label: '完整备份…', disabled: !isReady.value || fileTransferBusy.value },
-  { id: 'encrypted-backup', label: '加密备份…', disabled: !isReady.value || fileTransferBusy.value },
-  { id: 'restore-backup', label: '从备份恢复…', disabled: !isReady.value || fileTransferBusy.value },
-  { id: 'settings', label: '设置', separatorBefore: true },
-  { id: 'trash', label: '回收站' },
-  { id: 'open-library', label: '打开资料库…', disabled: libraryActionBusy.value || fileTransferBusy.value || libraryWriteBusy.value, separatorBefore: true },
+  { id: 'import', label: '添加资料', disabled: !isReady.value || fileTransferBusy.value },
 ])
 
 function toggleRail() {
@@ -990,7 +1004,11 @@ async function navigate(id: string) {
   if (id === 'knowledge') id = 'note'
   management.value = null
   navigationOpen.value = false
-  if (id === 'settings' || id === 'import') {
+  if (id === 'import') {
+    openAddMaterial()
+    return
+  }
+  if (id === 'settings') {
     management.value = id
     return
   }
@@ -1007,6 +1025,7 @@ async function navigate(id: string) {
     organizationView.value = 'active'
     categoryFilter.value = ''
     memoryTypeFilter.value = ''
+    if (id !== 'note') activeKnowledgeSource.value = ''
     searchText.value = ''
     resetSearchFilters()
     searchFiltersOpen.value = false
@@ -1051,13 +1070,6 @@ async function navigate(id: string) {
   }
 }
 
-async function fileFromBar(id: string) {
-  if (!(await leaveWorkspacePage())) return
-  management.value = null
-  railOpen.value = false
-  runFileCommand(id)
-}
-
 async function newFromBar(id: string) {
   if (!(await leaveWorkspacePage())) return
   railOpen.value = false
@@ -1067,22 +1079,54 @@ async function newFromBar(id: string) {
 
 async function topQuick(id: string) {
   if (id === 'import') {
-    await navigate('import')
+    if (!isReady.value || fileTransferBusy.value) return
+    addMaterialOpen.value = true
     return
   }
   await newFromBar(id)
 }
 
-async function topMore(id: string) {
-  if (id === 'import-file') {
-    await fileFromBar('import')
-    return
+function openAddMaterial(): void {
+  if (!isReady.value || fileTransferBusy.value) return
+  addMaterialOpen.value = true
+}
+
+function addMaterialAction(action: 'files' | 'folder' | 'watch' | 'web' | 'clipboard' | 'chat'): void {
+  switch (action) {
+    case 'files': void handleImport('files'); break
+    case 'folder': void handleImport('folder'); break
+    case 'watch': folderWatchOpen.value = true; break
+    case 'web': openWebImport(); break
+    case 'clipboard': void openClipboardImport(); break
+    case 'chat': extensionPage.value = 'chat_import'; break
   }
-  if (['import-folder', 'import-web', 'import-clipboard', 'chat_import', 'backup', 'encrypted-backup', 'restore-backup', 'open-library', 'model-settings', 'cloud-audit', 'auto-organization'].includes(id)) {
-    await fileFromBar(id)
-    return
+}
+
+async function importMaterialCopy(): Promise<void> {
+  const material = currentMaterial.value
+  if (!material || material.storage !== 'linked' || importingMaterial.value) return
+  importingMaterial.value = true
+  try {
+    currentMaterial.value = await importLinkedMaterial(material.entry_id)
+    materialTextVisible.value = false
+    await refreshLists()
+    setFeedback('已将这份外部资料收进资料库。', 'success')
+  } catch (error) {
+    if (isWorkspaceError(error, 'MATERIAL_ALREADY_MANAGED')) {
+      setFeedback('相同原件已经收进资料库。', 'info')
+      await refreshLists()
+    } else {
+      setFeedback(`未能收进资料库：${describeError(error)}`, 'error')
+    }
+  } finally {
+    importingMaterial.value = false
   }
-  await navigate(id)
+}
+
+function openAutomaticOrganization(): void {
+  if (!isReady.value || fileTransferBusy.value) return
+  if (assistantOpen.value) closeAssistant()
+  autoOrganizationOpen.value = true
 }
 
 function filterKnowledgeByTag(tag: string) {
@@ -1095,13 +1139,17 @@ function filterKnowledgeByTag(tag: string) {
   void runSearch()
 }
 
-async function openAssistant(scope: 'current' | 'journal' | 'knowledge' | 'plain' = 'knowledge') {
+async function openAssistant(
+  scope: 'current' | 'journal' | 'knowledge' | 'plain' = 'knowledge',
+  initialQuestion = '',
+) {
   if (!isReady.value || fileTransferBusy.value || libraryWriteBusy.value) return
   if (!(await leaveWorkspacePage())) return
   management.value = null
   questionsOpen.value = false
   conversationsOpen.value = false
   assistantScope.value = scope === 'current' && !assistantContextTitle.value ? 'knowledge' : scope
+  assistantInitialQuestion.value = initialQuestion
   assistantReturnFocus.value = document.activeElement instanceof HTMLElement ? document.activeElement : null
   assistantOpen.value = true
 }
@@ -1121,6 +1169,7 @@ function closeAssistant() {
 
 function finishAssistantClose(target: HTMLElement | null) {
   assistantOpen.value = false
+  assistantInitialQuestion.value = ''
   assistantReturnFocus.value = null
   window.clearTimeout(assistantCloseTimer)
   assistantCloseTimer = undefined
@@ -1196,14 +1245,31 @@ async function newMemoryFromRevisit() {
   await requestNewEntry('memory')
 }
 
-async function searchFromBar() {
+async function searchFromBar(query = '') {
   if (!(await leaveWorkspacePage())) return
   management.value = null
   railOpen.value = false
   homeList.value = true
   browsingFilters.value = true
   kindFilter.value = 'all'
+  searchText.value = query
   await focusSearch()
+}
+
+async function searchAllFromBar(query: string) {
+  await searchFromBar(query)
+}
+
+async function askFromBar(query: string) {
+  await openAssistant(assistantContextTitle.value ? 'current' : 'knowledge', query)
+}
+
+async function openGlobalSearchEntry(entry: EntrySearchResult) {
+  if (!(await leaveWorkspacePage())) return
+  if (view.value !== 'active') await switchView('active')
+  management.value = null
+  railOpen.value = false
+  await selectEntry(entry)
 }
 
 async function openHome(): Promise<void> {
@@ -1249,12 +1315,20 @@ async function refreshLists(): Promise<void> {
 
   const request = ++listRequest
   listLoading.value = true
-  const [activeResult, trashResult, organizationResult, automaticResult, memoryReviewResult] = await Promise.allSettled([
+  const [
+    activeResult,
+    trashResult,
+    organizationResult,
+    automaticResult,
+    memoryReviewResult,
+    sourcesResult,
+  ] = await Promise.allSettled([
     listEntries(false),
     listEntries(true),
     getOrganization(),
     getAutomaticOrganization(0),
     pendingReviews(),
+    listKnowledgeSources(),
   ])
   if (request !== listRequest) {
     return
@@ -1282,6 +1356,13 @@ async function refreshLists(): Promise<void> {
     ? automaticResults.value.filter(record => record.status === 'ready' || record.status === 'failed').length
     : null
   memoryPendingCount.value = memoryReviewResult.status === 'fulfilled' ? memoryReviewResult.value.length : null
+  if (sourcesResult.status === 'fulfilled') {
+    knowledgeSources.value = sourcesResult.value
+    folderWatching.value = sourcesResult.value.some(source => source.enabled)
+    if (activeKnowledgeSource.value && !sourcesResult.value.some(source => source.id === activeKnowledgeSource.value && source.enabled)) {
+      activeKnowledgeSource.value = ''
+    }
+  }
   listError.value = failed ? '条目列表暂时无法更新。' : ''
   listLoading.value = false
   if (showingSearch.value) {
@@ -1335,6 +1416,7 @@ async function prepareDraftRecovery(): Promise<void> {
         recovered.private ||= latest.private
         recovered.privacyFloor = latest.privacy_floor ?? null
         recovered.sourceReferences = latest.source_references ?? []
+        currentMaterial.value = latest.material ?? null
       }
       if (latest?.private && recovered.privacyLevel !== 'local_only') {
         const latestLevel = latest.privacy_level ?? 'local_only'
@@ -1421,6 +1503,8 @@ async function openActiveEntry(id: string): Promise<void> {
   entryLoading.value = true
   draft.value = null
   baseline.value = null
+  currentMaterial.value = null
+  materialTextVisible.value = false
   trashedEntry.value = null
   conflictMessage.value = ''
   editorError.value = ''
@@ -1431,9 +1515,13 @@ async function openActiveEntry(id: string): Promise<void> {
     if (request !== entryRequest || selectedId.value !== id) {
       return
     }
+    currentMaterial.value = entry.material ?? null
+    materialTextVisible.value = !currentMaterial.value
     draft.value = draftFromEntry(entry)
     baseline.value = snapshotDraft(draft.value)
-    editorMode.value = entry.kind === 'memory' ? 'source' : 'rich'
+    editorMode.value = entry.kind === 'memory'
+      ? 'source'
+      : currentMaterial.value ? 'preview' : 'rich'
     editorDocumentKey.value = nextDocumentKey()
   } catch (error) {
     if (request !== entryRequest) {
@@ -1454,6 +1542,8 @@ async function openTrashedEntry(id: string): Promise<void> {
   draft.value = null
   baseline.value = null
   trashedEntry.value = null
+  currentMaterial.value = null
+  materialTextVisible.value = false
   conflictMessage.value = ''
   editorError.value = ''
   editorDocumentKey.value = ''
@@ -1728,6 +1818,7 @@ function focusBodyFromTitle(event: KeyboardEvent): void {
     return
   }
   event.preventDefault()
+  if (isMaterialEntry.value) return
   if (editorMode.value === 'preview') editorMode.value = 'source'
   void nextTick(() => bodyEditor.value?.focus())
 }
@@ -1816,6 +1907,10 @@ function applySavedEntry(
   target.updatedAt = entry.updated_at
   target.deletedAt = entry.deleted_at
   target.sourceReferences = entry.source_references ?? target.sourceReferences
+  if (draft.value === target) {
+    currentMaterial.value = entry.material ?? null
+    if (!currentMaterial.value) materialTextVisible.value = true
+  }
 
   if (adoptContent) {
     const privacyFloor = entry.privacy_floor ?? null
@@ -2429,14 +2524,6 @@ function handleWindowKeydown(event: KeyboardEvent): void {
     return
   }
   switch (event.key.toLowerCase()) {
-    case 'k':
-      if (!event.shiftKey) {
-        event.preventDefault()
-        if (!event.repeat) {
-          void openAssistant(assistantContextTitle.value ? 'current' : 'knowledge')
-        }
-      }
-      break
     case 'f':
       if (!event.shiftKey) {
         event.preventDefault()
@@ -2759,6 +2846,9 @@ function resetLibraryState(): void {
   extensionPage.value = null
   folderWatchOpen.value = false
   folderWatching.value = false
+  knowledgeSources.value = []
+  activeKnowledgeSource.value = ''
+  addMaterialOpen.value = false
   backupScheduleOpen.value = false
   backupPasswordMode.value = null
   summaryTarget.value = null
@@ -3059,15 +3149,16 @@ onBeforeUnmount(() => {
       :active="activePage"
       :counts="{ journal: activeEntries.filter(entry => entry.kind === 'journal').length, knowledge: activeEntries.filter(entry => entry.kind === 'note').length }"
       :quick-items="quickEntryCommands"
-      :more-items="topMoreItems"
       :disabled="preparingRecovery || libraryActionBusy || backupBusy || encryptLibraryBusy || importDialogOpen"
       :search-disabled="!isReady"
       @home="navigate('home')"
       @journal="navigate('journal')"
       @knowledge="navigate('knowledge')"
-      @search="openAssistant(assistantContextTitle ? 'current' : 'knowledge')"
+      @open-search="openGlobalSearchEntry"
+      @search-all="searchAllFromBar"
+      @ask="askFromBar"
       @quick="topQuick"
-      @more="topMore"
+      @settings="navigate('settings')"
     />
     <ManagementPage v-if="management" :key="management" :page="management" :commands="fileCommands"
       :inert="railOpen || libraryActionBusy || backupBusy || encryptLibraryBusy || importDialogOpen" @run="runFileCommand" />
@@ -3092,7 +3183,7 @@ onBeforeUnmount(() => {
 
       <KnowledgeCollections
         v-if="!homeOpen && view === 'active' && activePage === 'knowledge'"
-        :entries="activeEntries"
+        :entries="knowledgeEntries"
         :organization="organization"
         :active-category="categoryFilter"
         :organization-view="organizationView"
@@ -3100,15 +3191,20 @@ onBeforeUnmount(() => {
         :busy="libraryWriteBusy || fileTransferBusy"
         :pending-organization="automaticPendingCount"
         :trash-count="trashedEntries.length"
+        :sources="knowledgeSources"
+        :active-source="activeKnowledgeSource"
         @category="categoryFilter = $event"
         @organization="organizationView = $event"
-        @import="navigate('import')"
+        @add-material="openAddMaterial"
         @new-note="requestNewEntry('note')"
         @organize="openOrganization"
+        @auto-organize="openAutomaticOrganization"
         @trash="switchView('trash')"
         @entities="navigate('entities')"
         @ask="openAssistant('knowledge')"
         @tag="filterKnowledgeByTag"
+        @source="activeKnowledgeSource = $event"
+        @sources="folderWatchOpen = true"
       />
 
       <aside
@@ -3290,11 +3386,20 @@ onBeforeUnmount(() => {
                 :title="entry.title"
                 @click="view === 'active' ? selectEntry(entry) : selectTrashedEntry(entry)"
               >
-                <span class="entry-glyph" :class="entry.kind"><NavIcon :name="entry.kind" /></span>
+                <span class="entry-glyph" :class="entry.kind">
+                  <img
+                    v-if="entry.material?.type === 'image' && entry.material.state !== 'missing'"
+                    :src="materialContentUrl(entry.id)"
+                    alt=""
+                    loading="lazy"
+                  />
+                  <NavIcon v-else :name="entry.kind" />
+                </span>
                 <span class="entry-text">
                   <span class="entry-title">{{ entry.title || '未命名条目' }}</span>
                   <span class="entry-detail">
-                    <span>{{ entry.memory_type ? memoryTypeLabels[entry.memory_type] + '记忆' : entryKindLabels[entry.kind] }}</span>
+                    <span>{{ entry.material ? materialTypeLabels[entry.material.type] : entry.memory_type ? memoryTypeLabels[entry.memory_type] + '记忆' : entryKindLabels[entry.kind] }}</span>
+                    <span v-if="entry.material?.storage === 'linked'">{{ entry.material.state === 'missing' ? '原件失效' : '外部文件' }}</span>
                     <span v-if="searchText && entry.recall_reason && (searchRelated || searchSemantic)" class="entry-recall">{{ entry.recall_reason === 'source' && entry.kind === 'memory' ? '原文命中' : recallReasonLabels[entry.recall_reason] }}</span>
                     <span>{{ entry.event_date || formatLocalDate(entry.created_at) }}</span>
                     <span v-if="entry.private" class="entry-private">
@@ -3320,7 +3425,7 @@ onBeforeUnmount(() => {
 
         <footer class="library-footer">
           <button v-if="view === 'active'" class="command-button" type="button" :disabled="tools[1].disabled" @click="navigate('organize')">
-            <NavIcon name="auto" />整理与批量管理
+            <NavIcon name="auto" />批量整理
           </button>
           <span v-if="showingSearch" class="library-count" role="status">
             <template v-if="!searchBusy && !searchError && isReady">
@@ -3347,6 +3452,7 @@ onBeforeUnmount(() => {
           @relations="openRevisit('relations')"
           @ask="openAssistant('knowledge')"
           @organize="openOrganization"
+          @auto-organize="openAutomaticOrganization"
           @new-journal="requestNewEntry('journal')"
           @new-note="requestNewEntry('note')"
           @retry="refreshLists"
@@ -3482,9 +3588,19 @@ onBeforeUnmount(() => {
                 />
                 <div class="document-toolbar" aria-label="条目命令">
                   <div class="document-modes" role="group" aria-label="正文显示方式">
-                    <button type="button" :aria-pressed="editorMode === 'source'" @click="editorMode = 'source'"><NavIcon name="journal" />编辑</button>
-                    <button v-if="draft.kind !== 'memory'" type="button" :aria-pressed="editorMode === 'rich'" @click="editorMode = 'rich'">富文本</button>
-                    <button type="button" :aria-pressed="editorMode === 'preview'" @click="editorMode = 'preview'">预览</button>
+                    <template v-if="isMaterialEntry">
+                      <button type="button" :aria-pressed="!materialTextVisible" @click="materialTextVisible = false">
+                        <NavIcon name="journal" />原件
+                      </button>
+                      <button v-if="materialText" type="button" :aria-pressed="materialTextVisible" @click="materialTextVisible = true">
+                        提取文本
+                      </button>
+                    </template>
+                    <template v-else>
+                      <button type="button" :aria-pressed="editorMode === 'source'" @click="editorMode = 'source'"><NavIcon name="journal" />编辑</button>
+                      <button v-if="draft.kind !== 'memory'" type="button" :aria-pressed="editorMode === 'rich'" @click="editorMode = 'rich'">富文本</button>
+                      <button type="button" :aria-pressed="editorMode === 'preview'" @click="editorMode = 'preview'">预览</button>
+                    </template>
                   </div>
                   <div class="document-actions">
                     <button
@@ -3592,11 +3708,20 @@ onBeforeUnmount(() => {
                   :disabled="saving || memoryBusy"
                   @open-source="openMemorySource"
                 />
+                <MaterialViewer
+                  v-if="isMaterialEntry && currentMaterial && !materialTextVisible"
+                  :key="`material-${editorDocumentKey}`"
+                  :material="currentMaterial"
+                  :title="draft.title"
+                  :extracted-text="materialText"
+                  @import-material="importMaterialCopy"
+                />
                 <MarkdownEditor
+                  v-else
                   :key="editorDocumentKey"
                   ref="bodyEditor"
                   v-model="draft.body"
-                  :mode="editorMode"
+                  :mode="isMaterialEntry ? 'preview' : editorMode"
                 />
                 <section
                   v-if="activePage === 'knowledge' && currentOrganizationResult?.result"
@@ -3621,7 +3746,7 @@ onBeforeUnmount(() => {
                   <button type="button" @click="autoOrganizationOpen = true">查看并审核整理结果</button>
                 </section>
                 <EntryAttachments
-                  v-if="draft.id && draft.kind !== 'memory'"
+                  v-if="draft.id && draft.kind !== 'memory' && !isMaterialEntry"
                   :key="draft.id"
                   ref="entryAttachments"
                   :entry-id="draft.id"
@@ -3708,9 +3833,16 @@ onBeforeUnmount(() => {
                   <dt>标签</dt><dd>{{ trashedEntry.tags.join('、') }}</dd>
                 </template>
               </dl>
-              <pre class="trash-body">{{ trashedEntry.body }}</pre>
+              <MaterialViewer
+                v-if="trashedEntry.material"
+                :material="trashedEntry.material"
+                :title="trashedEntry.title"
+                :extracted-text="trashedEntry.body"
+                read-only
+              />
+              <pre v-else class="trash-body">{{ trashedEntry.body }}</pre>
               <EntryAttachments
-                v-if="trashedEntry.kind !== 'memory'"
+                v-if="trashedEntry.kind !== 'memory' && !trashedEntry.material"
                 :key="trashedEntry.id"
                 :entry-id="trashedEntry.id"
                 :ready="isReady"
@@ -3726,13 +3858,23 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-else class="pane-message pane-message--empty">
-          <template v-if="kindFilter !== 'all' && !filteredEntries.length && !showingSearch">
+          <template v-if="activePage === 'knowledge' && !filteredEntries.length && !showingSearch">
+            <p>知识库还是空的。先导入文件或关联已有目录，也可以自己写一篇笔记。</p>
+            <button type="button" class="button button--primary" @click="openAddMaterial">添加资料</button>
+            <button type="button" class="button" @click="requestNewEntry('note')">新建笔记</button>
+          </template>
+          <template v-else-if="kindFilter !== 'all' && !filteredEntries.length && !showingSearch">
             <p>这里还没有{{ entryKindLabels[kindFilter] }}</p>
             <button type="button" class="button button--primary" @click="requestNewEntry(kindFilter)">新建{{ entryKindLabels[kindFilter] }}</button>
           </template>
           <template v-else-if="activeEntries.length">
             <p>选择一个条目</p>
             <button v-if="compact" type="button" class="button" @click="toggleNavigation">打开条目列表</button>
+          </template>
+          <template v-else-if="activePage === 'journal'">
+            <p>还没有生活记录。</p>
+            <button type="button" class="button button--primary" @click="requestNewEntry('journal')">写第一篇日记</button>
+            <button type="button" class="button" @click="requestNewEntry('memory')">新建记忆</button>
           </template>
           <template v-else>
             <button type="button" class="button button--primary" @click="requestNewEntry('note')">新建笔记</button>
@@ -3818,6 +3960,7 @@ onBeforeUnmount(() => {
       key="assistant-dock"
       presentation="dock"
       :initial-scope="assistantScope"
+      :initial-question="assistantInitialQuestion"
       :current-content-title="assistantContextTitle"
       :current-content-id="currentEntrySummary?.id || ''"
       :current-content-kind="currentEntrySummary?.kind"
@@ -3841,7 +3984,18 @@ onBeforeUnmount(() => {
     <DesktopExtensions v-if="isReady && extensionPage" :page="extensionPage" :entries="activeEntries"
       @close="extensionPage = null" @imported="refreshLists" />
     <FolderWatch v-if="isReady" :key="libraryPath ?? ''" :open="folderWatchOpen"
-      @close="folderWatchOpen = false" @active="folderWatching = $event" @imported="refreshLists" />
+      @close="folderWatchOpen = false" @changed="refreshLists" />
+    <KnowledgeAddMenu
+      :open="addMaterialOpen"
+      :disabled="!isReady || fileTransferBusy"
+      @close="addMaterialOpen = false"
+      @files="addMaterialAction('files')"
+      @folder="addMaterialAction('folder')"
+      @watch="addMaterialAction('watch')"
+      @web="addMaterialAction('web')"
+      @clipboard="addMaterialAction('clipboard')"
+      @chat="addMaterialAction('chat')"
+    />
     <BackupSchedule v-if="backupScheduleOpen" @close="backupScheduleOpen = false" />
     <BackupPassword v-if="backupPasswordMode" :mode="backupPasswordMode"
       @confirm="confirmBackupPassword" @close="backupPasswordMode = null" />

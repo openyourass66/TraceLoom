@@ -24,6 +24,7 @@ from starlette.responses import JSONResponse
 from attachments import create_attachment_router
 from auto_organizer import AutoOrganizer, create_auto_organizer_router
 from folder_watch import FolderWatch
+from knowledge import KnowledgeSources
 from desktop_extensions import create_extensions_router
 from chat_import import create_chat_import_router
 from open_access import OpenAccess, PUBLIC_PATHS
@@ -150,6 +151,7 @@ def create_app(
     auto_organizer = AutoOrganizer(workspace, model_settings, usage_dir)
     access = OpenAccess(workspace)
     folder_watch = FolderWatch(workspace)
+    knowledge_sources = KnowledgeSources(workspace)
     backup_schedule = BackupSchedule(workspace)
     report_schedule = ReportSchedule(workspace)
 
@@ -159,6 +161,7 @@ def create_app(
             maintain_markdown(workspace),
             auto_organizer.lifespan(app),
             folder_watch.lifespan(),
+            knowledge_sources.lifespan(),
             backup_schedule.lifespan(),
             report_schedule.lifespan(),
         ):
@@ -191,6 +194,7 @@ def create_app(
     app.include_router(create_timeline_router(workspace))
     app.include_router(create_workspace_files_router(workspace))
     app.include_router(folder_watch.router())
+    app.include_router(knowledge_sources.router())
     app.include_router(access.router())
     app.include_router(create_chat_import_router(workspace))
     app.include_router(create_extensions_router(workspace))

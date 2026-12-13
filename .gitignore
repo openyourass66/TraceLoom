@@ -9,6 +9,7 @@
 /.tmp-ui-mock/
 /.tmp-*
 /.codex/
+/data/
 
 # Operating-system and editor files.
 .DS_Store

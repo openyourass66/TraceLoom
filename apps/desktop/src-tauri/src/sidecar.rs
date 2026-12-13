@@ -37,6 +37,12 @@ pub struct Sidecar {
     worker: Mutex<Option<Worker>>,
 }
 
+pub struct MaterialResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
 struct Worker {
     shutdown: mpsc::Sender<()>,
     handle: JoinHandle<()>,
@@ -148,13 +154,18 @@ impl Sidecar {
     }
 
     pub fn list_attachments(&self, id: &str) -> Result<Value, String> {
-        self.session()?.request(Method::GET, &entry_path(id, "/attachments")?, None)
+        self.session()?
+            .request(Method::GET, &entry_path(id, "/attachments")?, None)
     }
 
     pub fn add_attachments(&self, id: &str, paths: Vec<PathBuf>) -> Result<Value, String> {
-        let paths = paths.into_iter().map(validated_path).collect::<Result<Vec<_>, _>>()?;
+        let paths = paths
+            .into_iter()
+            .map(validated_path)
+            .collect::<Result<Vec<_>, _>>()?;
         let path = entry_path(id, "/attachments")?;
-        self.session()?.request_long(Method::POST, &path, Some(&json!({ "paths": paths })))
+        self.session()?
+            .request_long(Method::POST, &path, Some(&json!({ "paths": paths })))
     }
 
     pub fn remove_attachment(&self, id: &str, attachment_id: &str) -> Result<Value, String> {
@@ -162,10 +173,16 @@ impl Sidecar {
         self.session()?.request(Method::DELETE, &path, None)
     }
 
-    pub fn save_attachment(&self, id: &str, attachment_id: &str, path: PathBuf) -> Result<Value, String> {
+    pub fn save_attachment(
+        &self,
+        id: &str,
+        attachment_id: &str,
+        path: PathBuf,
+    ) -> Result<Value, String> {
         let path_text = validated_path(path)?;
         let route = attachment_path(id, attachment_id, "/save")?;
-        self.session()?.request_long(Method::POST, &route, Some(&json!({ "path": path_text })))
+        self.session()?
+            .request_long(Method::POST, &route, Some(&json!({ "path": path_text })))
     }
 
     pub fn trash_entry(&self, id: &str, expected_version: i64) -> Result<Value, String> {
@@ -204,7 +221,8 @@ impl Sidecar {
 
     pub fn import_web(&self, url: String) -> Result<Value, String> {
         let body = json!({ "url": url });
-        self.session()?.request(Method::POST, "/imports/web", Some(&body))
+        self.session()?
+            .request(Method::POST, "/imports/web", Some(&body))
     }
 
     pub fn extension(&self, action: &str, data: &Value) -> Result<Value, String> {
@@ -229,7 +247,11 @@ impl Sidecar {
             "status" => session.request(Method::GET, "/imports/watch", None),
             "start" => {
                 let path = validated_path(path.ok_or("FILE_PATH_INVALID")?)?;
-                session.request_long(Method::POST, "/imports/watch/start", Some(&json!({ "path": path })))
+                session.request_long(
+                    Method::POST,
+                    "/imports/watch/start",
+                    Some(&json!({ "path": path })),
+                )
             }
             "scan" => session.request_long(Method::POST, "/imports/watch/scan", None),
             "stop" => session.request_long(Method::POST, "/imports/watch/stop", None),
@@ -237,9 +259,128 @@ impl Sidecar {
         }
     }
 
+    pub fn knowledge(
+        &self,
+        action: &str,
+        source_id: Option<&str>,
+        data: Option<&Value>,
+    ) -> Result<Value, String> {
+        let session = self.session()?;
+        match action {
+            "sources" => session.request(Method::GET, "/knowledge/sources", None),
+            "start" => {
+                let data = data
+                    .filter(|value| value.is_object())
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                session.request_long(Method::POST, "/knowledge/sources", Some(data))
+            }
+            "scan" | "toggle" => {
+                let id = source_id
+                    .filter(|value| is_entry_id(value))
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                let suffix = if action == "scan" { "scan" } else { "toggle" };
+                let body = if action == "toggle" {
+                    Some(
+                        data.filter(|value| value.is_object())
+                            .ok_or_else(|| VALIDATION_FAILED.to_string())?,
+                    )
+                } else {
+                    None
+                };
+                session.request_long(
+                    Method::POST,
+                    &format!("/knowledge/sources/{id}/{suffix}"),
+                    body,
+                )
+            }
+            "import_material" => {
+                let id = source_id
+                    .filter(|value| is_entry_id(value))
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                session.request_long(
+                    Method::POST,
+                    &format!("/knowledge/materials/{id}/import"),
+                    None,
+                )
+            }
+            _ => Err(VALIDATION_FAILED.to_string()),
+        }
+    }
+
+    pub fn material_content(
+        &self,
+        entry_id: &str,
+        range: Option<&str>,
+        head: bool,
+    ) -> Result<MaterialResponse, String> {
+        if !is_entry_id(entry_id) {
+            return Err(VALIDATION_FAILED.to_string());
+        }
+        if range.is_some_and(|value| {
+            value.len() > 100
+                || !value.starts_with("bytes=")
+                || !value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'b' | b'y' | b't' | b'e' | b's' | b'=' | b'-' | b','))
+        }) {
+            return Err(VALIDATION_FAILED.to_string());
+        }
+        let session = self.session()?;
+        let mut request = session
+            .client
+            .request(
+                if head { Method::HEAD } else { Method::GET },
+                format!(
+                    "http://127.0.0.1:{}/knowledge/materials/{entry_id}/content",
+                    session.port
+                ),
+            )
+            .bearer_auth(&session.token);
+        if let Some(range) = range {
+            request = request.header(reqwest::header::RANGE, range);
+        }
+        let response = request
+            .send()
+            .map_err(|_| REQUEST_FAILED.to_string())?;
+        let status = response.status().as_u16();
+        let mut headers = Vec::new();
+        for name in [
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::CONTENT_LENGTH,
+            reqwest::header::CONTENT_RANGE,
+            reqwest::header::ACCEPT_RANGES,
+            reqwest::header::CONTENT_DISPOSITION,
+            reqwest::header::CACHE_CONTROL,
+            reqwest::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        ] {
+            if let Some(value) = response.headers().get(&name) {
+                if let Ok(value) = value.to_str() {
+                    headers.push((name.as_str().to_string(), value.to_string()));
+                }
+            }
+        }
+        let body = if head {
+            Vec::new()
+        } else {
+            response
+                .bytes()
+                .map_err(|_| REQUEST_FAILED.to_string())?
+                .to_vec()
+        };
+        Ok(MaterialResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+
     pub fn import_folder(&self, path: PathBuf) -> Result<Vec<PathBuf>, String> {
         let path = validated_path(path)?;
-        let value = self.session()?.request_long(Method::POST, "/imports/folder", Some(&json!({ "path": path })))?;
+        let value = self.session()?.request_long(
+            Method::POST,
+            "/imports/folder",
+            Some(&json!({ "path": path })),
+        )?;
         serde_json::from_value(value).map_err(|_| REQUEST_FAILED.to_string())
     }
 
@@ -296,16 +437,30 @@ impl Sidecar {
     }
 
     pub fn organization(&self, data: Option<&Value>) -> Result<Value, String> {
-        let method = if data.is_some() { Method::POST } else { Method::GET };
+        let method = if data.is_some() {
+            Method::POST
+        } else {
+            Method::GET
+        };
         self.session()?.request(method, "/organization", data)
     }
 
-    pub fn cloud_audit(&self, request_id: Option<&str>, offset: Option<u32>) -> Result<Value, String> {
+    pub fn cloud_audit(
+        &self,
+        request_id: Option<&str>,
+        offset: Option<u32>,
+    ) -> Result<Value, String> {
         let path = match (request_id, offset) {
             (None, offset) => format!("/cloud-audit?offset={}", offset.unwrap_or(0)),
-            (Some(id), None) if !id.is_empty() && id.len() <= 80 && id.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
-            }) => format!("/cloud-audit/{id}"),
+            (Some(id), None)
+                if !id.is_empty()
+                    && id.len() <= 80
+                    && id.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+                    }) =>
+            {
+                format!("/cloud-audit/{id}")
+            }
             _ => return Err(VALIDATION_FAILED.to_string()),
         };
         self.session()?.request(Method::GET, &path, None)
@@ -356,17 +511,46 @@ impl Sidecar {
         self.session()?.request_long(method, route, data)
     }
 
-    pub fn automatic_organization(&self, action: &str, data: Option<&Value>) -> Result<Value, String> {
+    pub fn automatic_organization(
+        &self,
+        action: &str,
+        data: Option<&Value>,
+    ) -> Result<Value, String> {
         let (method, path, body) = match action {
             "list" => {
-                let offset = data.and_then(|value| value.get("offset")).and_then(Value::as_u64).unwrap_or(0);
-                (Method::GET, format!("/automatic-organization?offset={offset}"), None)
+                let offset = data
+                    .and_then(|value| value.get("offset"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                (
+                    Method::GET,
+                    format!("/automatic-organization?offset={offset}"),
+                    None,
+                )
             }
-            "enable" if data.is_some() => (Method::POST, "/automatic-organization/enable".to_string(), data),
-            "disable" if data.is_none() => (Method::POST, "/automatic-organization/disable".to_string(), None),
-            "result" if data.is_some() => (Method::POST, "/automatic-organization/result".to_string(), data),
-            "reports" if data.is_some() => (Method::POST, "/automatic-organization/reports".to_string(), data),
-            "report-schedule" if data.is_none() => (Method::GET, "/report-schedule".to_string(), None),
+            "enable" if data.is_some() => (
+                Method::POST,
+                "/automatic-organization/enable".to_string(),
+                data,
+            ),
+            "disable" if data.is_none() => (
+                Method::POST,
+                "/automatic-organization/disable".to_string(),
+                None,
+            ),
+            "result" if data.is_some() => (
+                Method::POST,
+                "/automatic-organization/result".to_string(),
+                data,
+            ),
+            "reports" if data.is_some() => (
+                Method::POST,
+                "/automatic-organization/reports".to_string(),
+                data,
+            ),
+            "report-schedule" if data.is_none() => {
+                (Method::GET, "/report-schedule".to_string(), None)
+            }
             _ => return Err(VALIDATION_FAILED.to_string()),
         };
         self.session()?.request(method, &path, body)
@@ -482,9 +666,11 @@ fn entry_path(id: &str, suffix: &str) -> Result<String, String> {
 }
 
 fn attachment_path(id: &str, attachment_id: &str, suffix: &str) -> Result<String, String> {
-    let is_original = attachment_id.strip_prefix("original-").is_some_and(|value| {
-        value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-    });
+    let is_original = attachment_id
+        .strip_prefix("original-")
+        .is_some_and(|value| {
+            value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        });
     if !is_entry_id(attachment_id) && !is_original {
         return Err(VALIDATION_FAILED.to_string());
     }
@@ -513,13 +699,13 @@ fn memory_target<'a>(
             if id.is_some() {
                 return Err(VALIDATION_FAILED.to_string());
             }
-            Ok((Method::POST, "/memories".to_string(), Some(memory_body(data)?)))
+            Ok((
+                Method::POST,
+                "/memories".to_string(),
+                Some(memory_body(data)?),
+            ))
         }
-        "update" => Ok((
-            Method::PUT,
-            memory_path(id, "")?,
-            Some(memory_body(data)?),
-        )),
+        "update" => Ok((Method::PUT, memory_path(id, "")?, Some(memory_body(data)?))),
         "merge" => Ok((
             Method::POST,
             memory_path(id, "/merge")?,
@@ -582,7 +768,9 @@ fn relationship_target<'a>(
         .ok_or_else(|| VALIDATION_FAILED.to_string())?;
     let path = match action {
         "entity-list" | "entity-create" | "entity-update" | "entity-archive" | "entity-restore"
-        | "list" | "create" | "update" | "remove" | "suggest" | "decide" => format!("/relationships/{action}"),
+        | "list" | "create" | "update" | "remove" | "suggest" | "decide" => {
+            format!("/relationships/{action}")
+        }
         _ => return Err(VALIDATION_FAILED.to_string()),
     };
     Ok((Method::POST, path, data))
@@ -843,8 +1031,7 @@ mod tests {
             ("lock", "/lock"),
             ("forget", "/forget"),
         ] {
-            let (method, path, body) =
-                memory_target(action, Some(MEMORY_ID), Some(&data)).unwrap();
+            let (method, path, body) = memory_target(action, Some(MEMORY_ID), Some(&data)).unwrap();
             assert_eq!(
                 method.as_str(),
                 if action == "update" { "PUT" } else { "POST" }
@@ -853,8 +1040,7 @@ mod tests {
             assert_eq!(body, Some(&data));
         }
 
-        let (method, path, body) =
-            memory_target("history", Some(MEMORY_ID), None).unwrap();
+        let (method, path, body) = memory_target("history", Some(MEMORY_ID), None).unwrap();
         assert_eq!(method.as_str(), "GET");
         assert_eq!(path, format!("/memories/{MEMORY_ID}/history"));
         assert!(body.is_none());

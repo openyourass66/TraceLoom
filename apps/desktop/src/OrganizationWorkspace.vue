@@ -77,7 +77,7 @@ onMounted(() => showPage(dialog.value))
     >
       <header class="dialog__header organization-header">
         <div class="organization-heading">
-          <h2 id="organization-title">整理与批量管理</h2>
+          <h2 id="organization-title">批量整理</h2>
           <p class="organization-subtitle">搜索并勾选资料，统一调整分类、收藏或归档状态。</p>
         </div>
         <button type="button" class="button" :disabled="busy" @click="dialog?.close()">关闭</button>

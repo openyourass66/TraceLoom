@@ -96,6 +96,8 @@ BUSINESS_TABLES = frozenset(
         "chat_turns",
         "chat_note_sources",
         "chat_note_source_snapshots",
+        "knowledge_sources",
+        "linked_materials",
     }
 )
 
@@ -751,6 +753,11 @@ def _validate_restored_database(
     data_version: int,
 ) -> tuple[int, int]:
     reference_schema = _reference_schema(data_version)
+    if data_version < 19:
+        reference_schema = {
+            row for row in reference_schema
+            if row[2] not in {"knowledge_sources", "linked_materials"}
+        }
     if data_version < 18:
         reference_schema = {row for row in reference_schema if row[2] != "chat_note_source_snapshots"}
     if data_version < 17:

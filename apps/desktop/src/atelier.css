@@ -1,6 +1,6 @@
 /* Desktop shell and in-place workspace pages share the same three boundaries. */
 :root {
-  --rail: clamp(154px, 13vw, 190px);
+  --navigation-rail-width: clamp(154px, 13vw, 190px);
   --topbar: 50px;
   --foot: 36px;
   --gutter: clamp(18px, 2.65vw, 42px);
@@ -22,8 +22,8 @@
   --line: #dce5f2;
 }
 :root[data-mode=light][data-palette=red] { --surface: #fffaf3; --ink: #993e2b; }
-:root:has(.rail-folded) { --rail: 58px; }
-.app-shell { grid-template-columns: var(--rail) minmax(0, 1fr); grid-template-rows: var(--topbar) minmax(0, 1fr) var(--foot); }
+:root:has(.rail-folded) { --navigation-rail-width: 58px; }
+.app-shell { grid-template-columns: var(--navigation-rail-width) minmax(0, 1fr); grid-template-rows: var(--topbar) minmax(0, 1fr) var(--foot); }
 .main-navigation { grid-area: 1 / 1 / 3 / 2; }
 .commandbar { grid-area: 1 / 2; gap: 8px; padding-inline: var(--gutter); min-width: 0; background: var(--surface); }
 .workspace, .management { grid-area: 2 / 2; min-width: 0; }
@@ -75,7 +75,7 @@
 .document-sheet .document-meta { margin-top: 0; font-size: 12px; border: none; }
 .document-sheet :is(.cm-scroller,.ProseMirror,.markdown-preview) { font: 16px/1.95 var(--serif); }
 dialog.workspace-page[open].confirmation-dialog {
-  position: fixed; inset: var(--topbar) 0 var(--foot) var(--rail);
+  position: fixed; inset: var(--topbar) 0 var(--foot) var(--navigation-rail-width);
   margin: 0; width: auto; max-width: none; height: auto; max-height: none;
   display: flex; flex-direction: column; min-height: 0; overflow: auto; z-index: 3;
   border: none; border-radius: 0; box-shadow: none; padding: 14px var(--gutter) 20px;
@@ -108,7 +108,7 @@ dialog.workspace-page .review-scope:has(.year-view) .review-nav { min-height: 13
   .scene-name { display: none; }
 }
 @media (max-width: 700px) {
-  :root, :root:has(.rail-folded) { --rail: 0px; --foot: 30px; --topbar: 44px; --gutter: 14px; }
+  :root, :root:has(.rail-folded) { --navigation-rail-width: 0px; --foot: 30px; --topbar: 44px; --gutter: 14px; }
   .main-navigation { display: none; }
   .rail-visible .main-navigation { display: flex; position: fixed; inset: var(--topbar) auto 0 0; width: 184px; flex-direction: column; z-index: 12; }
   .rail-scrim { position: fixed; inset: var(--topbar) 0 0; background: rgb(13 30 56 / 25%); border: 0; z-index: 11; }

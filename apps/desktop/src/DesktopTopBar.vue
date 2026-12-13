@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import AppearanceMenu from './AppearanceMenu.vue'
+import GlobalSearch from './GlobalSearch.vue'
 import NavIcon from './NavIcon.vue'
+import WindowControls from './WindowControls.vue'
 import WorkspaceMenu from './WorkspaceMenu.vue'
+import type { EntrySearchResult } from './workspace'
 
 interface MenuItem {
   id: string
@@ -20,7 +23,6 @@ defineProps<{
   active: 'home' | 'journal' | 'knowledge' | string
   counts: NavCount
   quickItems: ReadonlyArray<MenuItem>
-  moreItems: ReadonlyArray<MenuItem>
   disabled?: boolean
   searchDisabled?: boolean
 }>()
@@ -29,14 +31,16 @@ const emit = defineEmits<{
   home: []
   journal: []
   knowledge: []
-  search: []
+  openSearch: [entry: EntrySearchResult]
+  searchAll: [query: string]
+  ask: [query: string]
   quick: [id: string]
-  more: [id: string]
+  settings: []
 }>()
 </script>
 
 <template>
-  <header class="desktop-topbar" aria-label="知迹主导航">
+  <header class="desktop-topbar" aria-label="知迹主导航" data-tauri-drag-region>
     <button
       type="button"
       class="brand-entry"
@@ -74,18 +78,13 @@ const emit = defineEmits<{
       </button>
     </nav>
 
-    <button
-      type="button"
-      class="assistant-command"
+    <GlobalSearch
+      :ready="!searchDisabled"
       :disabled="disabled || searchDisabled"
-      aria-keyshortcuts="Control+K"
-      aria-haspopup="dialog"
-      @click="emit('search')"
-    >
-      <NavIcon name="search" />
-      <span>搜索日记和资料，或直接问知迹</span>
-      <kbd>Ctrl K</kbd>
-    </button>
+      @open="emit('openSearch', $event)"
+      @search="emit('searchAll', $event)"
+      @ask="emit('ask', $event)"
+    />
 
     <div class="desktop-topbar__actions">
       <AppearanceMenu />
@@ -95,12 +94,17 @@ const emit = defineEmits<{
         :items="quickItems"
         @select="emit('quick', $event)"
       />
-      <WorkspaceMenu
-        class="more-tools"
-        label="更多工具"
-        :items="moreItems"
-        @select="emit('more', $event)"
-      />
+      <button
+        type="button"
+        class="settings-entry"
+        aria-label="设置"
+        title="设置"
+        :disabled="disabled"
+        @click="emit('settings')"
+      >
+        <NavIcon name="settings" />
+      </button>
     </div>
+    <WindowControls />
   </header>
 </template>
