@@ -2,6 +2,7 @@
 :root {
   --topbar: 64px;
   --foot: 28px;
+  --navigation-rail-width: 0px;
   --bg: #f3f1eb;
   --rail: #eeece5;
   --panel: #f8f6f0;
