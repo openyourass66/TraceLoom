@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   getAutomaticOrganization,
+  materialContentUrl,
   pendingReviews,
   type EntrySummary,
   type PendingReview,
@@ -62,6 +63,15 @@ const pendingHeadline = computed(() => {
   return first.private ? '有一条私密记忆候选' : first.title
 })
 const recentKnowledge = computed(() => props.entries.filter(entry => entry.kind === 'note').slice(0, 4))
+const materialLabels = {
+  image: '图片', pdf: 'PDF', audio: '音频', video: '视频',
+  word: 'Word 文档', spreadsheet: 'Excel 表格', text: '文本文档', file: '文件',
+} as const
+
+function libraryLabel(entry: EntrySummary): string {
+  if (entry.material) return materialLabels[entry.material.type]
+  return entry.category || '笔记'
+}
 const recentJournals = computed(() => props.entries.filter(entry => entry.kind === 'journal').slice(0, 4))
 
 function shortDate(value: string): string {
@@ -144,7 +154,7 @@ onBeforeUnmount(() => {
               <NavIcon name="pen" />新建笔记
             </button>
             <button type="button" class="home-action" :disabled="!canImport" @click="emit('import')">
-              <NavIcon name="import" />导入资料
+              <NavIcon name="import" />添加资料
             </button>
           </div>
         </div>
@@ -208,17 +218,26 @@ onBeforeUnmount(() => {
           <ul v-if="recentKnowledge.length" class="home-source-list">
             <li v-for="entry in recentKnowledge" :key="entry.id">
               <button type="button" @click="emit('openEntry', entry)">
-                <span class="home-source-list__icon"><NavIcon name="note" /></span>
+                <span class="home-source-list__icon">
+                  <img
+                    v-if="entry.material?.type === 'image' && entry.material.state !== 'missing'"
+                    :src="materialContentUrl(entry.id)"
+                    alt=""
+                    loading="lazy"
+                  />
+                  <NavIcon v-else name="note" />
+                </span>
                 <span class="home-source-list__copy">
-                  <strong>{{ entry.title || '未命名笔记' }}</strong>
-                  <small>{{ entry.category || '收集箱' }} · {{ entry.tags.slice(0, 3).map(tag => `#${tag}`).join(' ') || shortDate(entry.updated_at) }}</small>
+                  <strong>{{ entry.title || '未命名资料' }}</strong>
+                  <small>{{ libraryLabel(entry) }} · {{ entry.category || '收集箱' }} · {{ entry.tags.slice(0, 3).map(tag => `#${tag}`).join(' ') || shortDate(entry.updated_at) }}</small>
                 </span>
                 <NavIcon name="chevron-right" />
               </button>
             </li>
           </ul>
           <div v-else class="home-empty home-empty--compact">
-            <p>知识库还是空的。新建笔记或导入一份资料。</p>
+            <p>知识库还是空的。添加一份资料，或自己写一篇笔记。</p>
+            <button type="button" class="home-action" :disabled="!canImport" @click="emit('import')">添加资料</button>
             <button type="button" class="home-action" @click="emit('newNote')">新建笔记</button>
           </div>
         </section>

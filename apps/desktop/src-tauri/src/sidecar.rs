@@ -37,6 +37,12 @@ pub struct Sidecar {
     worker: Mutex<Option<Worker>>,
 }
 
+pub struct MaterialResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
 struct Worker {
     shutdown: mpsc::Sender<()>,
     handle: JoinHandle<()>,
@@ -251,6 +257,121 @@ impl Sidecar {
             "stop" => session.request_long(Method::POST, "/imports/watch/stop", None),
             _ => Err(VALIDATION_FAILED.to_string()),
         }
+    }
+
+    pub fn knowledge(
+        &self,
+        action: &str,
+        source_id: Option<&str>,
+        data: Option<&Value>,
+    ) -> Result<Value, String> {
+        let session = self.session()?;
+        match action {
+            "sources" => session.request(Method::GET, "/knowledge/sources", None),
+            "start" => {
+                let data = data
+                    .filter(|value| value.is_object())
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                session.request_long(Method::POST, "/knowledge/sources", Some(data))
+            }
+            "scan" | "toggle" => {
+                let id = source_id
+                    .filter(|value| is_entry_id(value))
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                let suffix = if action == "scan" { "scan" } else { "toggle" };
+                let body = if action == "toggle" {
+                    Some(
+                        data.filter(|value| value.is_object())
+                            .ok_or_else(|| VALIDATION_FAILED.to_string())?,
+                    )
+                } else {
+                    None
+                };
+                session.request_long(
+                    Method::POST,
+                    &format!("/knowledge/sources/{id}/{suffix}"),
+                    body,
+                )
+            }
+            "import_material" => {
+                let id = source_id
+                    .filter(|value| is_entry_id(value))
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                session.request_long(
+                    Method::POST,
+                    &format!("/knowledge/materials/{id}/import"),
+                    None,
+                )
+            }
+            _ => Err(VALIDATION_FAILED.to_string()),
+        }
+    }
+
+    pub fn material_content(
+        &self,
+        entry_id: &str,
+        range: Option<&str>,
+        head: bool,
+    ) -> Result<MaterialResponse, String> {
+        if !is_entry_id(entry_id) {
+            return Err(VALIDATION_FAILED.to_string());
+        }
+        if range.is_some_and(|value| {
+            value.len() > 100
+                || !value.starts_with("bytes=")
+                || !value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'b' | b'y' | b't' | b'e' | b's' | b'=' | b'-' | b','))
+        }) {
+            return Err(VALIDATION_FAILED.to_string());
+        }
+        let session = self.session()?;
+        let mut request = session
+            .client
+            .request(
+                if head { Method::HEAD } else { Method::GET },
+                format!(
+                    "http://127.0.0.1:{}/knowledge/materials/{entry_id}/content",
+                    session.port
+                ),
+            )
+            .bearer_auth(&session.token);
+        if let Some(range) = range {
+            request = request.header(reqwest::header::RANGE, range);
+        }
+        let response = request
+            .send()
+            .map_err(|_| REQUEST_FAILED.to_string())?;
+        let status = response.status().as_u16();
+        let mut headers = Vec::new();
+        for name in [
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::CONTENT_LENGTH,
+            reqwest::header::CONTENT_RANGE,
+            reqwest::header::ACCEPT_RANGES,
+            reqwest::header::CONTENT_DISPOSITION,
+            reqwest::header::CACHE_CONTROL,
+            reqwest::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        ] {
+            if let Some(value) = response.headers().get(&name) {
+                if let Ok(value) = value.to_str() {
+                    headers.push((name.as_str().to_string(), value.to_string()));
+                }
+            }
+        }
+        let body = if head {
+            Vec::new()
+        } else {
+            response
+                .bytes()
+                .map_err(|_| REQUEST_FAILED.to_string())?
+                .to_vec()
+        };
+        Ok(MaterialResponse {
+            status,
+            headers,
+            body,
+        })
     }
 
     pub fn import_folder(&self, path: PathBuf) -> Result<Vec<PathBuf>, String> {

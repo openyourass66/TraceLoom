@@ -373,6 +373,45 @@ async fn workspace_folder_watch(app: AppHandle, action: String) -> Result<Option
     .await
 }
 
+#[tauri::command(rename_all = "snake_case")]
+async fn workspace_knowledge_source(
+    app: AppHandle,
+    action: String,
+    source_id: Option<String>,
+    data: Option<Value>,
+) -> Result<Value, String> {
+    run_blocking(move || {
+        let library = app.state::<Library>();
+        let location = library.current_path().ok_or("REQUEST_FAILED")?;
+        let mut data = data.unwrap_or_else(|| json!({}));
+        if action == "start" {
+            if !data.is_object() {
+                return Err("VALIDATION_FAILED".to_string());
+            }
+            let window = app.get_webview_window("main").ok_or("REQUEST_FAILED")?;
+            let Some(folder) = app
+                .dialog()
+                .file()
+                .set_parent(&window)
+                .set_title("选择要关联的资料目录")
+                .blocking_pick_folder()
+            else {
+                return Err("CANCELLED".to_string());
+            };
+            let path = folder.into_path().map_err(|_| "FILE_PATH_INVALID")?;
+            if !path.is_absolute() {
+                return Err("FILE_PATH_INVALID".to_string());
+            }
+            data["path"] = json!(path);
+        }
+        library
+            .with_sidecar_at(Some(&location), |sidecar| {
+                sidecar.knowledge(&action, source_id.as_deref(), Some(&data))
+            })
+    })
+    .await
+}
+
 #[tauri::command]
 async fn workspace_import_web(app: AppHandle, url: String) -> Result<Value, String> {
     run_blocking(move || {
@@ -684,9 +723,66 @@ async fn workspace_open_library(app: AppHandle, restored: bool) -> Result<Option
     .await
 }
 
+fn material_protocol_response(
+    app: AppHandle,
+    entry_id: &str,
+    range: Option<&str>,
+    head: bool,
+) -> tauri::http::Response<Vec<u8>> {
+    let content = app
+        .state::<Library>()
+        .with_sidecar(|sidecar| sidecar.material_content(entry_id, range, head));
+    match content {
+        Ok(content) => {
+            let mut response = tauri::http::Response::builder().status(
+                tauri::http::StatusCode::from_u16(content.status)
+                    .unwrap_or(tauri::http::StatusCode::INTERNAL_SERVER_ERROR),
+            );
+            for (name, value) in content.headers {
+                if let (Ok(name), Ok(value)) = (
+                    tauri::http::HeaderName::from_bytes(name.as_bytes()),
+                    tauri::http::HeaderValue::from_str(&value),
+                ) {
+                    response = response.header(name, value);
+                }
+            }
+            response
+                .body(content.body)
+                .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+        }
+        Err(_) => tauri::http::Response::builder()
+            .status(tauri::http::StatusCode::NOT_FOUND)
+            .header(tauri::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(b"MATERIAL_UNAVAILABLE".to_vec())
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new())),
+    }
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .register_asynchronous_uri_scheme_protocol("material", |context, request, responder| {
+            let app = context.app_handle().clone();
+            let path = request.uri().path().to_string();
+            let range = request
+                .headers()
+                .get(tauri::http::header::RANGE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let head = request.method() == tauri::http::Method::HEAD;
+            std::thread::spawn(move || {
+                let entry_id = path.strip_prefix("/content/").unwrap_or("");
+                let response = if entry_id.is_empty() {
+                    tauri::http::Response::builder()
+                        .status(tauri::http::StatusCode::NOT_FOUND)
+                        .body(Vec::new())
+                        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+                } else {
+                    material_protocol_response(app, entry_id, range.as_deref(), head)
+                };
+                responder.respond(response);
+            });
+        })
         .setup(|app| {
             let sidecar = app
                 .path()
@@ -735,6 +831,7 @@ fn main() {
             workspace_import,
             workspace_extension,
             workspace_folder_watch,
+            workspace_knowledge_source,
             workspace_import_web,
             workspace_export,
             workspace_backup,

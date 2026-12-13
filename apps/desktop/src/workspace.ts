@@ -244,6 +244,7 @@ export interface MemorySnapshot extends Omit<EntryWriteData, 'kind'> {
 
 export interface EntrySummary {
   memory_type?: MemoryType | null
+  material?: MaterialDetails
   id: string
   kind: EntryKind
   title: string
@@ -255,6 +256,74 @@ export interface EntrySummary {
   updated_at: string
   deleted_at: string | null
   version: number
+}
+
+export type MaterialType =
+  | 'image'
+  | 'pdf'
+  | 'audio'
+  | 'video'
+  | 'word'
+  | 'spreadsheet'
+  | 'text'
+  | 'file'
+
+export interface MaterialDetails {
+  entry_id: string
+  storage: 'managed' | 'linked'
+  type: MaterialType
+  name: string
+  media_type: string
+  byte_size: number
+  source_id: string | null
+  source_name: string | null
+  state: 'available' | 'missing' | 'detached'
+}
+
+export interface KnowledgeSource {
+  id: string
+  kind: 'folder'
+  name: string
+  path: string
+  recursive: boolean
+  index_text: boolean
+  enabled: boolean
+  item_count: number
+  created_at: string
+  updated_at: string
+  last_scan_at: string | null
+  last_error: string | null
+}
+
+export function materialContentUrl(id: string): string {
+  return `http://material.localhost/content/${encodeURIComponent(id)}`
+}
+
+export function listKnowledgeSources(): Promise<KnowledgeSource[]> {
+  return invoke('workspace_knowledge_source', { action: 'sources' })
+}
+
+export function startKnowledgeSource(data: {
+  recursive: boolean
+  index_text: boolean
+}): Promise<KnowledgeSource> {
+  return invoke('workspace_knowledge_source', { action: 'start', data })
+}
+
+export function scanKnowledgeSource(id: string): Promise<KnowledgeSource> {
+  return invoke('workspace_knowledge_source', { action: 'scan', source_id: id })
+}
+
+export function toggleKnowledgeSource(id: string, enabled: boolean): Promise<KnowledgeSource> {
+  return invoke('workspace_knowledge_source', {
+    action: 'toggle',
+    source_id: id,
+    data: { enabled },
+  })
+}
+
+export function importLinkedMaterial(id: string): Promise<MaterialDetails> {
+  return invoke('workspace_knowledge_source', { action: 'import_material', source_id: id })
 }
 
 export type EntrySourceStatus = 'current' | 'changed' | 'unavailable' | 'forgotten' | 'legacy'

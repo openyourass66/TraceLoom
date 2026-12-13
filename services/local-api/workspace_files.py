@@ -571,6 +571,25 @@ def _write_export_archive(
                 {"memory": export_memory_details(connection, entry["id"])}
                 if entry["kind"] == "memory" else {}
             )
+            linked = connection.execute(
+                "SELECT m.relative_path, m.absolute_path, m.state, m.fingerprint, "
+                "s.name AS source_name, s.root_path "
+                "FROM linked_materials m JOIN knowledge_sources s ON s.id = m.source_id "
+                "WHERE m.entry_id = ?",
+                (entry["id"],),
+            ).fetchone()
+            linked_material = (
+                {
+                    "storage": "linked",
+                    "source_name": linked["source_name"],
+                    "root_path": linked["root_path"],
+                    "relative_path": linked["relative_path"],
+                    "absolute_path": linked["absolute_path"],
+                    "state": linked["state"],
+                    "fingerprint": linked["fingerprint"],
+                }
+                if linked is not None else {}
+            )
             manifest_entries.append(
                 {
                     "id": canonical_id,
@@ -590,6 +609,7 @@ def _write_export_archive(
                     **organization["entries"].get(entry["id"], {}),
                     **({"attachments": attachments} if attachments else {}),
                     **memory,
+                    **({"linked_material": linked_material} if linked_material else {}),
                 }
             )
 

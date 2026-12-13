@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import NavIcon from './NavIcon.vue'
-import type { EntrySummary, Organization, OrganizationView } from './workspace'
+import type { EntrySummary, KnowledgeSource, Organization, OrganizationView } from './workspace'
 
 const props = defineProps<{
   entries: EntrySummary[]
@@ -12,12 +12,14 @@ const props = defineProps<{
   busy: boolean
   pendingOrganization: number | null
   trashCount: number
+  sources: KnowledgeSource[]
+  activeSource: string
 }>()
 
 const emit = defineEmits<{
   category: [value: string]
   organization: [value: OrganizationView]
-  import: []
+  addMaterial: []
   newNote: []
   organize: []
   autoOrganize: []
@@ -25,6 +27,8 @@ const emit = defineEmits<{
   entities: []
   ask: []
   tag: [value: string]
+  source: [value: string]
+  sources: []
 }>()
 
 const categorySearch = ref('')
@@ -65,8 +69,8 @@ const tags = computed(() => {
         <p class="kicker">Library</p>
         <h1>知识库</h1>
       </div>
-      <button type="button" class="mini-icon-button" aria-label="导入资料" :disabled="!ready || busy" @click="emit('import')">
-        <NavIcon name="import" />
+      <button type="button" class="collection-add-button" :disabled="!ready || busy" @click="emit('addMaterial')">
+        <NavIcon name="import" />添加资料
       </button>
     </header>
 
@@ -79,7 +83,7 @@ const tags = computed(() => {
       <button
         type="button"
         :aria-pressed="organizationView === 'active' && !activeCategory"
-        @click="emit('organization', 'active'); emit('category', '')"
+        @click="emit('organization', 'active'); emit('category', ''); emit('source', '')"
       >
         <NavIcon name="note" />
         <span>全部资料</span>
@@ -88,7 +92,7 @@ const tags = computed(() => {
       <button
         type="button"
         :aria-pressed="activeCategory === '收集箱'"
-        @click="emit('organization', 'active'); emit('category', '收集箱')"
+        @click="emit('organization', 'active'); emit('category', '收集箱'); emit('source', '')"
       >
         <NavIcon name="inbox" />
         <span>收集箱</span>
@@ -102,12 +106,12 @@ const tags = computed(() => {
         <span>待整理</span>
         <small>{{ pendingOrganization ?? '—' }}</small>
       </button>
-      <button type="button" :aria-pressed="organizationView === 'favorite'" @click="emit('organization', 'favorite'); emit('category', '')">
+      <button type="button" :aria-pressed="organizationView === 'favorite'" @click="emit('organization', 'favorite'); emit('category', ''); emit('source', '')">
         <NavIcon name="star" />
         <span>收藏</span>
         <small>{{ activeEntries.filter(entry => stateFor(entry)?.favorite).length }}</small>
       </button>
-      <button type="button" :aria-pressed="organizationView === 'archived'" @click="emit('organization', 'archived'); emit('category', '')">
+      <button type="button" :aria-pressed="organizationView === 'archived'" @click="emit('organization', 'archived'); emit('category', ''); emit('source', '')">
         <NavIcon name="archive" />
         <span>归档</span>
         <small>{{ props.entries.filter(entry => stateFor(entry)?.archived).length }}</small>
@@ -126,7 +130,7 @@ const tags = computed(() => {
         :key="category.name"
         type="button"
         :aria-pressed="activeCategory === category.name"
-        @click="emit('organization', 'active'); emit('category', category.name)"
+        @click="emit('organization', 'active'); emit('category', category.name); emit('source', '')"
       >
         <NavIcon name="folder" />
         <span>{{ category.name }}</span>
@@ -142,6 +146,31 @@ const tags = computed(() => {
           # {{ tag }}
         </button>
       </div>
+    </section>
+
+    <section class="collection-block collection-sources">
+      <header>
+        <h2>资料源</h2>
+        <button type="button" aria-label="管理关联目录" :disabled="!ready || busy" @click="emit('sources')">
+          <NavIcon name="settings" />
+        </button>
+      </header>
+      <button
+        v-for="source in sources"
+        :key="source.id"
+        type="button"
+        :aria-pressed="activeSource === source.id"
+        @click="emit('source', activeSource === source.id ? '' : source.id)"
+      >
+        <NavIcon name="folder" />
+        <span>{{ source.name }}</span>
+        <small>{{ source.item_count }}</small>
+      </button>
+      <button v-if="!sources.length" type="button" @click="emit('sources')">
+        <NavIcon name="folder" />
+        <span>关联已有目录</span>
+        <small>0</small>
+      </button>
     </section>
 
     <div class="collection-vignette">
