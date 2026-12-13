@@ -9,7 +9,7 @@ shared dollar budget and only then dispatches the selected sources.
 The provider response is treated as untrusted text: it must be one literal JSON
 object with no duplicate keys, no extra fields and only source ids that were
 actually sent.  Answers are returned to the caller and never stored in the
-business database.
+business database unless the caller explicitly saves one as a private note.
 """
 
 from __future__ import annotations
@@ -17,13 +17,22 @@ from __future__ import annotations
 import json
 import threading
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictStr,
+    ValidationError,
+    field_validator,
+)
 
 from cloud_workflow import (
     SUMMARY_CLOUD_ENDPOINT,
@@ -31,10 +40,20 @@ from cloud_workflow import (
     open_cloud_ledger,
     run_cloud_request,
 )
-from entries import VISIBLE_ENTRY, Workspace, read_connection
+from entries import (
+    TITLE_MAX_LENGTH,
+    VISIBLE_ENTRY,
+    EntryCreate,
+    Workspace,
+    insert_entry,
+    read_connection,
+    write_transaction,
+)
+from memory_candidates import _forgotten_overlap
 from model_settings import ModelSettings, select_profile
 from privacy import entry_privacy
 from question_search import find_question_sources
+from redaction import redact_source, redact_text
 from relationships import UUID_PATTERN
 from summary_deepseek import (
     DEEPSEEK_MODEL,
@@ -53,6 +72,8 @@ QUESTION_KEYWORDS_MAX_LENGTH = 128
 QUESTION_SOURCE_LIMIT = 8
 QUESTION_PREVIEW_CACHE_LIMIT = 128
 QUESTION_PREVIEW_TTL_SECONDS = 300.0
+QUESTION_SAVE_CACHE_LIMIT = 64
+QUESTION_SAVE_TTL_SECONDS = 1_800.0
 
 PUBLIC_SOURCE_KEYS = (
     "recorded_at",
@@ -75,6 +96,7 @@ class _QuestionPreview:
     fingerprint: str
     created_at: float
     profile_id: str | None
+    redact: bool
 
 
 class _QuestionPreviewCache:
@@ -106,12 +128,57 @@ class _QuestionPreviewCache:
             return self._items.pop(preview_id, None)
 
 
+@dataclass(frozen=True)
+class _QuestionSave:
+    save_id: str
+    question: str
+    paragraphs: tuple[dict[str, Any], ...]
+    sources: tuple[dict[str, Any], ...]
+    created_at: float
+
+
+class _QuestionSaveCache:
+    """Bounded, expiring snapshots of answered questions not yet saved."""
+
+    def __init__(self) -> None:
+        self._items: dict[str, _QuestionSave] = {}
+        self._lock = threading.Lock()
+
+    def _purge(self, now: float) -> None:
+        expired = [
+            save_id
+            for save_id, saved in self._items.items()
+            if now - saved.created_at > QUESTION_SAVE_TTL_SECONDS
+        ]
+        for save_id in expired:
+            self._items.pop(save_id, None)
+
+    def add(self, saved: _QuestionSave) -> None:
+        with self._lock:
+            self._purge(saved.created_at)
+            if len(self._items) >= QUESTION_SAVE_CACHE_LIMIT:
+                del self._items[next(iter(self._items))]
+            self._items[saved.save_id] = saved
+
+    def get(self, save_id: str) -> _QuestionSave | None:
+        with self._lock:
+            self._purge(time.monotonic())
+            return self._items.get(save_id)
+
+    def discard(self, save_id: str) -> None:
+        with self._lock:
+            self._items.pop(save_id, None)
+
+
 class QuestionPreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     question: StrictStr
     keywords: StrictStr = ""
+    kind: Literal["journal", "note"] | None = None
+    entry_id: StrictStr | None = Field(default=None, max_length=36)
     include_private: StrictBool = False
+    redact: StrictBool = True
     profile_id: StrictStr | None = Field(default=None, max_length=36)
 
     @field_validator("question")
@@ -128,6 +195,13 @@ class QuestionPreviewRequest(BaseModel):
     def _validate_keywords(cls, value: str) -> str:
         if len(value) > QUESTION_KEYWORDS_MAX_LENGTH:
             raise ValueError("keywords are too long")
+        return value
+
+    @field_validator("entry_id")
+    @classmethod
+    def _validate_entry_id(cls, value: str | None) -> str | None:
+        if value is not None and UUID_PATTERN.fullmatch(value) is None:
+            raise ValueError("must be a canonical UUID")
         return value
 
 
@@ -148,6 +222,19 @@ class QuestionGenerateRequest(QuestionTicketRequest):
     source_ids: list[StrictStr]
 
 
+class QuestionSaveNoteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    save_id: StrictStr
+
+    @field_validator("save_id")
+    @classmethod
+    def _validate_save_id(cls, value: str) -> str:
+        if UUID_PATTERN.fullmatch(value) is None:
+            raise ValueError("must be a canonical UUID")
+        return value
+
+
 class _InvalidAnswer(Exception):
     """Internal signal for a response that is not the accepted literal shape."""
 
@@ -160,6 +247,17 @@ def _public_source(item: Any) -> dict[str, Any]:
     """Return fields available to the local citation display."""
 
     return {key: item[key] for key in PUBLIC_SOURCE_KEYS}
+
+
+def _outgoing_source(source: dict[str, Any], enabled: bool) -> dict[str, str]:
+    """Return the exact source fields transmitted after optional redaction."""
+
+    redacted = redact_source(source, enabled)
+    return {
+        "id": str(redacted["id"]),
+        "title": str(redacted["title"]),
+        "excerpt": str(redacted["excerpt"]),
+    }
 
 
 def _load_profile(load_cloud: Any) -> DeepSeekProfile:
@@ -296,6 +394,20 @@ def _parse_answer(
     return {"insufficient": False, "paragraphs": cleaned}
 
 
+def _question_note_title(question: str) -> str:
+    text = " ".join(unicodedata.normalize("NFC", question).strip().split())
+    text = text[: TITLE_MAX_LENGTH - 3]
+    return f"问答：{text or '问答记录'}"
+
+
+def _question_note_body(saved: _QuestionSave) -> str:
+    return "\n\n".join(
+        str(paragraph.get("text", "")).strip()
+        for paragraph in saved.paragraphs
+        if isinstance(paragraph, dict)
+    ).strip()
+
+
 def create_questions_router(
     workspace: Workspace,
     usage_dir: Path | None = None,
@@ -311,6 +423,7 @@ def create_questions_router(
     ledger_dir = Path(usage_dir) if usage_dir is not None else workspace.data_dir
     cloud_store: SummaryUsageStore = open_cloud_ledger(ledger_dir)
     previews = _QuestionPreviewCache()
+    saves = _QuestionSaveCache()
 
     def preview_usage() -> dict[str, Any] | None:
         try:
@@ -321,7 +434,12 @@ def create_questions_router(
     @router.post("/questions/preview")
     def question_preview(payload: QuestionPreviewRequest) -> dict[str, Any]:
         found = find_question_sources(
-            workspace, payload.question, keywords=payload.keywords, include_private=payload.include_private,
+            workspace,
+            payload.question,
+            keywords=payload.keywords,
+            include_private=payload.include_private,
+            kind=payload.kind,
+            entry_id=payload.entry_id,
         )
         sources = [_public_source(item) for item in found]
         usage_snapshot = preview_usage()
@@ -336,14 +454,17 @@ def create_questions_router(
                 fingerprint=profile.fingerprint,
                 created_at=time.monotonic(),
                 profile_id=payload.profile_id,
+                redact=payload.redact,
             )
             previews.add(preview)
             preview_id = preview.preview_id
 
         return {
             "preview_id": preview_id,
-            "question": payload.question,
-            "sources": sources,
+            "question": redact_text(payload.question, payload.redact),
+            "sources": [
+                redact_source(source, payload.redact) for source in sources
+            ],
             "provider": profile.provider if profile else SUMMARY_CLOUD_PROVIDER,
             "model": profile.model if profile else DEEPSEEK_MODEL,
             "endpoint": profile.url if profile else SUMMARY_CLOUD_ENDPOINT,
@@ -371,13 +492,9 @@ def create_questions_router(
         ) -> DeepSeekResult:
             return generate_cloud(
                 profile,
-                preview.question,
+                redact_text(preview.question, preview.redact),
                 [
-                    {
-                        "id": source["id"],
-                        "title": source["title"],
-                        "excerpt": source["excerpt"],
-                    }
+                    _outgoing_source(source, preview.redact)
                     for source in selected
                 ],
                 send_guard=send_guard,
@@ -394,11 +511,60 @@ def create_questions_router(
             _check_sources(workspace, selected)
 
         answer = _parse_answer(getattr(result, "text", None), selected)
+        save_id: str | None = None
+        if not answer["insufficient"]:
+            save_id = str(uuid.uuid4())
+            saves.add(_QuestionSave(
+                save_id=save_id,
+                question=preview.question,
+                paragraphs=tuple(
+                    dict(paragraph) for paragraph in answer["paragraphs"]
+                ),
+                sources=tuple(dict(source) for source in selected),
+                created_at=time.monotonic(),
+            ))
         return {
             **answer,
+            "save_id": save_id,
             "sources": list(selected),
             "usage": usage_snapshot,
         }
+
+    @router.post("/questions/save-note")
+    def question_save_note(payload: QuestionSaveNoteRequest) -> dict[str, Any]:
+        # Keep the one-shot token until the database (including vault publication)
+        # commits. The workspace RLock serializes competing saves of the same reply.
+        with workspace.lock:
+            saved = saves.get(payload.save_id)
+            if saved is None:
+                _fail(410, "QUESTION_SAVE_EXPIRED")
+            with write_transaction(workspace) as connection:
+                for source in saved.sources:
+                    _check_source(connection, source)
+                    if _forgotten_overlap(
+                        connection,
+                        str(source["entry_id"]),
+                        int(source["version"]),
+                        int(source["start"]),
+                        int(source["end"]),
+                    ):
+                        _fail(409, "QUESTION_SOURCE_CHANGED")
+                body = _question_note_body(saved)
+                if not body:
+                    _fail(409, "QUESTION_INVALID_RESPONSE")
+                try:
+                    entry = EntryCreate(
+                        kind="note",
+                        title=_question_note_title(saved.question),
+                        body=body,
+                        private=True,
+                        privacy_level="private",
+                    )
+                except ValidationError:
+                    _fail(409, "QUESTION_INVALID_RESPONSE")
+                created = insert_entry(connection, entry, source_snapshots=saved.sources)
+            saves.discard(payload.save_id)
+            return created
 
     @router.post("/questions/cancel")
     def question_cancel(payload: QuestionTicketRequest) -> dict[str, bool]:

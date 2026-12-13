@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import type {
+  Entry,
   QuestionParagraph,
   QuestionSource,
   SummaryUsage,
@@ -59,8 +60,13 @@ export interface ChatPreviewRequest {
   id?: string
   question: string
   keywords?: string
+  kind?: 'journal' | 'note'
+  entry_id?: string
+  web_ids?: string[]
   profile_id?: string
   history: boolean
+  /** Optional opt-out; the backend redacts outbound text by default. */
+  redact?: boolean
 }
 
 function invokeChat<T>(data: Record<string, unknown>): Promise<T> {
@@ -85,8 +91,12 @@ export function chatPreview(request: ChatPreviewRequest): Promise<ChatPreview> {
     mode: request.mode,
     ...(request.id === undefined ? {} : { id: request.id }),
     question: request.question,
+    ...(request.kind === undefined ? {} : { kind: request.kind }),
+    ...(request.entry_id === undefined ? {} : { entry_id: request.entry_id }),
+    ...(request.web_ids?.length ? { web_ids: request.web_ids } : {}),
     ...(request.keywords === undefined ? {} : { keywords: request.keywords }),
     ...(request.profile_id === undefined ? {} : { profile_id: request.profile_id }),
+    ...(request.redact === undefined ? {} : { redact: request.redact }),
     history: request.history,
   })
 }
@@ -110,4 +120,12 @@ export function chatGenerate(
 
 export function chatProgress(previewId: string): Promise<{ text: string }> {
   return invokeChat({ op: 'progress', preview_id: previewId })
+}
+
+/**
+ * Save one stored turn as a private note. The backend rebuilds title and body
+ * from the authoritative thread and inherits all source links itself.
+ */
+export function chatSaveNote(id: string, index: number): Promise<Entry> {
+  return invokeChat({ op: 'save_note', id, index })
 }

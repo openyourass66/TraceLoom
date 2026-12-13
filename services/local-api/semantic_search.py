@@ -23,6 +23,7 @@ EMBED_BATCH_SIZE = 8
 MAX_NEW_VECTORS = 64
 TOP_RESULTS = 50
 DOCUMENT_BODY_CHARS = 4096
+SIMILARITY_LIMIT = 50
 
 
 class SemanticUnavailable(Exception):
@@ -99,6 +100,27 @@ class SemanticIndex:
             ]
             scores.sort(key=lambda item: (-item[1], item[0]))
             return scores[:limit], done, total
+
+    def similarities(self, anchor: str, candidates: Sequence[str]) -> list[float]:
+        """Return cosine similarities between one text and a bounded batch.
+
+        The method shares the same instance lock and lazily loaded model as
+        :meth:`rank`.  It deliberately compares the raw short texts rather than
+        using the retrieval prefix, and raises :class:`SemanticUnavailable` when
+        the local model or runtime cannot be used.  No network access is made.
+        """
+
+        if len(candidates) > SIMILARITY_LIMIT:
+            raise ValueError("too many similarity candidates")
+        if not candidates:
+            return []
+        with self._lock:
+            vectors = self._embed([anchor, *candidates])
+            base = vectors[0]
+            return [
+                float(self._numpy.dot(base, vector))
+                for vector in vectors[1:]
+            ]
 
     def _cached_version(self, entry_id: str) -> int | None:
         cached = self._vectors.get(entry_id)

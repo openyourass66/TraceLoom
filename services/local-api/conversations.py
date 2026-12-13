@@ -20,30 +20,52 @@ from __future__ import annotations
 import json
 import threading
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from typing import Any, Literal, NoReturn
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from cloud_workflow import (
     SUMMARY_CLOUD_ENDPOINT,
     SUMMARY_CLOUD_PROVIDER,
     run_cloud_request,
 )
-from entries import Workspace, read_connection, utc_now, write_transaction
+from entries import (
+    TITLE_MAX_LENGTH,
+    EntryCreate,
+    Workspace,
+    insert_entry,
+    read_connection,
+    utc_now,
+    write_transaction,
+)
 from memory_candidates import _forgotten_overlap
 from model_settings import ModelSettings, select_profile
+from online_search import OnlineSearch
 from question_search import find_question_sources
 from questions import (
     _check_source,
     _load_profile,
+    _outgoing_source,
     _parse_answer,
     _public_source,
     _select_sources,
     _try_load_profile,
 )
+from redaction import redact_source, redact_text
 from relationships import UUID_PATTERN
 from summary_deepseek import (
     DEEPSEEK_MODEL,
@@ -73,6 +95,9 @@ class _ChatPreview:
     fingerprint: str
     created_at: float
     profile_id: str | None
+    redact: bool
+    web_prompt: str = ''
+    web_labels: str = ''
 
 
 class _ChatPreviewCache:
@@ -136,7 +161,10 @@ _OP_FIELDS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "read": (frozenset({"id"}), frozenset({"id"})),
     "delete": (frozenset({"id"}), frozenset({"id"})),
     "preview": (
-        frozenset({"mode", "id", "question", "keywords", "profile_id", "history"}),
+        frozenset({
+            "mode", "id", "question", "keywords", "kind", "entry_id",
+            "profile_id", "history", "redact", "web_ids",
+        }),
         frozenset({"mode", "question", "history"}),
     ),
     "cancel": (frozenset({"preview_id"}), frozenset({"preview_id"})),
@@ -145,6 +173,7 @@ _OP_FIELDS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
         frozenset({"preview_id", "source_ids", "stream"}),
     ),
     "progress": (frozenset({"preview_id"}), frozenset({"preview_id"})),
+    "save_note": (frozenset({"id", "index"}), frozenset({"id", "index"})),
 }
 
 
@@ -153,13 +182,20 @@ class ChatRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    op: Literal["list", "read", "delete", "preview", "cancel", "generate", "progress"]
+    op: Literal[
+        "list", "read", "delete", "preview", "cancel", "generate", "progress", "save_note",
+    ]
     id: StrictStr | None = Field(default=None, max_length=36)
+    index: StrictInt | None = Field(default=None, ge=0)
     mode: Literal["plain", "library"] | None = None
     question: StrictStr | None = None
     keywords: StrictStr | None = None
+    kind: Literal["journal", "note"] | None = None
+    entry_id: StrictStr | None = Field(default=None, max_length=36)
+    web_ids: list[StrictStr] = Field(default_factory=list, max_length=3)
     profile_id: StrictStr | None = Field(default=None, max_length=36)
     history: StrictBool | None = None
+    redact: StrictBool = True
     preview_id: StrictStr | None = Field(default=None, max_length=36)
     source_ids: list[StrictStr] | None = None
     stream: StrictBool | None = None
@@ -191,9 +227,11 @@ class ChatRequest(BaseModel):
             raise ValueError("preview_id is required")
         if self.op == "generate" and (self.source_ids is None or self.stream is None):
             raise ValueError("source_ids and stream are required")
+        if self.op == "save_note" and (self.id is None or self.index is None):
+            raise ValueError("id and index are required")
         return self
 
-    @field_validator("id", "preview_id")
+    @field_validator("id", "preview_id", "entry_id")
     @classmethod
     def _validate_uuid(cls, value: str | None) -> str | None:
         if value is not None and UUID_PATTERN.fullmatch(value) is None:
@@ -342,6 +380,63 @@ def _blocked_in_connection(connection: Any, turns: list[dict[str, Any]]) -> bool
     return False
 
 
+def _note_title(question: str) -> str:
+    """Mirror the desktop note title derived from the stored question."""
+
+    text = " ".join(unicodedata.normalize("NFC", question).strip().split())
+    text = text[: TITLE_MAX_LENGTH - 3]
+    return f"对话：{text or '问答记录'}"
+
+
+def _note_body(turn: dict[str, Any]) -> str:
+    """Mirror the desktop answer body derived from the stored turn."""
+
+    paragraphs = [
+        str(paragraph.get("text", "")).strip()
+        for paragraph in turn["paragraphs"]
+        if isinstance(paragraph, dict)
+    ]
+    text = "\n\n".join(paragraph for paragraph in paragraphs if paragraph)
+    return (text or str(turn["answer"])).strip()
+
+
+def _save_chat_note(workspace: Workspace, thread_id: str, index: int) -> dict[str, Any]:
+    """Create one private note from an authoritative stored chat turn.
+
+    The whole operation runs in one write transaction: the thread is reloaded,
+    every source used by this and earlier turns is revalidated, the note and its
+    inherited source links are inserted, and the search projection is synced.
+    """
+
+    with write_transaction(workspace) as connection:
+        turns = _load_turns(connection, thread_id)
+        if not turns:
+            _fail(404, "CHAT_THREAD_NOT_FOUND")
+        if index >= len(turns):
+            _fail(404, "CHAT_TURN_NOT_FOUND")
+        if _blocked_in_connection(connection, turns):
+            _fail(409, "CHAT_THREAD_BLOCKED")
+
+        body = _note_body(turns[index])
+        if not body:
+            _fail(422, "CHAT_NOTE_EMPTY")
+        try:
+            payload = EntryCreate(
+                kind="note",
+                title=_note_title(turns[index]["question"]),
+                body=body,
+                private=True,
+                privacy_level="private",
+            )
+        except ValidationError:
+            _fail(409, "CHAT_THREAD_INVALID")
+
+        source_snapshots = tuple(
+            source for turn in turns[:index + 1] for source in turn["sources"]
+        )
+        return insert_entry(connection, payload, source_snapshots=source_snapshots)
+
+
 def _context(turns: list[dict[str, Any]], history: bool) -> tuple[dict[str, str], ...]:
     """Return the exact recent context, newest turns first until the cap."""
 
@@ -406,10 +501,15 @@ def _check_thread_current(connection: Any, preview: _ChatPreview) -> None:
         _fail(409, "CHAT_MODE_MISMATCH")
 
 
-def _wire_sources(sources: list[dict[str, Any]]) -> list[dict[str, str]]:
+def _redact_context(
+    context: tuple[dict[str, str], ...] | list[dict[str, str]], enabled: bool,
+) -> list[dict[str, str]]:
     return [
-        {"id": str(source["id"]), "title": str(source["title"]), "excerpt": str(source["excerpt"])}
-        for source in sources
+        {
+            "question": redact_text(item["question"], enabled),
+            "answer": redact_text(item["answer"], enabled),
+        }
+        for item in context
     ]
 
 
@@ -426,6 +526,8 @@ def install_chat(
 
     generate_cloud = reply if reply is not None else chat_reply
     previews = _ChatPreviewCache()
+    online = OnlineSearch()
+    router.post("/questions/web")(online.lookup)
 
     def usage_snapshot() -> dict[str, Any] | None:
         try:
@@ -470,6 +572,7 @@ def install_chat(
         question = payload.question
         assert question is not None
         keywords = payload.keywords or ""
+        web_prompt, web_labels = online.resolve(payload.web_ids)
 
         turns: list[dict[str, Any]] = []
         expected_version: tuple[int, int] | None = None
@@ -494,7 +597,12 @@ def install_chat(
             sources: list[dict[str, Any]] = []
         else:
             found = find_question_sources(
-                workspace, question, keywords=keywords, include_private=False,
+                workspace,
+                question,
+                keywords=keywords,
+                include_private=False,
+                kind=payload.kind,
+                entry_id=payload.entry_id,
             )
             with read_connection(workspace) as connection:
                 sources = [
@@ -511,6 +619,7 @@ def install_chat(
             lambda: select_profile(model_settings, "question", payload.profile_id, load_cloud)
         )
         configured = profile is not None
+        redact = payload.redact
         preview_id: str | None = None
         if profile is not None and usage is not None and (mode == "plain" or bool(sources)):
             ticket = _ChatPreview(
@@ -525,21 +634,24 @@ def install_chat(
                 fingerprint=profile.fingerprint,
                 created_at=time.monotonic(),
                 profile_id=payload.profile_id,
+                redact=redact, web_prompt=web_prompt, web_labels=web_labels,
             )
             previews.add(ticket)
             preview_id = ticket.preview_id
 
         return {
             "preview_id": preview_id,
-            "question": question,
+            "question": redact_text(question + web_prompt, redact),
             "model": profile.model if profile is not None else DEEPSEEK_MODEL,
             "provider": profile.provider if profile is not None else SUMMARY_CLOUD_PROVIDER,
             "endpoint": profile.url if profile is not None else SUMMARY_CLOUD_ENDPOINT,
             "estimated_points": profile.reservation if profile is not None else RESERVATION_MICROUSD,
             "usage": usage,
             "configured": configured,
-            "sources": sources,
-            "context": [dict(item) for item in context],
+            "sources": [
+                redact_source(source, redact) for source in sources
+            ],
+            "context": _redact_context(context, redact),
         }
 
     def generate(payload: ChatRequest) -> dict[str, Any]:
@@ -608,9 +720,12 @@ def install_chat(
                     kwargs["on_delta"] = delta
                 return generate_cloud(
                     profile,
-                    ticket.question,
-                    [dict(item) for item in ticket.context],
-                    _wire_sources(selected),
+                    redact_text(ticket.question + ticket.web_prompt, ticket.redact),
+                    _redact_context(ticket.context, ticket.redact),
+                    [
+                        _outgoing_source(source, ticket.redact)
+                        for source in selected
+                    ],
                     **kwargs,
                 )
 
@@ -671,7 +786,7 @@ def install_chat(
                         ticket.thread_id,
                         seq,
                         ticket.mode,
-                        ticket.question,
+                        ticket.question + ticket.web_labels,
                         answer,
                         model,
                         utc_now(),
@@ -702,6 +817,9 @@ def install_chat(
             return {"ok": True}
         if payload.op == "generate":
             return generate(payload)
+        if payload.op == "save_note":
+            assert payload.id is not None and payload.index is not None
+            return _save_chat_note(workspace, payload.id, payload.index)
         assert payload.preview_id is not None
         text = previews.progress(payload.preview_id)
         if text is None:

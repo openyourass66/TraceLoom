@@ -17,12 +17,18 @@ import stat
 import tempfile
 import zipfile
 import zlib
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from cryptography.exceptions import InvalidTag
+
+from backup_crypto import decrypt_archive, publish_encrypted
+from vault import Vault
+from vault_files import encrypt_original
 
 from entries import (
     DATA_VERSION,
@@ -46,12 +52,14 @@ from workspace_files import (
     _hash_file,
     _original_relative_path,
     _write_original,
+    _vault_key,
 )
 
 BACKUP_FORMAT = "zhiji-backup"
 BACKUP_FORMAT_VERSION = 1
 MANIFEST_NAME = "manifest.json"
 RESTORE_DIRECTORY_PREFIX = "知迹恢复-"
+ENCRYPTED_DIRECTORY_PREFIX = "zhiji-encrypted-"
 
 ORIGINAL_ARCHIVE_PATTERN = re.compile(r"originals/([0-9a-f]{2})/([0-9a-f]{64})")
 MAX_MANIFEST_BYTES = 64 * 1024 * 1024
@@ -86,6 +94,8 @@ BUSINESS_TABLES = frozenset(
         "automatic_results",
         "markdown_pending",
         "chat_turns",
+        "chat_note_sources",
+        "chat_note_source_snapshots",
     }
 )
 
@@ -111,6 +121,7 @@ class CreateBackupRequest(BaseModel):
 
     path: str = Field(min_length=1)
     include_private: bool = False
+    password: SecretStr | None = None
 
     @field_validator("path")
     @classmethod
@@ -127,6 +138,7 @@ class RestoreBackupRequest(BaseModel):
 
     path: str = Field(min_length=1)
     parent: str = Field(min_length=1)
+    password: SecretStr | None = None
 
     @field_validator("path", "parent")
     @classmethod
@@ -135,6 +147,21 @@ class RestoreBackupRequest(BaseModel):
             raise ValueError("path must not be empty")
         if len(value) > MAX_PATH_LENGTH:
             raise ValueError("path is too long")
+        return value
+
+
+class EncryptLibraryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    parent: str = Field(min_length=1)
+
+    @field_validator("parent")
+    @classmethod
+    def _clean_path(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("parent must not be empty")
+        if len(value) > MAX_PATH_LENGTH:
+            raise ValueError("parent is too long")
         return value
 
 
@@ -165,6 +192,10 @@ def _backup_original_unavailable() -> NoReturn:
 
 def _backup_failed() -> NoReturn:
     raise HTTPException(status_code=500, detail="BACKUP_FAILED")
+
+
+def _library_already_encrypted() -> NoReturn:
+    raise HTTPException(status_code=409, detail="LIBRARY_ALREADY_ENCRYPTED")
 
 
 def _restore_invalid() -> NoReturn:
@@ -204,12 +235,21 @@ def _is_junction(path: Path) -> bool:
         return False
 
 
-def _validate_create_path(workspace: Workspace, raw_path: str) -> Path:
+def _password(value: SecretStr | None, minimum: int) -> str | None:
+    if value is None:
+        return None
+    text = value.get_secret_value()
+    if not minimum <= len(text) <= 256:
+        raise HTTPException(400, "BACKUP_PASSWORD_INVALID")
+    return text
+
+
+def _validate_create_path(workspace: Workspace, raw_path: str, *, encrypted: bool = False) -> Path:
     if not raw_path.strip() or len(raw_path) > MAX_PATH_LENGTH:
         _invalid_backup_path()
     try:
         candidate = Path(raw_path)
-        if not candidate.is_absolute() or candidate.suffix.lower() != ".zip":
+        if not candidate.is_absolute() or candidate.suffix.lower() != (".zjb" if encrypted else ".zip"):
             _invalid_backup_path()
         parent = candidate.parent.resolve(strict=True)
         if not parent.is_dir():
@@ -235,24 +275,12 @@ def _validate_create_path(workspace: Workspace, raw_path: str) -> Path:
     return target
 
 
-def _validate_restore_paths(
-    workspace: Workspace, raw_path: str, raw_parent: str
-) -> tuple[Path, Path]:
-    if (
-        not raw_path.strip()
-        or not raw_parent.strip()
-        or len(raw_path) > MAX_PATH_LENGTH
-        or len(raw_parent) > MAX_PATH_LENGTH
-    ):
+def _resolve_outside_parent(workspace: Workspace, raw_parent: str) -> Path:
+    """Resolve an existing parent directory outside the active library."""
+
+    if not raw_parent.strip() or len(raw_parent) > MAX_PATH_LENGTH:
         _restore_invalid()
     try:
-        candidate = Path(raw_path)
-        if not candidate.is_absolute() or candidate.suffix.lower() != ".zip":
-            _restore_invalid()
-        archive_path = candidate.resolve(strict=True)
-        if not archive_path.is_file():
-            _restore_invalid()
-
         parent_candidate = Path(raw_parent)
         if not parent_candidate.is_absolute():
             _restore_invalid()
@@ -266,6 +294,27 @@ def _validate_restore_paths(
 
     if _is_within(parent, _resolved_data_dir(workspace)):
         _restore_invalid()
+    return parent
+
+
+def _validate_restore_paths(
+    workspace: Workspace, raw_path: str, raw_parent: str, *, encrypted: bool = False
+) -> tuple[Path, Path]:
+    if not raw_path.strip() or len(raw_path) > MAX_PATH_LENGTH:
+        _restore_invalid()
+    try:
+        candidate = Path(raw_path)
+        if not candidate.is_absolute() or candidate.suffix.lower() != (".zjb" if encrypted else ".zip"):
+            _restore_invalid()
+        archive_path = candidate.resolve(strict=True)
+        if not archive_path.is_file():
+            _restore_invalid()
+    except HTTPException:
+        raise
+    except (OSError, ValueError):
+        _restore_invalid()
+
+    parent = _resolve_outside_parent(workspace, raw_parent)
     return archive_path, parent
 
 
@@ -286,15 +335,21 @@ def _has_private_content(workspace: Workspace) -> bool:
 
 
 def _snapshot_database(
-    workspace: Workspace, snapshot_path: Path
-) -> tuple[int, list[tuple[str, int, str]]]:
-    """Take a consistent snapshot and read its originals inventory."""
+    workspace: Workspace, snapshot_path: Path | str, *, serialize: bool = False
+) -> tuple[int, list[tuple[str, int, str]], bytes | None]:
+    """Take a consistent snapshot and read its originals inventory.
+
+    An in-memory snapshot (``":memory:"``) may also be serialized so it can be
+    handed to ``Vault.create`` without writing a plaintext database file.
+    """
 
     source = workspace.connect()
     target: sqlite3.Connection | None = None
     try:
         target = sqlite3.connect(snapshot_path, isolation_level=None)
         target.row_factory = sqlite3.Row
+        if serialize:
+            target.execute("PRAGMA temp_store = MEMORY")
         source.backup(target)
         version_row = target.execute("PRAGMA user_version").fetchone()
         if version_row is None or int(version_row[0]) != DATA_VERSION:
@@ -314,7 +369,8 @@ def _snapshot_database(
             (str(row["sha256"]), int(row["byte_size"]), str(row["relative_path"]))
             for row in rows
         ]
-        return entries, originals
+        image = target.serialize() if serialize else None
+        return entries, originals, image
     finally:
         if target is not None:
             target.close()
@@ -334,6 +390,8 @@ def _verify_original_source(
     relative_path: str,
     sha256: str,
     byte_size: int,
+    *,
+    encrypted: bool = False,
 ) -> None:
     if (
         SHA256_PATTERN.fullmatch(sha256) is None
@@ -348,6 +406,10 @@ def _verify_original_source(
         _backup_original_unavailable()
     if actual != expected or not actual.is_file():
         _backup_original_unavailable()
+    if encrypted:
+        # Ciphertext is larger than the plaintext size recorded in the DB.
+        # The decrypting writer verifies the tag, length and hash.
+        return
     try:
         if actual.stat().st_size != byte_size:
             _backup_original_unavailable()
@@ -363,6 +425,7 @@ def _create_backup_archive(
 ) -> int:
     if len(originals) + 1 > MAX_RESTORE_FILES:
         _backup_failed()
+    key = _vault_key(workspace)
     try:
         database_size = snapshot_path.stat().st_size
         database_sha = _hash_file(snapshot_path)
@@ -392,15 +455,16 @@ def _create_backup_archive(
                     _backup_original_unavailable()
                 source_path = workspace.originals_dir / sha256[:2] / sha256
                 _verify_original_source(
-                    workspace, source_path, relative_path, sha256, byte_size
+                    workspace,
+                    source_path,
+                    relative_path,
+                    sha256,
+                    byte_size,
+                    encrypted=key is not None,
                 )
                 try:
-                    _write_original(
-                        archive, source_path, archive_path, sha256, byte_size
-                    )
-                except _ExportFailure:
-                    _backup_original_unavailable()
-                except OSError:
+                    _write_original(archive, source_path, archive_path, sha256, byte_size, key=key)
+                except (OSError, _ExportFailure):
                     _backup_original_unavailable()
                 files.append(
                     {
@@ -687,6 +751,10 @@ def _validate_restored_database(
     data_version: int,
 ) -> tuple[int, int]:
     reference_schema = _reference_schema(data_version)
+    if data_version < 18:
+        reference_schema = {row for row in reference_schema if row[2] != "chat_note_source_snapshots"}
+    if data_version < 17:
+        reference_schema = {row for row in reference_schema if row[2] != "chat_note_sources"}
     if data_version < 16:
         reference_schema = {row for row in reference_schema if row[2] != "chat_turns"}
     if data_version < 15:
@@ -839,9 +907,11 @@ def _rebuild_restored_index(staging: Path, database_path: Path, data_version: in
             probe.close()
 
 
-def _publish_restored_directory(staging: Path, parent: Path) -> Path:
+def _publish_directory(staging: Path, parent: Path, *, encrypted: bool = False) -> Path:
+    prefix = ENCRYPTED_DIRECTORY_PREFIX if encrypted else RESTORE_DIRECTORY_PREFIX
+    fail = _backup_failed if encrypted else _restore_failed
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    base = f"{RESTORE_DIRECTORY_PREFIX}{stamp}"
+    base = f"{prefix}{stamp}"
     for index in range(1, 1000):
         name = base if index == 1 else f"{base}-{index}"
         target = parent / name
@@ -853,11 +923,13 @@ def _publish_restored_directory(staging: Path, parent: Path) -> Path:
         except FileExistsError:
             continue
         except OSError:
-            _restore_failed()
-    _restore_failed()
+            fail()
+    fail()
 
 
-def write_full_backup(workspace: Workspace, output_path: Path, *, include_private: bool) -> dict[str, Any]:
+def write_full_backup(
+    workspace: Workspace, output_path: Path, *, include_private: bool, password: str | None = None
+) -> dict[str, Any]:
     try:
         with workspace.lock:
             try:
@@ -870,7 +942,7 @@ def write_full_backup(workspace: Workspace, output_path: Path, *, include_privat
             try:
                 staging = tempfile.TemporaryDirectory(
                     prefix=".zhiji-backup-",
-                    dir=str(output_path.parent),
+                    dir=None if password is not None else str(output_path.parent),
                 )
             except OSError:
                 _backup_failed()
@@ -879,7 +951,7 @@ def write_full_backup(workspace: Workspace, output_path: Path, *, include_privat
                 snapshot_path = temporary_path / DATABASE_FILENAME
                 archive_path = temporary_path / "backup.zip"
                 try:
-                    entries, originals = _snapshot_database(
+                    entries, originals, _image = _snapshot_database(
                         workspace, snapshot_path
                     )
                 except (OSError, sqlite3.Error, TypeError, ValueError):
@@ -888,7 +960,13 @@ def write_full_backup(workspace: Workspace, output_path: Path, *, include_privat
                     workspace, snapshot_path, originals, archive_path
                 )
                 try:
-                    _flush_verify_and_publish(archive_path, output_path)
+                    if password is None:
+                        _flush_verify_and_publish(archive_path, output_path)
+                    else:
+                        with zipfile.ZipFile(archive_path) as archive:
+                            if archive.testzip() is not None:
+                                _backup_failed()
+                        publish_encrypted(archive_path, output_path, password)
                 except _ExportFailure:
                     _backup_failed()
                 except OSError:
@@ -901,6 +979,7 @@ def write_full_backup(workspace: Workspace, output_path: Path, *, include_privat
         TypeError,
         ValueError,
         zipfile.BadZipFile,
+        InvalidTag,
     ):
         _backup_failed()
     return {
@@ -910,29 +989,118 @@ def write_full_backup(workspace: Workspace, output_path: Path, *, include_privat
     }
 
 
+def write_encrypted_library(workspace: Workspace, parent: Path) -> dict[str, Any]:
+    """Publish a standalone encrypted copy of the active library.
+
+    The SQLite snapshot stays in memory and every original is streamed
+    directly into a ciphertext file, so no plaintext staging file is created.  The
+    source library is never modified or replaced.
+    """
+
+    if workspace.vault is not None:
+        _library_already_encrypted()
+
+    staging_path: Path | None = None
+    published_path: Path | None = None
+    try:
+        with workspace.lock:
+            try:
+                entries, originals, image = _snapshot_database(
+                    workspace, ":memory:", serialize=True
+                )
+            except (OSError, sqlite3.Error, TypeError, ValueError):
+                _backup_failed()
+            if image is None:
+                _backup_failed()
+            try:
+                staging_path = Path(
+                    tempfile.mkdtemp(
+                        prefix=".zhiji-encrypted-", dir=str(parent)
+                    )
+                )
+            except OSError:
+                _backup_failed()
+            key = Vault.create(staging_path, image).key
+            del image
+            for sha256, byte_size, relative_path in originals:
+                source_path = workspace.originals_dir / sha256[:2] / sha256
+                _verify_original_source(
+                    workspace,
+                    source_path,
+                    relative_path,
+                    sha256,
+                    byte_size,
+                )
+                target_path = staging_path / relative_path
+                try:
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                    encrypt_original(
+                        key, source_path, target_path, sha256, byte_size
+                    )
+                except OSError:
+                    _backup_original_unavailable()
+        try:
+            open_workspace(staging_path)
+        except WorkspaceError:
+            _backup_failed()
+        published_path = _publish_directory(staging_path, parent, encrypted=True)
+    except HTTPException:
+        raise
+    except (OSError, sqlite3.Error, TypeError, ValueError, WorkspaceError):
+        _backup_failed()
+    finally:
+        if staging_path is not None and published_path is None:
+            shutil.rmtree(staging_path, ignore_errors=True)
+    return {
+        "path": str(parent / published_path.name),
+        "entries": entries,
+        "originals": len(originals),
+    }
+
+
 def create_workspace_backup_router(workspace: Workspace) -> APIRouter:
     router = APIRouter()
 
     @router.post("/backups/create")
     def create_backup(payload: CreateBackupRequest) -> dict[str, Any]:
-        output_path = _validate_create_path(workspace, payload.path)
-        result = write_full_backup(workspace, output_path, include_private=payload.include_private)
+        password = _password(payload.password, 10)
+        output_path = _validate_create_path(workspace, payload.path, encrypted=password is not None)
+        result = write_full_backup(
+            workspace, output_path, include_private=payload.include_private, password=password
+        )
         return {**result, "path": str(Path(payload.path))}
+
+    @router.post("/backups/encrypt-library")
+    def encrypt_library(payload: EncryptLibraryRequest) -> dict[str, Any]:
+        parent = _resolve_outside_parent(workspace, payload.parent)
+        result = write_encrypted_library(workspace, parent)
+        return {
+            **result,
+            "path": str(Path(payload.parent) / Path(result["path"]).name),
+        }
 
     @router.post("/backups/restore")
     def restore_backup(payload: RestoreBackupRequest) -> dict[str, Any]:
+        password = _password(payload.password, 1)
         archive_path, parent = _validate_restore_paths(
-            workspace, payload.path, payload.parent
+            workspace, payload.path, payload.parent, encrypted=password is not None
         )
         staging_path: Path | None = None
         published_path: Path | None = None
         try:
-            try:
-                archive = zipfile.ZipFile(archive_path, "r")
-            except (OSError, ValueError, zipfile.BadZipFile):
-                _restore_invalid()
-
-            with archive:
+            with ExitStack() as stack:
+                if password is not None:
+                    source = stack.enter_context(tempfile.TemporaryFile())
+                    try:
+                        decrypt_archive(archive_path, password, source)
+                    except InvalidTag:
+                        raise HTTPException(400, "RESTORE_DECRYPT_FAILED") from None
+                else:
+                    source = archive_path
+                try:
+                    archive = stack.enter_context(zipfile.ZipFile(source, "r"))
+                except (OSError, ValueError, zipfile.BadZipFile):
+                    _restore_invalid()
                 data_version, specs, infos = _inspect_archive(archive)
                 _check_restore_capacity(parent, specs)
                 try:
@@ -962,7 +1130,7 @@ def create_workspace_backup_router(workspace: Workspace) -> APIRouter:
             with read_connection(restored) as connection:
                 if connection.execute("SELECT 1 FROM markdown_pending LIMIT 1").fetchone():
                     _restore_failed()
-            published_path = _publish_restored_directory(staging_path, parent)
+            published_path = _publish_directory(staging_path, parent)
         except HTTPException:
             raise
         except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error):

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useWorkspacePage } from './workspacePage'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   disableAutomaticOrganization, enableAutomaticOrganization, getAutomaticOrganization, getModelSettings,
@@ -7,6 +8,7 @@ import {
 } from './workspace'
 
 const emit = defineEmits<{ close: []; openSource: [source: { entry_id: string; version: number }] }>()
+const showPage = useWorkspacePage('auto')
 const dialog = ref<HTMLDialogElement | null>(null)
 const state = ref<AutomaticOrganization | null>(null)
 const profiles = ref<ModelProfile[]>([])
@@ -109,7 +111,7 @@ function seek(offset: number): void {
 }
 
 onMounted(() => {
-  dialog.value?.showModal()
+  showPage(dialog.value)
   void perform(async () => {
     const settings = await getModelSettings()
     profiles.value = settings.profiles
@@ -137,6 +139,9 @@ onBeforeUnmount(() => clearInterval(timer))
         <template v-if="state">
           <section class="auto-scope" aria-label="自动整理授权">
             <p role="status">状态 · {{ statusLabels[state.state] }}</p>
+            <p role="note">
+              自动整理始终开启脱敏。发送前会替换识别到的邮箱、大陆手机号、18 位身份证号和常见的 sk- 密钥、Bearer 令牌，并跳过命中规则的分类。
+            </p>
             <template v-if="state.state === 'disabled' || state.state === 'profile'">
               <label>发送到
                 <select v-model="profileId" :disabled="busy" @change="confirmScope = false">

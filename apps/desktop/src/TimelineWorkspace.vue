@@ -1,21 +1,34 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import NavIcon from './NavIcon.vue'
+import { useWorkspacePage } from './workspacePage'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  entityKinds, itemKinds, listEntities, relationshipError, type Entity,
+  entityKinds, itemKinds, listEntities, relationshipError, type Endpoint, type Entity, type NamedEndpoint,
 } from './relationships'
 import {
   memoryTypeLabels, type MemoryType, timelineEntries, type EntryKind, type TimelineItem, type TimelineQuery,
 } from './workspace'
 
+const props = withDefaults(defineProps<{
+  initialEntityId?: string | null
+  hideGraph?: boolean
+}>(), {
+  initialEntityId: null,
+  hideGraph: false,
+})
 const emit = defineEmits<{ close: []; openEntry: [id: string] }>()
+
+const RelationGraph = defineAsyncComponent(() => import('./RelationGraph.vue'))
 
 type TimelineFilters = Omit<TimelineQuery, 'offset'>
 
+const showPage = useWorkspacePage('timeline')
 const dialog = ref<HTMLDialogElement | null>(null)
 const dateToInput = ref<HTMLInputElement | null>(null)
 
-const entityId = ref('')
+const entityId = ref(props.initialEntityId ?? '')
 const memoryType = ref<MemoryType | ''>('')
+const advanced = ref(false)
 const kind = ref<EntryKind | 'all'>('all')
 const eventKeyword = ref('')
 const interestTag = ref('')
@@ -26,6 +39,8 @@ const shortcutYear = ref('')
 const shortcutMonth = ref('')
 
 const entities = ref<Entity[]>([])
+const selectedEntity = computed(() => entities.value.find((item) => item.id === entityId.value) ?? null)
+const graphOrigin = ref<NamedEndpoint | null>(null)
 const entityLoading = ref(false)
 const entityError = ref('')
 const items = ref<TimelineItem[]>([])
@@ -51,6 +66,34 @@ let pageRequest = 0
 
 function entityLabel(item: Entity): string {
   return `${item.name} · ${entityKinds[item.kind]} · ${item.id.slice(-8)}`
+}
+
+function entityOrigin(item: Entity): NamedEndpoint {
+  return { kind: 'entity', id: item.id, label: item.name, item_kind: item.kind }
+}
+
+function itemOrigin(item: TimelineItem): NamedEndpoint {
+  return { kind: 'entry', id: item.id, label: item.title || '未命名条目', item_kind: item.kind }
+}
+
+function openEntityGraph(): void {
+  if (selectedEntity.value) graphOrigin.value = entityOrigin(selectedEntity.value)
+}
+
+function openItemGraph(item: TimelineItem): void {
+  graphOrigin.value = itemOrigin(item)
+}
+
+function openGraphEndpoint(endpoint: Endpoint): void {
+  if (endpoint.kind === 'entry') {
+    graphOrigin.value = null
+    openEntry(endpoint.id)
+    return
+  }
+  graphOrigin.value = null
+  entityId.value = endpoint.id
+  if (!entities.value.some((item) => item.id === endpoint.id)) void loadEntities()
+  applyFilters()
 }
 
 function dateSourceLabel(item: TimelineItem): string {
@@ -216,7 +259,7 @@ watch([dateFrom, dateTo, shortcutYear, shortcutMonth], () => {
 })
 
 onMounted(() => {
-  dialog.value?.showModal()
+  showPage(dialog.value)
   void loadEntities()
   void loadFirstPage(currentQuery())
 })
@@ -235,12 +278,20 @@ onBeforeUnmount(() => {
       @close="emit('close')"
     >
       <header class="dialog__header">
-        <h2 id="timeline-dialog-title">时间线</h2>
+        <h2 id="timeline-dialog-title">个人时间线</h2>
         <button type="button" class="button" @click="dialog?.close()">关闭</button>
       </header>
 
       <div class="timeline-layout">
         <form class="timeline-filters" aria-label="时间线筛选" @submit.prevent="applyFilters">
+          <div class="timeline-tabs">
+            <button type="button" class="button" :aria-pressed="kind === 'all'" @click="resetFilters">全部</button>
+            <button v-for="value in entryKinds" :key="value" class="button" type="button" :aria-pressed="kind === value"
+              @click="kind = value; memoryType = ''; applyFilters()">{{ itemKinds[value] }}</button>
+            <button type="button" class="command-button" :aria-expanded="advanced" @click="advanced = !advanced">
+              <NavIcon name="search" />{{ advanced ? '收起筛选' : '更多筛选' }}
+            </button>
+          </div>
           <div class="timeline-shortcuts" role="group" aria-label="按年份或月份设置日期范围">
             <label class="timeline-field">
               <span>年份</span>
@@ -267,7 +318,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div class="timeline-fields">
+          <div v-show="advanced" class="timeline-fields">
             <label class="timeline-field">
               <span>实体</span>
               <select
@@ -357,9 +408,18 @@ onBeforeUnmount(() => {
             {{ rangeError }}
           </p>
 
-          <div class="timeline-actions">
+          <div v-show="advanced" class="timeline-actions">
             <button type="submit" class="button button--primary" :disabled="busy">应用</button>
             <button type="button" class="button" :disabled="busy" @click="resetFilters">清空</button>
+            <button
+              v-if="!hideGraph"
+              type="button"
+              class="button"
+              :disabled="busy || !selectedEntity"
+              @click="openEntityGraph"
+            >
+              查看实体图谱
+            </button>
           </div>
         </form>
 
@@ -382,7 +442,7 @@ onBeforeUnmount(() => {
                 @click="openEntry(item.id)"
               >
                 <time class="timeline-date" :datetime="item.timeline_date">{{ item.timeline_date }}</time>
-                <span class="timeline-text">
+                <span class="timeline-text"><NavIcon :name="item.kind" />
                   <span class="timeline-title">{{ item.title || '未命名条目' }}</span>
                   <span class="timeline-meta">
                     <span>{{ dateSourceLabel(item) }}</span>
@@ -390,6 +450,15 @@ onBeforeUnmount(() => {
                     <span v-if="item.private">私密</span>
                   </span>
                 </span>
+              </button>
+              <button
+                v-if="!hideGraph"
+                type="button"
+                class="button timeline-graph"
+                :aria-label="`查看${item.title || '未命名条目'}的知识图谱`"
+                @click="openItemGraph(item)"
+              >
+                图谱
               </button>
             </li>
           </ol>
@@ -410,6 +479,14 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </dialog>
+
+    <RelationGraph
+      v-if="graphOrigin && !hideGraph"
+      :origin="graphOrigin"
+      :hide-timeline="true"
+      @close="graphOrigin = null"
+      @open="openGraphEndpoint"
+    />
   </Teleport>
 </template>
 
@@ -441,6 +518,8 @@ onBeforeUnmount(() => {
   align-items: end;
   gap: .55rem .75rem;
 }
+.timeline-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 10px; }
+.timeline-text > svg { float: left; width: 34px; height: 34px; padding: 8px; border-radius: 10px; margin-right: 12px; background: var(--active); color: var(--accent); }
 .timeline-shortcuts { margin-bottom: .55rem; }
 .timeline-shortcuts .timeline-field { flex: 0 1 8rem; }
 .timeline-shortcut-actions {
@@ -461,7 +540,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   min-height: 32px;
   padding: 3px 7px;
-  border: 1px solid #cbd3df;
+  border: 1px solid var(--border);
   border-radius: 4px;
   background: var(--surface);
 }
@@ -490,6 +569,13 @@ onBeforeUnmount(() => {
   scrollbar-gutter: stable;
 }
 .timeline-list { margin: 0; padding: 0; list-style: none; }
+.timeline-list > li {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+}
+.timeline-list > li .timeline-row { flex: 1; min-width: 0; }
+.timeline-graph { flex: none; font-size: 12px; }
 .timeline-row {
   display: grid;
   grid-template-columns: 6.6rem minmax(0, 1fr);

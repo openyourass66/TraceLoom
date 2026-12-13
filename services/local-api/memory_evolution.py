@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from privacy import entry_privacy
 from search import _normalize
+from semantic_search import SIMILARITY_LIMIT, SemanticIndex, SemanticUnavailable
 
 
 class EvolutionRequest(BaseModel):
@@ -19,7 +20,7 @@ class EvolutionRequest(BaseModel):
 
     tag: str | None = Field(default=None, min_length=1, max_length=64)
     offset: int = Field(default=0, ge=0, le=2_147_483_647)
-    limit: int = Field(default=20, ge=1, le=50)
+    limit: int = Field(default=20, ge=1, le=SIMILARITY_LIMIT)
     cross_source: bool = False
 
     @model_validator(mode="after")
@@ -44,6 +45,12 @@ _UNITS = {
 }
 _COMPARISON_LIMIT = 4096
 _SIGNALS = ("same", "opposite", "quantity")
+# The default page is 20 rows, so the cap covers a normal page while bounding
+# model work for callers that request a larger page.
+_SEMANTIC_DUPLICATE_SIMILARITY = 0.9
+_SEMANTIC_CONFLICT_SIMILARITY = 0.85
+_SEMANTIC_TEXT_LIMIT = 240
+_semantic_index = SemanticIndex()
 _CROSS_SOURCE_SQL = """
     WITH originals AS MATERIALIZED (
         SELECT json_extract(src.value, '$.entry_id') AS id, e.deleted_at
@@ -147,6 +154,92 @@ def _timing(anchor_date: str | None, row_date: str | None) -> str:
     return "unknown"
 
 
+def _polarity_remainders(left: str, right: str) -> tuple[str, str] | None:
+    """Remove one explicit negation or known opposite predicate from each side.
+
+    The returned pair keeps the original argument order.  ``None`` means the
+    polarity is not explicit enough to call the difference a conflict.
+    """
+
+    left, right = _statement(left), _statement(right)
+    for negative, positive, negative_left in ((left, right, True), (right, left, False)):
+        markers = list(_NEGATION.finditer(negative))
+        if len(markers) == 1 and not _NEGATION.search(positive):
+            marker = markers[0]
+            if _PREDICATE.match(negative, marker.end()):
+                remainder = negative[:marker.start()] + negative[marker.end():]
+                return (remainder, positive) if negative_left else (positive, remainder)
+    if _NEGATION.search(left) or _NEGATION.search(right):
+        return None
+    matches: list[tuple[str, str]] = []
+    for first, second in _PREDICATE_PAIRS:
+        if (left.count(first) == 1 and right.count(second) == 1
+                and first not in right and second not in left):
+            matches.append((left.replace(first, ""), right.replace(second, "")))
+        if (right.count(first) == 1 and left.count(second) == 1
+                and first not in left and second not in right):
+            matches.append((left.replace(second, ""), right.replace(first, "")))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _apply_semantic_hints(
+    base: str,
+    anchor_type: str | None,
+    page: list[tuple[dict[str, Any], sqlite3.Row]],
+    index: SemanticIndex | None,
+) -> None:
+    """Add review-only hints for short, same-type statements.
+
+    Deterministic signals are never replaced.  Only statements the lexical
+    comparison could not classify are sent to the local model, and a high score
+    means "possibly duplicate" or, with explicit opposite wording, "possibly
+    conflicting"; neither is an automatic decision.
+    """
+
+    if index is None or anchor_type is None or not base or len(base) > _SEMANTIC_TEXT_LIMIT:
+        return
+
+    candidates: list[tuple[dict[str, Any], str]] = []
+    for item, row in page:
+        if item["signal"] != "different" or item["memory_type"] != anchor_type:
+            continue
+        body = _normalize(row["body"])
+        if not body or len(body) > _SEMANTIC_TEXT_LIMIT:
+            continue
+        candidates.append((item, body))
+
+    duplicates: list[tuple[dict[str, Any], str]] = []
+    conflicts: dict[str, list[tuple[dict[str, Any], str]]] = {}
+    for item, body in candidates:
+        remainders = _polarity_remainders(base, body)
+        if remainders is not None and all(len(part) >= 2 for part in remainders):
+            conflicts.setdefault(remainders[0], []).append((item, remainders[1]))
+        else:
+            duplicates.append((item, body))
+
+    if duplicates:
+        try:
+            scores = index.similarities(base, [body for _, body in duplicates])
+        except SemanticUnavailable:
+            scores = []
+        for (item, _), score in zip(duplicates, scores):
+            if score >= _SEMANTIC_DUPLICATE_SIMILARITY:
+                item["semantic_hint"] = "possible_duplicate"
+                item["semantic_similarity"] = round(float(score), 4)
+
+    for anchor_remainder, pairs in conflicts.items():
+        try:
+            scores = index.similarities(
+                anchor_remainder, [remainder for _, remainder in pairs]
+            )
+        except SemanticUnavailable:
+            continue
+        for (item, _), score in zip(pairs, scores):
+            if score >= _SEMANTIC_CONFLICT_SIMILARITY:
+                item["semantic_hint"] = "possible_conflict"
+                item["semantic_similarity"] = round(float(score), 4)
+
+
 def _item(
     connection: sqlite3.Connection,
     memory_id: str,
@@ -162,6 +255,8 @@ def _item(
         "privacy_level": entry_privacy(connection, row["id"], bool(row["is_private"])),
         "timing": _timing(anchor["event_date"], row["event_date"]),
         "signal": "anchor" if row["id"] == memory_id else _signal(base, _normalize(row["body"])),
+        "semantic_hint": None,
+        "semantic_similarity": None,
     }
 
 
@@ -190,9 +285,16 @@ def _cross_source_evolution(
     }
 
 
-def evolution(connection: sqlite3.Connection, memory_id: str, query: EvolutionRequest) -> dict[str, Any]:
+def evolution(
+    connection: sqlite3.Connection,
+    memory_id: str,
+    query: EvolutionRequest,
+    semantic_index: SemanticIndex | None = None,
+) -> dict[str, Any]:
     anchor = connection.execute(
-        "SELECT title, tags, event_date, substr(body,1,4097) AS body FROM entries WHERE id=?",
+        "SELECT e.title, e.tags, e.event_date, substr(e.body,1,4097) AS body, "
+        "t.memory_type FROM entries e LEFT JOIN memory_types t ON t.entry_id=e.id "
+        "WHERE e.id=?",
         (memory_id,),
     ).fetchone()
     if query.cross_source:
@@ -223,9 +325,17 @@ def evolution(connection: sqlite3.Connection, memory_id: str, query: EvolutionRe
         ORDER BY p.day, p.created_at, p.id
     """, params).fetchall()
     base = _normalize(anchor["body"])
+    page_rows = rows[:query.limit]
+    results = [_item(connection, memory_id, anchor, base, row) for row in page_rows]
+    _apply_semantic_hints(
+        base,
+        anchor["memory_type"],
+        list(zip(results, page_rows)),
+        _semantic_index if semantic_index is None else semantic_index,
+    )
     return {
         "title": anchor["title"], "tags": tags, "event_date": anchor["event_date"],
         "excerpt": anchor["body"][:240],
-        "results": [_item(connection, memory_id, anchor, base, row) for row in rows[:query.limit]],
+        "results": results,
         "next_offset": query.offset + query.limit if len(rows) > query.limit else None,
     }

@@ -103,9 +103,23 @@ def queue_markdown_repair(connection: sqlite3.Connection) -> None:
     """)
 
 
+def discard_markdown_pending(connection: sqlite3.Connection) -> None:
+    """Drop repair work when the workspace must not publish plaintext files."""
+    row = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'markdown_pending'"
+    ).fetchone()
+    # An unconditional DELETE also changes SQLite's file change counter on
+    # an empty queue, forcing a full re-encryption after a no-op transaction.
+    if row is not None and connection.execute("SELECT 1 FROM markdown_pending LIMIT 1").fetchone():
+        connection.execute("DELETE FROM markdown_pending")
+
+
 def drain_markdown(workspace: Workspace, *, after: str = "") -> str | None:
     """Process a bounded batch, preserving work that hits a filesystem error."""
     from entries import write_transaction
+
+    if workspace.vault is not None:
+        return None
 
     with write_transaction(workspace) as connection:
         rows = connection.execute(
@@ -128,6 +142,12 @@ def drain_markdown(workspace: Workspace, *, after: str = "") -> str | None:
 
 @asynccontextmanager
 async def maintain_markdown(workspace: Workspace):
+    if workspace.vault is not None:
+        # Encrypted workspaces must never project plaintext Markdown.  The
+        # write path discards trigger-generated pending rows instead.
+        yield
+        return
+
     stop = threading.Event()
 
     def maintain() -> None:

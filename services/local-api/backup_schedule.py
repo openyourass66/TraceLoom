@@ -33,6 +33,11 @@ class BackupSchedule:
         self.stop = threading.Event()
         self.wake = threading.Event()
 
+    def _is_encrypted(self) -> bool:
+        """Encrypted libraries must not publish plaintext daily ZIP backups."""
+
+        return getattr(self.workspace, "vault", None) is not None
+
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=5, isolation_level=None)
         connection.row_factory = sqlite3.Row
@@ -65,6 +70,8 @@ class BackupSchedule:
         }
 
     def enable(self, request: ScheduleRequest) -> dict:
+        if self._is_encrypted():
+            raise HTTPException(409, "ENCRYPTED_LIBRARY_BACKUP_UNSUPPORTED")
         requested = Path(request.parent)
         parent = _validate_create_path(self.workspace, str(requested / "知迹自动备份.zip")).parent
         with self.workspace.lock, closing(self._connect()) as connection:
@@ -84,6 +91,8 @@ class BackupSchedule:
         return {"enabled": False}
 
     def tick(self, now: datetime) -> None:
+        if self._is_encrypted():
+            return
         day = now.astimezone().date().isoformat()
         stamp = now.timestamp()
         with self.workspace.lock, closing(self._connect()) as connection:

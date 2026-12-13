@@ -2,7 +2,7 @@ import { Channel, invoke } from '@tauri-apps/api/core'
 
 export type EntryKind = 'note' | 'journal' | 'memory'
 export type ModelTask = 'summary' | 'question' | 'memory_candidate' | 'organization'
-export type ModelProvider = 'GPT' | 'DeepSeek' | '兼容 API'
+export type ModelProvider = 'GPT' | 'DeepSeek' | '兼容 API' | '本地模型'
 
 export interface ModelProfile {
   id: string
@@ -92,6 +92,22 @@ export function disableAutomaticOrganization(): Promise<void> {
   return invoke('workspace_auto_organization', { action: 'disable' })
 }
 
+export type FolderWatchStatus = { enabled: false } | {
+  enabled: true
+  path: string
+  imported: number
+  duplicates: number
+  restore_needed: number
+  failed: number
+  pending: number
+  last_error: string | null
+  last_scan: string
+}
+
+export function folderWatch(action: 'status' | 'start' | 'scan' | 'stop'): Promise<FolderWatchStatus | null> {
+  return invoke('workspace_folder_watch', { action })
+}
+
 export type BackupScheduleStatus = { enabled: false } | {
   enabled: true
   parent: string
@@ -146,6 +162,7 @@ export interface ReviewReportComparison {
   days: number
   first: ReviewReportItem
   last: ReviewReportItem
+  months?: { month: string; count: number }[]
 }
 
 export interface ReviewReport {
@@ -155,12 +172,28 @@ export interface ReviewReport {
   topics: ReviewReportTopic[]
   comparisons: ReviewReportComparison[]
   items: ReviewReportItem[]
+  goals?: {
+    origin: ReviewReportItem
+    latest: ReviewReportItem | null
+    topic: string
+  }[]
+}
+
+export interface ReviewPeriod {
+  kind: 'week' | 'month'
+  date_from: string
+  date_to: string
+}
+
+export function reviewSchedule(): Promise<{ periods: ReviewPeriod[]; failed: boolean }> {
+  return invoke('workspace_auto_organization', { action: 'report-schedule' })
 }
 
 export function reviewReports(data: ReviewReportQuery): Promise<ReviewReport> {
   return invoke<ReviewReport>('workspace_auto_organization', { action: 'reports', data })
 }
 export type PrivacyLevel = 'normal' | 'private' | 'local_only'
+export type PrivacyFloor = Exclude<PrivacyLevel, 'normal'>
 
 export const privacyLabels: Record<PrivacyLevel, string> = {
   normal: '普通',
@@ -224,9 +257,28 @@ export interface EntrySummary {
   version: number
 }
 
+export type EntrySourceStatus = 'current' | 'changed' | 'unavailable' | 'forgotten' | 'legacy'
+
+export interface EntrySourceReference {
+  entry_id: string
+  title: string
+  /** Captured source version; null for a legacy v17 id-only link. */
+  version: number | null
+  start: number | null
+  end: number | null
+  excerpt: string | null
+  recorded_at: string | null
+  current_version: number | null
+  status: EntrySourceStatus
+}
+
 export interface Entry extends EntrySummary {
   body: string
   privacy_level?: PrivacyLevel
+  /** Read-only minimum for chat notes that cite saved sources. */
+  privacy_floor?: PrivacyFloor | null
+  /** Immutable answer/chat source snapshots with a derived trace status. */
+  source_references?: EntrySourceReference[]
   memory?: MemoryDetails
 }
 
@@ -439,6 +491,8 @@ export interface SummaryPreview {
   provider: string
   model: string
   source: MemorySource
+  /** Exact title and excerpt the backend will send after optional redaction. */
+  outbound?: { title: string; excerpt: string }
   estimated_points: number
   usage: SummaryUsage
   mode: SummaryMode
@@ -486,6 +540,8 @@ export interface EvolutionItem {
   privacy_level: PrivacyLevel
   locked: boolean
   signal: 'anchor' | 'same' | 'opposite' | 'quantity' | 'different'
+  semantic_hint: 'possible_duplicate' | 'possible_conflict' | null
+  semantic_similarity: number | null
   timing: 'unknown' | 'same_day' | 'different_day'
 }
 
@@ -550,10 +606,11 @@ export function summaryPreview(
   mode: SummaryMode = 'simulation',
   allowPrivate = false,
   profileId?: string,
+  redact = true,
 ): Promise<SummaryPreview> {
   return invoke<SummaryPreview>('workspace_summary', {
     action: 'preview',
-    data: { entry_id: entryId, version, mode, allow_private: allowPrivate, profile_id: profileId },
+    data: { entry_id: entryId, version, mode, allow_private: allowPrivate, profile_id: profileId, redact },
   })
 }
 
@@ -571,6 +628,8 @@ export function summaryCancel(previewId: string): Promise<{ canceled: boolean }>
 export interface CandidatePreview {
   preview_id: string | null
   source: MemorySource
+  /** Exact title and excerpt the backend will send after optional redaction. */
+  outbound?: { title: string; excerpt: string }
   provider: string
   model: string
   endpoint: string
@@ -625,10 +684,11 @@ export function memoryCandidatePreview(
   end: number,
   allowPrivate = false,
   profileId?: string,
+  redact = true,
 ): Promise<CandidatePreview> {
   return invoke<CandidatePreview>('workspace_memory_candidate', {
     action: 'preview',
-    data: { entry_id: entryId, version, start, end, allow_private: allowPrivate, profile_id: profileId },
+    data: { entry_id: entryId, version, start, end, allow_private: allowPrivate, profile_id: profileId, redact },
   })
 }
 
@@ -677,12 +737,20 @@ export interface QuestionResult {
   paragraphs: QuestionParagraph[]
   sources: QuestionSource[]
   usage: SummaryUsage
+  /** Present only when an answer is grounded enough to save within 30 minutes. */
+  save_id: string | null
 }
 
-export function questionPreview(question: string, keywords: string, includePrivate = false, profileId?: string): Promise<QuestionPreview> {
+export function questionPreview(
+  question: string,
+  keywords: string,
+  includePrivate = false,
+  profileId?: string,
+  redact = true,
+): Promise<QuestionPreview> {
   return invoke<QuestionPreview>('workspace_questions', {
     action: 'preview',
-    data: { question, keywords, include_private: includePrivate, profile_id: profileId },
+    data: { question, keywords, include_private: includePrivate, profile_id: profileId, redact },
   })
 }
 
@@ -698,6 +766,13 @@ export function questionGenerate(
 
 export function questionCancel(previewId: string): Promise<{ canceled: boolean }> {
   return invoke('workspace_questions', { action: 'cancel', data: { preview_id: previewId } })
+}
+
+export function questionSaveNote(saveId: string): Promise<Entry> {
+  return invoke<Entry>('workspace_questions', {
+    action: 'save-note',
+    data: { save_id: saveId },
+  })
 }
 
 export type ImportStatus =
@@ -797,6 +872,10 @@ export function importEntries(mode: ImportMode, update: (event: ImportProgress) 
   return invoke<ImportOutcome[] | null>('workspace_import', { mode, progress })
 }
 
+export function importWebPage(url: string): Promise<ImportOutcome> {
+  return invoke<ImportOutcome>('workspace_import_web', { url })
+}
+
 export function exportEntries(
   includePrivate: boolean,
 ): Promise<ExportOutcome | null> {
@@ -807,14 +886,20 @@ export function exportEntries(
 
 export function backupWorkspace(
   includePrivate: boolean,
+  password?: string,
 ): Promise<BackupOutcome | null> {
   return invoke<BackupOutcome | null>('workspace_backup', {
     include_private: includePrivate,
+    password,
   })
 }
 
-export function restoreWorkspaceBackup(): Promise<BackupOutcome | null> {
-  return invoke<BackupOutcome | null>('workspace_restore_backup', {})
+export function restoreWorkspaceBackup(password?: string): Promise<BackupOutcome | null> {
+  return invoke<BackupOutcome | null>('workspace_restore_backup', { password })
+}
+
+export function encryptWorkspaceLibrary(): Promise<BackupOutcome | null> {
+  return invoke<BackupOutcome | null>('workspace_encrypt_library')
 }
 
 export function openWorkspaceLibrary(
@@ -827,6 +912,10 @@ export function openWorkspaceLibrary(
 
 export function workspaceLibraryPath(): Promise<string | null> {
   return invoke<string | null>('workspace_library_path', {})
+}
+
+export function workspaceIsEncrypted(): Promise<boolean | null> {
+  return invoke<boolean | null>('workspace_is_encrypted')
 }
 
 export function workspaceErrorText(error: unknown): string {

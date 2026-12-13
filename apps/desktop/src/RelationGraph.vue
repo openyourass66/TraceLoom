@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useWorkspacePage } from './workspacePage'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
 import cytoscape from 'cytoscape'
 import {
   itemKinds, listRelations, relationshipError, relationTypes, reverseTypes,
@@ -7,12 +8,19 @@ import {
 } from './relationships'
 import { privacyLabels } from './workspace'
 
-const props = defineProps<{ origin: NamedEndpoint }>()
+const props = withDefaults(defineProps<{ origin: NamedEndpoint; hideTimeline?: boolean }>(), {
+  hideTimeline: false,
+})
 const emit = defineEmits<{ close: []; open: [item: Endpoint] }>()
+const TimelineWorkspace = defineAsyncComponent(() => import('./TimelineWorkspace.vue'))
+const showPage = useWorkspacePage('graph')
 const dialog = ref<HTMLDialogElement>()
 const canvas = ref<HTMLDivElement>()
 let cy: cytoscape.Core | undefined
 let observer: ResizeObserver | undefined
+let edgeFlowFrame: number | undefined
+let lastEdgeFlowTick = 0
+const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
 const key = (item: Endpoint) => item.kind + ':' + item.id
 const originKey = key(props.origin)
 const colors = {
@@ -27,6 +35,7 @@ const edgeId = ref('')
 const filter = ref('')
 const busy = ref(false)
 const error = ref('')
+const timelineOrigin = ref<NamedEndpoint | null>(null)
 const active = computed(() => nodes.value.get(selected.value) ?? props.origin)
 const edge = computed(() => edges.value.get(edgeId.value))
 const visible = computed(() => [...nodes.value.values()].filter(node =>
@@ -41,6 +50,11 @@ const neighbors = computed(() => links.value.flatMap(link => {
   if (!from && key(link.to) !== selected.value) return []
   return [{ link, other: from ? link.to : link.from, label: (from ? relationTypes : reverseTypes)[link.type] }]
 }))
+
+function setFilter(value: string) {
+  filter.value = value
+  draw()
+}
 
 function select(node: NamedEndpoint) {
   selected.value = key(node)
@@ -64,7 +78,7 @@ function draw() {
     graph.elements().remove()
     graph.add(visible.value.map(node => ({
       data: {
-        id: key(node), color: colors[node.item_kind], size: key(node) === originKey ? 39 : 29,
+        id: key(node), color: colors[node.item_kind], size: Math.max(72, Math.min(9, Array.from(node.label).length) * 14 + 32),
         label: Array.from(node.label).length > 9 ? Array.from(node.label).slice(0, 8).join('') + '…' : node.label,
       },
     })))
@@ -128,28 +142,90 @@ function zoom(scale: number) {
   cy.zoom({ level: cy.zoom() * scale, renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 } })
 }
 
+function openTimeline() {
+  if (active.value.kind === 'entity') timelineOrigin.value = active.value
+}
+
+function openTimelineEntry(id: string) {
+  timelineOrigin.value = null
+  dialog.value?.close()
+  emit('open', { kind: 'entry', id })
+}
+
+function graphStyle(): cytoscape.StylesheetJson {
+  const theme = getComputedStyle(document.documentElement)
+  const color = (key: string) => theme.getPropertyValue(key).trim()
+  const text = color('--text').startsWith('#') ? color('--text') : color('--ink')
+  const muted = color('--muted').startsWith('#') ? color('--muted') : '#596170'
+  const surface = color('--surface')
+  const accent = color('--accent')
+  const onAccent = color('--on-accent')
+  return [
+    { selector: 'node', style: {
+      shape: 'round-rectangle', 'background-color': surface, width: 'data(size)', height: 38,
+      label: 'data(label)', 'font-size': 13, 'text-valign': 'center', 'text-halign': 'center',
+      'border-width': 1.2, 'border-color': 'data(color)', color: text,
+    } },
+    { selector: 'edge', style: {
+      width: 1.6, 'curve-style': 'bezier', 'line-color': muted, 'target-arrow-color': muted,
+      'target-arrow-shape': edge => edge.data('arrow'), label: 'data(label)', 'font-size': 10,
+      'line-style': 'dashed', 'line-dash-pattern': [8, 5], 'line-dash-offset': 0,
+      'text-margin-y': -10,
+      'text-background-opacity': 1, 'text-background-color': surface, color: muted,
+    } },
+    { selector: 'node:selected', style: { 'border-color': accent, 'background-color': accent, color: onAccent, 'border-width': 2 } },
+    { selector: 'edge:selected', style: { width: 3, 'line-color': accent, 'target-arrow-color': accent } },
+  ]
+}
+
+const themeObserver = new MutationObserver(() => {
+  cy?.style().fromJson(graphStyle()).update()
+  syncEdgeMotion()
+})
+
+function edgeMotionReduced(): boolean {
+  return reduceMotion.matches || document.documentElement.dataset.motion === 'reduce'
+}
+
+function stopEdgeFlow(): void {
+  if (edgeFlowFrame !== undefined) cancelAnimationFrame(edgeFlowFrame)
+  edgeFlowFrame = undefined
+  lastEdgeFlowTick = 0
+  cy?.edges().style('line-dash-offset', 0)
+}
+
+function animateEdges(time: number): void {
+  if (!cy || edgeMotionReduced()) {
+    stopEdgeFlow()
+    return
+  }
+  if (time - lastEdgeFlowTick >= 55) {
+    lastEdgeFlowTick = time
+    cy.edges().style('line-dash-offset', -((time / 9000) * 52) % 52)
+  }
+  edgeFlowFrame = requestAnimationFrame(animateEdges)
+}
+
+function syncEdgeMotion(): void {
+  if (edgeMotionReduced()) stopEdgeFlow()
+  else if (edgeFlowFrame === undefined) edgeFlowFrame = requestAnimationFrame(animateEdges)
+}
+
+function handleReducedMotion(): void {
+  syncEdgeMotion()
+}
+
 onMounted(() => {
-  dialog.value?.showModal()
+  themeObserver.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['data-mode', 'data-palette', 'data-motion'],
+  })
+  showPage(dialog.value)
   if (!canvas.value) return
   cy = cytoscape({
     container: canvas.value, minZoom: .04, maxZoom: 2.2,
     boxSelectionEnabled: false, selectionType: 'single',
-    style: [
-      { selector: 'node', style: {
-        'background-color': 'data(color)', width: 'data(size)', height: 'data(size)',
-        label: 'data(label)', 'font-size': 12, 'text-margin-y': 7, 'text-valign': 'bottom',
-        color: '#243446', 'text-background-opacity': .9, 'text-background-color': '#f6f8fa',
-        'text-background-padding': '2px',
-      } },
-      { selector: 'edge', style: {
-        width: 1.6, 'curve-style': 'bezier', 'line-color': '#889aae', 'target-arrow-color': '#889aae',
-        'target-arrow-shape': edge => edge.data('arrow'), label: 'data(label)', 'font-size': 10,
-        'text-margin-y': -10,
-        'text-background-opacity': 1, 'text-background-color': '#f6f8fa', color: '#526273',
-      } },
-      { selector: 'node:selected', style: { 'border-color': '#243446', 'border-width': 3, 'border-opacity': 1 } },
-      { selector: 'edge:selected', style: { width: 3, 'line-color': '#146b67', 'target-arrow-color': '#146b67' } },
-    ],
+    style: graphStyle(),
   })
   cy.on('tap', 'node', event => {
     const item = nodes.value.get(event.target.id())
@@ -165,10 +241,15 @@ onMounted(() => {
   })
   observer.observe(canvas.value)
   void expand(true)
+  syncEdgeMotion()
+  reduceMotion.addEventListener('change', handleReducedMotion)
 })
 
 onBeforeUnmount(() => {
+  themeObserver.disconnect()
+  reduceMotion.removeEventListener('change', handleReducedMotion)
   observer?.disconnect()
+  stopEdgeFlow()
   cy?.destroy()
   cy = undefined
 })
@@ -178,14 +259,21 @@ onBeforeUnmount(() => {
   <Teleport to="body">
     <dialog ref="dialog" class="confirmation-dialog graph" aria-labelledby="graph-title" @close="emit('close')">
       <header class="dialog__header">
-        <h2 id="graph-title">知识图谱</h2>
+        <h2 id="graph-title">关系图谱</h2>
         <button class="button" @click="dialog?.close()">关闭图谱</button>
       </header>
       <div class="toolbar">
-        <select v-model="filter" aria-label="筛选节点类型" :disabled="busy" @change="draw">
-          <option value="">全部类型</option>
-          <option v-for="(label, id) in itemKinds" :key="id" :value="id">{{ label }}</option>
-        </select>
+        <div class="graph-tabs" role="group" aria-label="筛选节点类型">
+          <button class="button" :aria-pressed="filter === ''" :disabled="busy" @click="setFilter('')">全部</button>
+          <button v-for="(label, id) in itemKinds" :key="id" class="button" :disabled="busy" :aria-pressed="filter === id" @click="setFilter(id)">{{ label }}</button>
+        </div>
+        <label class="compact-filter">
+          类型
+          <select :value="filter" aria-label="筛选节点类型" :disabled="busy" @change="setFilter(($event.target as HTMLSelectElement).value)">
+            <option value="">全部</option>
+            <option v-for="(label, id) in itemKinds" :key="id" :value="id">{{ label }}</option>
+          </select>
+        </label>
         <small>{{ visible.length }} 个节点 · {{ links.length }} 条关系{{ filter ? ' · 保留起点' : '' }}</small>
         <button class="button" aria-label="缩小" @click="zoom(.75)">−</button>
         <button class="button" aria-label="放大" @click="zoom(1.3)">＋</button>
@@ -225,6 +313,7 @@ onBeforeUnmount(() => {
             <div class="actions">
               <button class="button button--primary" :disabled="busy || expanded.has(selected)" @click="expand()">{{ expanded.has(selected) ? '已展开' : '展开关联' }}</button>
               <button class="button" @click="emit('open', active)">打开{{ active.kind === 'entry' ? '条目' : '实体' }}</button>
+              <button v-if="!hideTimeline && active.kind === 'entity'" class="button" @click="openTimeline">查看时间线</button>
             </div>
             <p v-if="!busy && !neighbors.length">此节点暂无可见关系。</p>
             <div v-for="row in neighbors" :key="row.link.id" class="neighbor">
@@ -235,6 +324,14 @@ onBeforeUnmount(() => {
         </aside>
       </div>
     </dialog>
+
+    <TimelineWorkspace
+      v-if="timelineOrigin"
+      :initial-entity-id="timelineOrigin.id"
+      :hide-graph="true"
+      @close="timelineOrigin = null"
+      @open-entry="openTimelineEntry"
+    />
   </Teleport>
 </template>
 
@@ -244,9 +341,12 @@ onBeforeUnmount(() => {
 .toolbar { padding: .6rem 1rem; border-bottom: 1px solid var(--line); }
 .toolbar small { flex: 1; }
 .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(14rem, 28%); height: min(65dvh, 42rem); }
-.board { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; background: #f6f8fa; min-width: 0; }
-.canvas { position: relative; min-width: 0; overflow: hidden; min-height: 0; width: 100%; }
-.legend { padding: .6rem; color: #415165; font-size: 12px; justify-content: center; gap: .9rem; }
+.board { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; background: var(--surface); min-width: 0; }
+.graph-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.compact-filter { display: none; align-items: center; gap: .4rem; white-space: nowrap; }
+.compact-filter select { min-width: 0; }
+.canvas { background: radial-gradient(var(--line) .8px, transparent 1px) 0 0 / 16px 16px; position: relative; min-width: 0; overflow: hidden; min-height: 0; width: 100%; }
+.legend { padding: .6rem; color: var(--muted); font-size: 12px; justify-content: center; gap: .9rem; }
 .legend i { display: inline-block; width: .6rem; height: .6rem; border-radius: 50%; margin-right: .3rem; }
 aside { padding: .9rem; overflow: auto; border-left: 1px solid var(--line); overflow-wrap: anywhere; }
 select { max-width: 100%; padding: .35rem; }
@@ -257,5 +357,5 @@ section, .neighbor { margin: .6rem 0; padding: .6rem 0; border-block-start: 1px 
 .neighbor .command-button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; height: auto; text-align: left; }
 blockquote { margin: .6rem 0; white-space: pre-wrap; }
 [role=alert] { color: var(--error); }
-@media(max-width: 720px) { .layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: 42dvh auto; height: auto; } }
+@media(max-width: 720px) { .layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: 42dvh auto; height: auto; } .toolbar { gap: .35rem; padding: .5rem .75rem; } .graph-tabs { display: none; } .compact-filter { display: flex; width: 100%; } .compact-filter select { flex: 1; min-width: 0; } }
 </style>

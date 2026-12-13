@@ -33,7 +33,10 @@ from entries import (
     VersionRequest,
     create_entry_router,
     open_workspace,
+    read_connection,
 )
+from memory_candidates import _read_candidate_source
+from summary import _read_checked_source
 from memories import MemoryWrite, create_memory_router
 from questions import create_questions_router
 from questions_test import expect_error, operation
@@ -60,6 +63,7 @@ def verify_workflow(root):
     write_entry = operation(entries, "/entries")
     update_entry = operation(entries, "/entries/{entry_id}", "PUT")
     trash_entry = operation(entries, "/entries/{entry_id}/trash")
+    read_entry = operation(entries, "/entries/{entry_id}", "GET")
     create_memory = operation(memories, "/memories")
     forget_memory = operation(memories, "/memories/{memory_id}/forget")
 
@@ -170,6 +174,15 @@ def verify_workflow(root):
         with sqlite3.connect(workspace.database_path) as connection:
             return connection.execute("SELECT COUNT(*) FROM cloud_audit").fetchone()[0]
 
+    def note_sources(note_id):
+        with sqlite3.connect(workspace.database_path) as connection:
+            rows = connection.execute(
+                "SELECT source_id FROM chat_note_sources WHERE note_id = ? "
+                "ORDER BY source_id",
+                (note_id,),
+            ).fetchall()
+        return [row[0] for row in rows]
+
     # Plain mode never asks the local library for excerpts, even if it receives
     # stray keyword text.
     original_find = conversations.find_question_sources
@@ -237,11 +250,30 @@ def verify_workflow(root):
     secret = write_entry(EntryCreate(
         kind="note", title="私密研讨会", body="私密研讨会内容。", private=True,
     ))
+    scope_note = write_entry(EntryCreate(
+        kind="note", title="湖岸路线笔记", body="湖岸路线适合清晨散步。",
+    ))
+    journal_shared = write_entry(EntryCreate(
+        kind="journal", event_date="2026-12-13", title="湖岸路线日记",
+        body="湖岸路线今天起雾了。",
+    ))
 
     ticket = ask("library", "研讨会是什么时候？", keywords="研讨会", history=False)
     assert ticket["preview_id"] and ticket["sources"]
     assert entries_in_sources(ticket) == {note_a["id"]}
     assert secret["id"] not in entries_in_sources(ticket)
+    note_scope = ask(
+        "library", "湖岸路线怎么走？", keywords="湖岸路线", kind="note", history=False,
+    )
+    assert entries_in_sources(note_scope) == {scope_note["id"]}
+    journal_scope = ask(
+        "library", "湖岸路线怎么走？", keywords="湖岸路线", kind="journal", history=False,
+    )
+    assert entries_in_sources(journal_scope) == {journal_shared["id"]}
+    exact_scope = ask(
+        "library", "旅行怎么安排？", keywords="旅行", entry_id=note_b["id"], history=False,
+    )
+    assert entries_in_sources(exact_scope) == {note_b["id"]}
     selected = ticket["sources"][0]
     library = settled_gen(ticket, [selected["id"]], stream=False)
     assert library["mode"] == "library"
@@ -293,6 +325,81 @@ def verify_workflow(root):
     assert plain_audit["status"] == "responded" and plain_audit["is_private"] == 1
     assert plain_sources == []
     print("PASS library sources are normal-only, citations validate, and all historical ids enter audit", flush=True)
+
+    # Saving a turn derives a private note from the stored answer only.  A
+    # multi-turn note inherits every source used by this and earlier turns.
+    plain_note = chat(router, op="save_note", id=thread, index=0)
+    assert plain_note["kind"] == "note" and plain_note["private"] is True
+    assert plain_note["privacy_level"] == "private"
+    assert plain_note["title"] == "对话：普通问题：今天怎么样？"
+    assert plain_note["body"] == "普通回答：普通问题：今天怎么样？"
+    assert note_sources(plain_note["id"]) == []
+    assert "privacy_floor" not in plain_note
+
+    derived_note = chat(router, op="save_note", id=library_thread, index=1)
+    assert derived_note["privacy_floor"] == "private"
+    assert derived_note["private"] is True and derived_note["privacy_level"] == "private"
+    assert derived_note["title"] == "对话：旅行去了哪里？"
+    assert derived_note["body"] == "资料库回答"
+    assert "研讨会本周六" not in derived_note["body"]
+    assert set(note_sources(derived_note["id"])) == {note_a["id"], note_b["id"]}
+    derived_trace = read_entry(derived_note["id"])["source_references"]
+    assert [reference["entry_id"] for reference in derived_trace] == [note_a["id"], note_b["id"]]
+    assert all(reference["status"] == "current" for reference in derived_trace)
+    assert all(reference["excerpt"] for reference in derived_trace)
+    print("PASS saved chat notes stay private, inherit every used source and keep ordered trace snapshots", flush=True)
+
+    contact_note = write_entry(EntryCreate(
+        kind="note", title="脱敏联系人 user@example.com",
+        body="脱敏联系邮箱 user@example.com，手机 13800138000。",
+    ))
+    contact_question = "脱敏联系 user@example.com 还是 13800138000？"
+    ticket = ask("library", contact_question, keywords="脱敏", history=False)
+    assert ticket["preview_id"] and ticket["question"] == "脱敏联系 【邮箱】 还是 【手机号】？"
+    selected = ticket["sources"][0]
+    assert selected["entry_id"] == contact_note["id"]
+    assert selected["title"] == "脱敏联系人 【邮箱】"
+    assert "user@example.com" not in selected["title"] + selected["excerpt"]
+    assert "13800138000" not in selected["excerpt"]
+    assert "【邮箱】" in selected["excerpt"] and "【手机号】" in selected["excerpt"]
+    redacted_thread = settled_gen(ticket, [selected["id"]])["id"]
+    assert calls[-1]["question"] == ticket["question"]
+    assert calls[-1]["sources"] == [{
+        "id": selected["id"], "title": selected["title"], "excerpt": selected["excerpt"],
+    }]
+    stored = chat(router, op="read", id=redacted_thread)["turns"][0]
+    assert stored["question"] == contact_question
+    assert stored["sources"][0]["title"] == contact_note["title"]
+    assert "user@example.com" in stored["sources"][0]["excerpt"]
+
+    ticket = ask("library", contact_question, keywords="脱敏", history=False, redact=False)
+    assert ticket["question"] == contact_question
+    selected = ticket["sources"][0]
+    assert selected["title"] == contact_note["title"]
+    settled_gen(ticket, [selected["id"]])
+    assert calls[-1]["question"] == contact_question
+    assert calls[-1]["sources"][0]["title"] == contact_note["title"]
+
+    ticket = ask("plain", "联系 13800138000 可以吗？", history=False)
+    assert ticket["question"] == "联系 【手机号】 可以吗？"
+    redacted_plain = settled_gen(ticket)
+    redacted_plain_thread = redacted_plain["id"]
+    assert redacted_plain["turns"][0]["question"] == "联系 13800138000 可以吗？"
+    assert "13800138000" not in redacted_plain["turns"][0]["answer"]
+    assert "【手机号】" in redacted_plain["turns"][0]["answer"]
+    ticket = ask("plain", "继续 user@example.com", id=redacted_plain_thread, history=True)
+    assert ticket["question"] == "继续 【邮箱】"
+    assert ticket["context"][0]["question"] == "联系 【手机号】 可以吗？"
+    assert "13800138000" not in ticket["context"][0]["question"]
+    assert "13800138000" not in ticket["context"][0]["answer"]
+    settled_gen(ticket)
+    assert calls[-1]["context"] == ticket["context"]
+
+    ticket = ask("plain", "原样 13800138000", history=False, redact=False)
+    assert ticket["question"] == "原样 13800138000"
+    settled_gen(ticket)
+    assert calls[-1]["question"] == "原样 13800138000"
+    print("PASS redacted previews equal the transmitted question, sources and context while local history stays raw", flush=True)
 
     # A changed source blocks the whole thread and hides all derived answers.
     changed_note = {"value": write_entry(EntryCreate(
@@ -360,17 +467,82 @@ def verify_workflow(root):
     ticket = ask("library", "隐私测试", keywords="隐私", history=False)
     selected = ticket["sources"][0]
     privacy_thread = settled_gen(ticket, [selected["id"]])["id"]
+    private_note = chat(router, op="save_note", id=privacy_thread, index=0)
+    assert private_note["private"] is True and private_note["privacy_level"] == "private"
+    assert note_sources(private_note["id"]) == [privacy_note["id"]]
+    private_memory = create_memory(MemoryWrite(
+        kind="memory", title="派生记忆", body="引用派生笔记的内容", nature="fact",
+        sources=[{"entry_id": private_note["id"], "version": private_note["version"]}],
+    ))
+    assert private_memory["privacy_level"] == "private"
+
     updated = update_entry(privacy_note["id"], EntryUpdate(
         kind="note", title=privacy_note["title"], body=privacy_note["body"],
         private=True, expected_version=privacy_note["version"],
     ))
     assert updated["version"] == privacy_note["version"] + 1
+
+    upgraded_note = read_entry(private_note["id"])
+    upgraded_memory = read_entry(private_memory["id"])
+    assert upgraded_note["private"] is True and upgraded_note["privacy_level"] == "local_only"
+    assert upgraded_note["version"] > private_note["version"]
+    assert upgraded_note["source_references"][0]["status"] == "changed"
+    assert upgraded_note["source_references"][0]["excerpt"] == privacy_note["body"]
+    assert upgraded_memory["private"] is True and upgraded_memory["privacy_level"] == "local_only"
+    assert upgraded_memory["version"] > private_memory["version"]
+    assert upgraded_note["privacy_floor"] == "local_only"
+    expect_error(
+        lambda: _read_checked_source(
+            workspace, private_note["id"], private_note["version"], "deepseek", True,
+        ), "SUMMARY_SOURCE_PRIVATE",
+    )
+    with read_connection(workspace) as connection:
+        expect_error(
+            lambda: _read_candidate_source(
+                connection, upgraded_note["id"], upgraded_note["version"], 0, 1, True,
+            ), "CANDIDATE_SOURCE_PRIVATE",
+        )
+    expect_error(
+        lambda: chat(router, op="save_note", id=privacy_thread, index=0),
+        "CHAT_THREAD_BLOCKED",
+    )
+    expect_error(
+        lambda: update_entry(private_note["id"], EntryUpdate(
+            kind="note", title=upgraded_note["title"], body=upgraded_note["body"],
+            privacy_level="normal", expected_version=upgraded_note["version"],
+        )),
+        "DERIVED_PRIVACY_REQUIRED",
+    )
+
     privacy_read = chat(router, op="read", id=privacy_thread)
     assert all(turn["blocked"] is True for turn in privacy_read["turns"])
     expect_error(
         lambda: ask("library", "隐私继续", keywords="隐私", id=privacy_thread, history=True),
         "CHAT_THREAD_BLOCKED",
     )
+    assert chat(router, op="delete", id=privacy_thread) == {"ok": True}
+    assert note_sources(private_note["id"]) == [privacy_note["id"]]
+    assert read_entry(private_note["id"])["privacy_level"] == "local_only"
+    expect_error(lambda: chat(router, op="read", id=privacy_thread), "CHAT_THREAD_NOT_FOUND")
+    print("PASS derived notes and memories upgrade to local_only, reject downgrades and survive thread deletion", flush=True)
+
+    # An ordinary memory can itself have been selected for a library chat.
+    origin = write_entry(EntryCreate(kind="note", title="链路起点", body="原始摘录"))
+    bridge = create_memory(MemoryWrite(
+        kind="memory", title="青瓷展览", body="青瓷展览在周五举办。", nature="fact",
+        sources=[{"entry_id": origin["id"], "version": origin["version"]}],
+    ))
+    ticket = ask("library", "展览日期", keywords="青瓷展览", history=False)
+    chosen = next(item for item in ticket["sources"] if item["entry_id"] == bridge["id"])
+    linked = settled_gen(ticket, [chosen["id"]])["id"]
+    downstream = chat(router, op="save_note", id=linked, index=0)
+    chat(router, op="delete", id=linked)
+    update_entry(origin["id"], EntryUpdate(
+        kind="note", title=origin["title"], body=origin["body"],
+        privacy_level="local_only", expected_version=origin["version"],
+    ))
+    assert read_entry(downstream["id"])["privacy_floor"] == "local_only"
+    print("PASS source to memory to note promotion after thread deletion", flush=True)
 
     trash_note = write_entry(EntryCreate(
         kind="note", title="删除测试", body="删除测试原始内容。",
@@ -387,6 +559,7 @@ def verify_workflow(root):
     ticket = ask("library", "遗忘测试", keywords="遗忘", history=False)
     selected = ticket["sources"][0]
     forget_thread = settled_gen(ticket, [selected["id"]])["id"]
+    forget_trace = chat(router, op="save_note", id=forget_thread, index=0)
     memory = create_memory(MemoryWrite(
         kind="memory", title="遗忘测试记忆", body="派生内容", nature="fact",
         sources=[{
@@ -397,6 +570,9 @@ def verify_workflow(root):
         }],
     ))
     forget_memory(memory["id"], VersionRequest(expected_version=memory["version"]))
+    forgotten_trace = read_entry(forget_trace["id"])["source_references"][0]
+    assert forgotten_trace["status"] == "forgotten"
+    assert forgotten_trace["excerpt"] is None
     assert all(turn["blocked"] is True for turn in chat(router, op="read", id=forget_thread)["turns"])
     expect_error(
         lambda: ask("library", "遗忘继续", keywords="遗忘", id=forget_thread, history=True),
@@ -455,6 +631,30 @@ def verify_workflow(root):
     )
     print("PASS expired, canceled, concurrent and in-flight progress tickets are one-use", flush=True)
 
+    # Only explicitly selected web snippets enter the preview and outbound payload.
+    from unittest.mock import patch
+    from online_search import Lookup
+    lookup = operation(router, "/questions/web")
+    with patch("online_search.search_wikipedia", return_value=[
+        dict(title="Public reference", url="https://example.org/1", text="Lookup example 13800138000"),
+        dict(title="Other result", url="https://example.org/2", text="NEVER_SELECTED"),
+    ]) as search:
+        hits = lookup(Lookup(query="research test@example.org", source="en"))
+        assert "test@example.org" not in search.call_args.args[0]
+    expect_error(lambda: ask("plain", "联网", web_ids=["stale"]), "ONLINE_SOURCE_EXPIRED")
+    for online_mode in ("plain", "library"):
+        ticket = ask(online_mode, "旅行", keywords="旅行", web_ids=[hits[0]["id"]])
+        assert "Lookup example" in ticket["question"] and "[外网1]" in ticket["question"]
+        assert "NEVER_SELECTED" not in ticket["question"] and "13800138000" not in ticket["question"]
+        assert bool(ticket["sources"]) == (online_mode == "library")
+        selected_ids = [s["id"] for s in ticket["sources"]][:1]
+        saved = settled_gen(ticket, selected_ids)
+        assert calls[-1]["question"] == ticket["question"]
+        stored = chat(router, op="read", id=saved["id"])["turns"][0]
+        assert "https://example.org/1" in stored["question"] and "Lookup example" not in stored["question"]
+        assert "NEVER_SELECTED" not in str(stored)
+    print("PASS selected web context, privacy, audit preview parity and separate local citations", flush=True)
+
     # Profile rotation is rejected before any provider call.
     ticket = ask("plain", "配置变更", history=False)
     state["fingerprint"] = "fixture-b"
@@ -492,10 +692,33 @@ def verify_workflow(root):
     )
     print("PASS delete retains audit and restart preserves history and blocked state", flush=True)
 
+    # Backup restoration must preserve the historical source, even after chat deletion.
+    command = [sys.executable, str(Path(__file__).with_name("main.py"))]
+    with backend(command, workspace.data_dir) as port:
+        archive = root / "来源关联.zip"
+        call(port, "POST", "/backups/create", {"path": str(archive), "include_private": True})
+        restored = call(port, "POST", "/backups/restore", {
+            "path": str(archive), "parent": str(root),
+        })
+    with backend(command, Path(restored["path"])) as port:
+        call(port, "POST", "/questions/chat", {"op": "delete", "id": library_thread})
+        call(port, "PUT", f"/entries/{note_a['id']}", {
+            "kind": "note", "title": note_a["title"], "body": note_a["body"],
+            "expected_version": note_a["version"], "privacy_level": "local_only",
+        })
+        protected = call(port, "GET", f"/entries/{derived_note['id']}")
+        assert protected["privacy_floor"] == "local_only"
+        assert protected["version"] == derived_note["version"] + 1
+    print("PASS restored multi-turn note inherits a prior turn's privacy after chat deletion", flush=True)
+
 
 def verify_sidecar(command, root):
     with backend(command, root / "桌面会话资料库") as port:
         call(port, "POST", "/questions/chat", {"op": "list"}, expect=401, authorized=False)
+        for invalid in ({"body": "forged"}, {"privacy_level": "normal"}, {"index": -1}, {"index": True}):
+            call(port, "POST", "/questions/chat", {
+                "op": "save_note", "id": "11111111-1111-4111-8111-111111111111", "index": 0, **invalid,
+            }, expect=422)
         listing = call(port, "POST", "/questions/chat", {"op": "list"})
         assert listing == {"threads": []}
     print("PASS bundled HTTP router exposes authenticated chat listing", flush=True)

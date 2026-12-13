@@ -1,7 +1,15 @@
 <script setup lang="ts">
+import DesktopTopBar from './DesktopTopBar.vue'
+import KnowledgeCollections from './KnowledgeCollections.vue'
+import NavIcon from './NavIcon.vue'
+import ManagementPage from './ManagementPage.vue'
+import ReviewReports from './ReviewReports.vue'
+import RevisitWorkspace from './RevisitWorkspace.vue'
+import { leaveWorkspacePage, workspacePage } from './workspacePage'
 import { invoke } from '@tauri-apps/api/core'
 import {
   computed,
+  defineAsyncComponent,
   nextTick,
   onBeforeUnmount,
   onMounted,
@@ -12,7 +20,10 @@ import { createDraftStorage } from './draftStorage'
 import CloudAudit from './CloudAudit.vue'
 import Conversations from './Conversations.vue'
 import AutomaticOrganization from './AutomaticOrganization.vue'
+import DesktopExtensions from './DesktopExtensions.vue'
+import FolderWatch from './FolderWatch.vue'
 import BackupSchedule from './BackupSchedule.vue'
+import BackupPassword from './BackupPassword.vue'
 import EntryAttachments from './EntryAttachments.vue'
 import EntryHistory from './EntryHistory.vue'
 import JournalCalendar from './JournalCalendar.vue'
@@ -28,23 +39,26 @@ import TimelineWorkspace from './TimelineWorkspace.vue'
 import WorkspaceHome from './WorkspaceHome.vue'
 import MemoryReview from './MemoryReview.vue'
 import MemoryEvolution from './MemoryEvolution.vue'
-import WorkspaceMenu from './WorkspaceMenu.vue'
 import type { NamedEndpoint } from './relationships'
 import { useEntrySearch } from './useEntrySearch'
 import {
   backupWorkspace,
   createEntry,
   createMemory,
+  encryptWorkspaceLibrary,
   exportEntries,
   forgetMemory,
   getEntry,
+  getAutomaticOrganization,
   getOrganization,
   importEntries,
+  importWebPage,
   isWorkspaceError,
   listEntries,
   lockMemory,
   memoryNatureLabels,
   memoryTypeLabels,
+  pendingReviews,
   type MemoryType,
   openWorkspaceLibrary,
   privacyLabels,
@@ -56,11 +70,15 @@ import {
   updateMemory,
   workspaceErrorText,
   workspaceLibraryPath,
+  workspaceIsEncrypted,
   type BackupOutcome,
+  type AutomaticResult,
   type CandidateResult,
   type Entry,
   type EntryAttachment,
   type EntryKind,
+  type EntrySourceReference,
+  type EntrySourceStatus,
   type EntrySummary,
   type EntrySearchResult,
   type EntryUpdateData,
@@ -76,6 +94,7 @@ import {
   type MemoryWriteData,
   type Organization,
   type OrganizationView,
+  type PrivacyFloor,
   type PrivacyLevel,
   type SummaryResult,
 } from './workspace'
@@ -97,6 +116,7 @@ interface Draft {
   tagsText: string
   private: boolean
   privacyLevel: PrivacyLevel
+  privacyFloor: PrivacyFloor | null
   version: number | null
   deletedAt: string | null
   createdAt: string | null
@@ -105,6 +125,7 @@ interface Draft {
   nature: MemoryNature | ''
   locked: boolean
   sources: MemorySource[]
+  sourceReferences: EntrySourceReference[]
 }
 
 interface DraftSnapshot {
@@ -161,6 +182,16 @@ const importErrorText: Record<string, string> = {
   request_failed: '本地服务未完成此文件，可重试。',
 }
 
+const webImportErrorText: Record<string, string> = {
+  invalid_url: '请输入完整的 HTTP 或 HTTPS 网址，网址中不要包含账号或密码。',
+  blocked_url: '该网址未解析到公网地址。若使用代理，请检查是否启用了虚拟 IP 解析。',
+  network_failed: '网页暂时无法读取，请检查地址和网络后重试。',
+  redirect_failed: '网页跳转未能完成，请尝试导入最终网址。',
+  unsupported_content: '此网址未返回可导入的 HTML 页面。',
+  file_too_large: '网页超过 5 MiB 导入上限。',
+  no_readable_content: '未能提取正文。登录后内容或依赖脚本的页面可使用剪贴板导入。',
+}
+
 const status = ref<BackendStatus>('starting')
 const message = computed(() => statusMessages[status.value])
 const guidance = computed(() =>
@@ -171,7 +202,7 @@ const guidance = computed(() =>
 const isReady = computed(() => status.value === 'ready')
 
 const view = ref<ViewMode>('active')
-const homeOpen = ref(false)
+const homeOpen = ref(true)
 const organizationOpen = ref(false)
 const organizationBusy = ref(false)
 const organization = ref<Organization>({ categories: [], entries: {} })
@@ -221,15 +252,30 @@ const memoryBusy = ref(false)
 const attachmentBusy = ref(false)
 const entryAttachments = ref<InstanceType<typeof EntryAttachments> | null>(null)
 const historyTarget = ref<{ id: string; version: number; kind: EntryKind } | null>(null)
-const relationshipTarget = ref<{ entry: NamedEndpoint | null } | null>(null)
+const RelationGraph = defineAsyncComponent(() => import('./RelationGraph.vue'))
+const graphOrigin = ref<NamedEndpoint | null>(null)
+const relationshipTarget = ref<{ entry: NamedEndpoint | null; entityId?: string } | null>(null)
 const timelineOpen = ref(false)
+const revisitOpen = ref(false)
+const revisitInitialTab = ref<'time' | 'memory' | 'relations' | 'review'>('time')
+const revisitReturnFocus = ref<HTMLElement | null>(null)
 const journalCalendarOpen = ref(false)
 const questionsOpen = ref(false)
 const conversationsOpen = ref(false)
+const assistantOpen = ref(false)
+const assistantScope = ref<'current' | 'journal' | 'knowledge' | 'plain'>('knowledge')
+const assistantReturnFocus = ref<HTMLElement | null>(null)
 const cloudAuditOpen = ref(false)
 const modelSettingsOpen = ref(false)
 const autoOrganizationOpen = ref(false)
+const extensionPage = ref<'chat_import' | 'offsite' | 'access' | null>(null)
+const folderWatchOpen = ref(false)
+const folderWatching = ref(false)
+const automaticPendingCount = ref<number | null>(null)
+const automaticResults = ref<AutomaticResult[]>([])
+const memoryPendingCount = ref<number | null>(null)
 const backupScheduleOpen = ref(false)
+const backupPasswordMode = ref<'create' | 'restore' | null>(null)
 const summaryTarget = ref<{ entryId: string; version: number; privacyLevel: PrivacyLevel } | null>(null)
 const memoryCandidateTarget = ref<{ entryId: string; version: number; privacyLevel: PrivacyLevel } | null>(null)
 const trashing = ref(false)
@@ -238,11 +284,13 @@ const importBusy = ref(false)
 const exportBusy = ref(false)
 const backupBusy = ref(false)
 const restoreBackupBusy = ref(false)
+const encryptLibraryBusy = ref(false)
 const libraryActionBusy = ref(false)
 const switchingMessage = ref('正在切换资料库…')
 const switchingOverlay = ref<HTMLElement | null>(null)
 const libraryPath = ref<string | null>(null)
 const libraryPathError = ref(false)
+const libraryEncrypted = ref(false)
 const draftStorage = createDraftStorage<RecoverableDraft>()
 const preparingRecovery = ref(true)
 const draftRecoveryState = ref<'pending' | 'saved' | 'failed' | ''>('')
@@ -253,7 +301,7 @@ let recoveryTimer: ReturnType<typeof setTimeout> | undefined
 const restoringImportId = ref<string | null>(null)
 const restoredImportIds = ref<string[]>([])
 const fileTransferBusy = computed(() =>
-  importBusy.value || exportBusy.value || backupBusy.value || restoreBackupBusy.value,
+  importBusy.value || exportBusy.value || backupBusy.value || restoreBackupBusy.value || encryptLibraryBusy.value,
 )
 const libraryWriteBusy = computed(() =>
   saving.value || memoryBusy.value || attachmentBusy.value || organizationBusy.value || trashing.value || Boolean(restoringId.value) ||
@@ -266,9 +314,21 @@ const bodyEditor = ref<InstanceType<typeof MarkdownEditor> | null>(null)
 const memorySourcesEditor = ref<InstanceType<typeof MemorySources> | null>(null)
 const compactQuery = window.matchMedia('(max-width: 700px)')
 const compact = ref(compactQuery.matches)
+const railCollapsed = ref(false)
+const railOpen = ref(false)
+const railButton = ref<HTMLButtonElement | null>(null)
+const homeList = ref(false)
+const browsingFilters = ref(false)
+const home = ref<InstanceType<typeof WorkspaceHome> | null>(null)
+watch(reviewOpen, open => { if (!open) void home.value?.refreshReviews() })
+const management = ref<'settings' | 'import' | null>(null)
+const reports = ref<InstanceType<typeof ReviewReports> | null>(null)
+const standaloneReport = ref(false)
 const navigationOpen = ref(false)
+const navigationCollapsed = ref(false)
 const navigationButton = ref<HTMLButtonElement | null>(null)
 const sidebar = ref<HTMLElement | null>(null)
+const listHidden = computed(() => navigationCollapsed.value || (homeOpen.value && !homeList.value))
 const documentScroll = ref<HTMLElement | null>(null)
 const editorMode = ref<'source' | 'rich' | 'preview'>('source')
 const propertiesOpen = ref(false)
@@ -279,6 +339,9 @@ const trashTitle = ref<HTMLElement | null>(null)
 const importDialogOpen = ref(false)
 const importResults = ref<ImportOutcome[] | null>(null)
 const importProgress = ref<ImportProgress | null>(null)
+const webImportDialog = ref<HTMLDialogElement | null>(null)
+const webImportUrl = ref('')
+const webImportError = ref('')
 const clipboardDialog = ref<HTMLDialogElement | null>(null)
 const clipboardTitle = ref('')
 const clipboardBody = ref('')
@@ -293,10 +356,12 @@ const confirmation = ref({ title: '', text: '', action: '' })
 let lastFocus: HTMLElement | null = null
 let resolveConfirmation: ((accepted: boolean) => void) | undefined
 let timer: ReturnType<typeof setTimeout> | undefined
+let assistantCloseTimer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
 let entryRequest = 0
 let listRequest = 0
 let libraryPathRequest = 0
+let libraryEncryptionRequest = 0
 let documentSequence = 0
 
 const recentEntries = computed(() => activeEntries.value.filter((entry) => !organization.value.entries[entry.id]?.archived))
@@ -315,6 +380,10 @@ const filteredEntries = computed<Array<EntrySummary & Partial<Pick<EntrySearchRe
   })
 })
 
+const shelfTabs = [
+  { id: 'active', label: '全部' }, { id: 'favorite', label: '收藏' }, { id: 'archived', label: '归档' },
+] as const
+
 const kindFilters = [
   { id: 'all', label: '全部' },
   { id: 'note', label: '笔记' },
@@ -329,6 +398,61 @@ const recallReasonLabels: Record<string, string> = {
   source: '记忆来源',
   semantic: '语义相近',
 }
+
+const journalRelatedEntries = computed(() => {
+  const current = draft.value
+  if (!current || activePage.value !== 'journal') return []
+  const tags = new Set(parseTags(current.tagsText))
+  return activeEntries.value
+    .filter(entry => entry.id !== current.id)
+    .map(entry => ({
+      entry,
+      score: (entry.category && entry.category === current.category ? 2 : 0)
+        + entry.tags.filter(tag => tags.has(tag)).length,
+    }))
+    .filter(item => item.score > 0)
+    .sort((left, right) => right.score - left.score
+      || new Date(right.entry.updated_at).getTime() - new Date(left.entry.updated_at).getTime())
+    .slice(0, 4)
+    .map(item => item.entry)
+})
+
+const assistantContextTitle = computed(() => {
+  const current = draft.value
+  if (!current) return ''
+  return current.title.trim() || current.body.trim().slice(0, 80)
+})
+
+const currentEntrySummary = computed<EntrySummary | null>(() => {
+  const current = draft.value
+  if (current?.id) {
+    return activeEntries.value.find(entry => entry.id === current.id) ?? {
+      id: current.id,
+      kind: current.kind,
+      title: current.title,
+      event_date: current.eventDate || null,
+      category: current.category || null,
+      tags: parseTags(current.tagsText),
+      private: current.private,
+      created_at: current.createdAt ?? '',
+      updated_at: current.updatedAt ?? '',
+      deleted_at: current.deletedAt,
+      version: current.version ?? 0,
+      ...(current.kind === 'memory' ? { memory_type: current.memoryType || null } : {}),
+    }
+  }
+  return selectedId.value
+    ? activeEntries.value.find(entry => entry.id === selectedId.value) ?? null
+    : null
+})
+
+const currentOrganizationResult = computed(() => {
+  const id = draft.value?.id
+  if (!id) return null
+  return automaticResults.value.find(record =>
+    record.entry_id === id && record.status === 'ready' && record.result,
+  ) ?? null
+})
 
 const hasConflict = computed(() => conflictMessage.value !== '')
 
@@ -449,15 +573,28 @@ const memoryCandidateUnavailableReason = computed(() =>
 const fileCommands = computed(() => [
   { id: 'save', label: '保存', shortcut: 'Ctrl+S', disabled: !canSave.value },
   { id: 'import', label: '导入文件…', disabled: !isReady.value || fileTransferBusy.value, separatorBefore: true },
+  { id: 'chat_import', label: '导入聊天记录…', disabled: !isReady.value || fileTransferBusy.value },
+  { id: 'folder-watch', label: folderWatching.value ? '文件夹监控中…' : '文件夹监控…', disabled: !isReady.value || fileTransferBusy.value },
   { id: 'import-folder', label: '导入文件夹…', disabled: !isReady.value || fileTransferBusy.value },
+  { id: 'import-web', label: '导入网址…', disabled: !isReady.value || fileTransferBusy.value || libraryWriteBusy.value },
   { id: 'import-clipboard', label: '导入剪贴板…', disabled: !isReady.value || fileTransferBusy.value },
-  { id: 'export', label: '导出资料库…', disabled: !isReady.value || fileTransferBusy.value },
-  { id: 'backup', label: '完整备份…', disabled: !isReady.value || fileTransferBusy.value },
-  { id: 'backup-schedule', label: '自动备份…', disabled: !isReady.value || fileTransferBusy.value },
+  { id: 'export', label: libraryEncrypted.value ? '导出资料库（明文）…' : '导出资料库…', disabled: !isReady.value || fileTransferBusy.value },
+  { id: 'backup', label: libraryEncrypted.value ? '完整备份（明文 ZIP）…' : '完整备份…', disabled: !isReady.value || fileTransferBusy.value },
+  { id: 'offsite', label: '异地加密备份…', disabled: !isReady.value || fileTransferBusy.value },
+  { id: 'encrypted-backup', label: '加密备份…', disabled: !isReady.value || fileTransferBusy.value },
+  { id: 'backup-schedule', label: '自动备份…', disabled: !isReady.value || fileTransferBusy.value || libraryEncrypted.value },
   { id: 'restore-backup', label: '从备份恢复…', disabled: !isReady.value || fileTransferBusy.value },
+  { id: 'restore-encrypted-backup', label: '从加密备份恢复…', disabled: !isReady.value || fileTransferBusy.value },
   { id: 'cloud-audit', label: '云端发送记录…', disabled: !isReady.value, separatorBefore: true },
+  { id: 'access', label: '开放接口…', disabled: !isReady.value },
   { id: 'model-settings', label: '模型设置…', disabled: !isReady.value },
   { id: 'auto-organization', label: '自动整理…', disabled: !isReady.value },
+  {
+    id: 'encrypt-library',
+    label: '创建加密资料库副本…',
+    disabled: !isReady.value || fileTransferBusy.value || libraryWriteBusy.value || libraryActionBusy.value || libraryEncrypted.value,
+    separatorBefore: true,
+  },
   { id: 'open-library', label: '打开资料库…', disabled: libraryActionBusy.value || fileTransferBusy.value || libraryWriteBusy.value, separatorBefore: true },
   { id: 'trash', label: '移至废纸篓…', disabled: !canTrash.value, separatorBefore: true },
   ...(draft.value?.kind === 'memory' ? [{
@@ -466,13 +603,18 @@ const fileCommands = computed(() => [
   { id: 'rebuild-search', label: '重建检索索引', disabled: !isReady.value || rebuildingSearch.value, separatorBefore: true },
 ])
 
-const newEntryCommands = [
-  { id: 'note', label: '新建笔记', shortcut: 'Ctrl+N' },
-  { id: 'journal', label: '新建日记', shortcut: 'Ctrl+Shift+N' },
-  { id: 'memory', label: '新建记忆' },
-]
-
 const entryKindLabels: Record<EntryKind, string> = { note: '笔记', journal: '日记', memory: '记忆' }
+const sourceStatusLabels: Record<EntrySourceStatus, string> = {
+  current: '保存时版本',
+  changed: '原文已更新',
+  unavailable: '来源不可用',
+  forgotten: '片段已遗忘',
+  legacy: '旧版关联',
+}
+
+function sourceCanOpen(source: EntrySourceReference): boolean {
+  return source.status !== 'unavailable' && source.status !== 'forgotten'
+}
 
 function isBackendStatus(value: unknown): value is BackendStatus {
   return (
@@ -525,6 +667,29 @@ function formatLocalDate(value: string): string {
   return `${year}-${month}-${day}`
 }
 
+const privacyRank: Record<PrivacyLevel, number> = {
+  normal: 0,
+  private: 1,
+  local_only: 2,
+}
+
+function atLeastPrivacy(level: PrivacyLevel, floor: PrivacyFloor | null | undefined): PrivacyLevel {
+  return floor && privacyRank[level] < privacyRank[floor] ? floor : level
+}
+
+const privacyFloorLabel = computed(() =>
+  draft.value?.privacyFloor ? privacyLabels[draft.value.privacyFloor] : '',
+)
+
+const privacyOptions = computed(() => {
+  const floor = draft.value?.privacyFloor
+  return (Object.keys(privacyLabels) as PrivacyLevel[]).map((level) => ({
+    level,
+    label: privacyLabels[level],
+    disabled: Boolean(floor && privacyRank[level] < privacyRank[floor]),
+  }))
+})
+
 function emptyDraft(kind: EntryKind): Draft {
   return {
     id: null,
@@ -536,6 +701,7 @@ function emptyDraft(kind: EntryKind): Draft {
     tagsText: '',
     private: false,
     privacyLevel: 'normal',
+    privacyFloor: null,
     version: null,
     deletedAt: null,
     createdAt: null,
@@ -544,10 +710,16 @@ function emptyDraft(kind: EntryKind): Draft {
     nature: '',
     locked: false,
     sources: [],
+    sourceReferences: [],
   }
 }
 
 function draftFromEntry(entry: Entry): Draft {
+  const privacyFloor = entry.privacy_floor ?? null
+  const privacyLevel = atLeastPrivacy(
+    entry.privacy_level ?? (entry.private ? 'local_only' : 'normal'),
+    privacyFloor,
+  )
   return {
     id: entry.id,
     kind: entry.kind,
@@ -556,8 +728,9 @@ function draftFromEntry(entry: Entry): Draft {
     eventDate: entry.event_date ?? '',
     category: entry.category ?? '',
     tagsText: entry.tags.join('，'),
-    private: entry.private,
-    privacyLevel: entry.privacy_level ?? (entry.private ? 'local_only' : 'normal'),
+    private: entry.private || privacyLevel !== 'normal',
+    privacyLevel,
+    privacyFloor,
     version: entry.version,
     deletedAt: entry.deleted_at,
     createdAt: entry.created_at,
@@ -566,6 +739,7 @@ function draftFromEntry(entry: Entry): Draft {
     nature: entry.memory?.nature ?? '',
     locked: entry.memory?.locked ?? false,
     sources: entry.memory?.sources ?? [],
+    sourceReferences: entry.source_references ?? [],
   }
 }
 
@@ -645,6 +819,7 @@ function describeError(error: unknown): string {
     SOURCE_RANGE_INVALID: '原文片段范围无效，请重新选取。',
     SOURCE_DUPLICATE: '同一条原文只能关联一次。',
     MEMORY_EDITOR_REQUIRED: '请通过记忆编辑入口保存。',
+    DERIVED_PRIVACY_REQUIRED: '该笔记由问答或对话派生并关联来源，隐私等级不能低于来源要求。请选择更高等级后再保存。',
   }
   if (memoryErrors[text]) return memoryErrors[text]
   if (!text) {
@@ -652,6 +827,9 @@ function describeError(error: unknown): string {
   }
   if (text.includes('VERSION_CONFLICT')) {
     return '条目已在别处更新。'
+  }
+  if (text.includes('DERIVED_PRIVACY_REQUIRED')) {
+    return memoryErrors.DERIVED_PRIVACY_REQUIRED
   }
   if (text.includes('PRIVATE_CONFIRMATION_REQUIRED')) {
     return '需要确认是否导出私密内容。'
@@ -736,10 +914,272 @@ function clearEditor(): void {
   homeOpen.value = false
 }
 
+const pageLabels: Record<string, string> = {
+  organize: '批量整理',
+  home: '首页', journal: '日记', note: '知识库', knowledge: '知识库', memory: '记忆', graph: '关系图谱',
+  timeline: '时间线', assistant: 'AI 助手', reports: 'AI 回顾', import: '导入资料',
+  auto: '自动整理', trash: '回收站', settings: '设置',
+}
+const activePage = computed(() => {
+  if (workspacePage.value?.id) return workspacePage.value.id
+  if (management.value) return management.value
+  if (view.value === 'trash') return 'trash'
+  if (homeOpen.value) return 'home'
+  if (kindFilter.value === 'journal' || kindFilter.value === 'memory') return 'journal'
+  return 'knowledge'
+})
+const navDisabled = computed(() => {
+  const ids = !isReady.value ? ['graph','timeline','assistant','reports','auto','import'] : []
+  if (fileTransferBusy.value || libraryWriteBusy.value) ids.push('assistant')
+  if (saving.value || memoryBusy.value || preparingRecovery.value) ids.push('home','journal','note','memory','trash')
+  return ids
+})
+const tools = computed(() => [
+  { id: 'calendar', label: '日记日历', disabled: !isReady.value || listLoading.value || !!listError.value },
+  { id: 'organize', label: '批量整理', disabled: !isReady.value || listLoading.value || !!listError.value || libraryWriteBusy.value },
+  { id: 'entities', label: '实体管理', disabled: !isReady.value },
+  { id: 'review', label: '待审核记忆', disabled: !isReady.value },
+  { id: 'questions', label: '资料库问答', disabled: navDisabled.value.includes('assistant') },
+])
+
+const quickEntryCommands = computed(() => [
+  { id: 'journal', label: '写日记', disabled: !isReady.value || saving.value || memoryBusy.value },
+  { id: 'note', label: '新建笔记', disabled: !isReady.value || saving.value || memoryBusy.value },
+  { id: 'import', label: '导入资料', disabled: !isReady.value || fileTransferBusy.value },
+])
+
+function toggleRail() {
+  if (!compact.value) {
+    railCollapsed.value = !railCollapsed.value
+    return
+  }
+  navigationOpen.value = false
+  railOpen.value = !railOpen.value
+  void nextTick(() => {
+    if (railOpen.value) document.querySelector<HTMLButtonElement>('#primary-nav button:not(:disabled)')?.focus()
+    else railButton.value?.focus()
+  })
+}
+
+async function navigate(id: string) {
+  if (railOpen.value) toggleRail()
+  if (workspacePage.value?.id === id || !(await leaveWorkspacePage())) return
+  if (assistantOpen.value) closeAssistant()
+  if (id === 'memory-library') id = 'memory'
+  if (id === 'knowledge') id = 'note'
+  management.value = null
+  navigationOpen.value = false
+  if (id === 'settings' || id === 'import') {
+    management.value = id
+    return
+  }
+  if (id === 'journal' || id === 'note' || id === 'memory') {
+    if (view.value === 'trash') await switchView('active')
+    if (view.value !== 'active') return
+    if (draft.value && draft.value.kind !== id) {
+      if (!(await confirmDiscardIfNeeded('切换工作区'))) return
+      clearEditor()
+    }
+    homeOpen.value = false
+    browsingFilters.value = false
+    kindFilter.value = id
+    organizationView.value = 'active'
+    categoryFilter.value = ''
+    memoryTypeFilter.value = ''
+    searchText.value = ''
+    resetSearchFilters()
+    searchFiltersOpen.value = false
+    navigationCollapsed.value = false
+    await nextTick()
+    if (!draft.value && filteredEntries.value[0]) await selectEntry(filteredEntries.value[0])
+    if (compact.value) toggleNavigation()
+    return
+  }
+  switch (id) {
+    case 'home':
+      if (view.value === 'trash') await switchView('active')
+      if (view.value === 'active') await openHome()
+      break
+    case 'trash':
+      await switchView('trash')
+      navigationCollapsed.value = false
+      if (compact.value && view.value === 'trash') toggleNavigation()
+      break
+    case 'graph': {
+      const item = activeEntries.value.find(entry => entry.id === selectedId.value) ?? recentEntries.value[0]
+      if (item) graphOrigin.value = { kind: 'entry', id: item.id, label: item.title, item_kind: item.kind }
+      else relationshipTarget.value = { entry: null }
+      break
+    }
+    case 'entities': relationshipTarget.value = { entry: null }; break
+    case 'calendar': journalCalendarOpen.value = true; break
+    case 'organize': await openOrganization(); break
+    case 'review': reviewOpen.value = true; break
+    case 'questions': openQuestionsWorkspace(); break
+    case 'timeline': openTimelineWorkspace(); break
+    case 'chat':
+    case 'assistant': openConversationsWorkspace(); break
+    case 'auto': autoOrganizationOpen.value = true; break
+    case 'reports':
+      if (!reports.value) {
+        standaloneReport.value = true
+        await nextTick()
+      }
+      reports.value?.openReview()
+      break
+  }
+}
+
+async function newFromBar(id: string) {
+  if (!(await leaveWorkspacePage())) return
+  railOpen.value = false
+  management.value = null
+  runNewCommand(id)
+}
+
+async function topQuick(id: string) {
+  if (id === 'import') {
+    await navigate('import')
+    return
+  }
+  await newFromBar(id)
+}
+
+function openAutomaticOrganization(): void {
+  if (!isReady.value || fileTransferBusy.value) return
+  if (assistantOpen.value) closeAssistant()
+  autoOrganizationOpen.value = true
+}
+
+function filterKnowledgeByTag(tag: string) {
+  searchText.value = ''
+  searchTag.value = tag
+  resetSearchFilters()
+  searchTag.value = tag
+  browsingFilters.value = true
+  homeList.value = true
+  void runSearch()
+}
+
+async function openAssistant(scope: 'current' | 'journal' | 'knowledge' | 'plain' = 'knowledge') {
+  if (!isReady.value || fileTransferBusy.value || libraryWriteBusy.value) return
+  if (!(await leaveWorkspacePage())) return
+  management.value = null
+  questionsOpen.value = false
+  conversationsOpen.value = false
+  assistantScope.value = scope === 'current' && !assistantContextTitle.value ? 'knowledge' : scope
+  assistantReturnFocus.value = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  assistantOpen.value = true
+}
+
+function closeAssistant() {
+  if (!assistantOpen.value) return
+  const target = assistantReturnFocus.value
+  const dock = document.querySelector<HTMLDialogElement>('.conversations-dialog--dock[open]')
+  if (dock && !dock.classList.contains('is-closing')) {
+    dock.classList.add('is-closing')
+    window.clearTimeout(assistantCloseTimer)
+    assistantCloseTimer = window.setTimeout(() => finishAssistantClose(target), 170)
+    return
+  }
+  finishAssistantClose(target)
+}
+
+function finishAssistantClose(target: HTMLElement | null) {
+  assistantOpen.value = false
+  assistantReturnFocus.value = null
+  window.clearTimeout(assistantCloseTimer)
+  assistantCloseTimer = undefined
+  void nextTick(() => {
+    if (target?.isConnected) target.focus()
+  })
+}
+
+async function openRevisit(
+  viewName: 'time' | 'memory' | 'relations' | 'review',
+  event?: MouseEvent,
+) {
+  if (!isReady.value) return
+  const trigger = event?.currentTarget instanceof HTMLElement
+    ? event.currentTarget
+    : document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null
+  if (!(await leaveWorkspacePage())) return
+  revisitReturnFocus.value = trigger
+  revisitInitialTab.value = viewName
+  revisitOpen.value = true
+}
+
+function closeRevisit() {
+  revisitOpen.value = false
+  const target = revisitReturnFocus.value
+  revisitReturnFocus.value = null
+  void nextTick(() => {
+    window.setTimeout(() => {
+      const replacement = document.querySelector<HTMLElement>(
+        `[data-revisit-trigger="${revisitInitialTab.value}"]`,
+      )
+      const focusTarget = replacement ?? (target?.isConnected ? target : null)
+      focusTarget?.focus()
+    }, 350)
+  })
+}
+
+async function openEntryFromRevisit(id: string) {
+  revisitOpen.value = false
+  await nextTick()
+  await openRelatedEntry(id)
+}
+
+async function openTimelineFromRevisit() {
+  revisitOpen.value = false
+  await nextTick()
+  openTimelineWorkspace()
+}
+
+async function openGraphFromRevisit() {
+  revisitOpen.value = false
+  await nextTick()
+  await navigate('graph')
+}
+
+async function openReportsFromRevisit() {
+  revisitOpen.value = false
+  await nextTick()
+  await navigate('reports')
+}
+
+async function openMemoryReviewFromRevisit() {
+  revisitOpen.value = false
+  await nextTick()
+  reviewOpen.value = true
+}
+
+async function newMemoryFromRevisit() {
+  revisitOpen.value = false
+  await nextTick()
+  await requestNewEntry('memory')
+}
+
+async function searchFromBar() {
+  if (!(await leaveWorkspacePage())) return
+  management.value = null
+  railOpen.value = false
+  homeList.value = true
+  browsingFilters.value = true
+  kindFilter.value = 'all'
+  await focusSearch()
+}
+
 async function openHome(): Promise<void> {
-  if (homeOpen.value || saving.value || memoryBusy.value) return
-  if (!(await confirmDiscardIfNeeded('打开首页'))) return
-  clearEditor()
+  homeList.value = false
+  browsingFilters.value = false
+  if (homeOpen.value) {
+    if (compact.value) closeNavigation()
+    return
+  }
+  if (saving.value || memoryBusy.value) return
   homeOpen.value = true
   navigationOpen.value = false
 }
@@ -775,10 +1215,12 @@ async function refreshLists(): Promise<void> {
 
   const request = ++listRequest
   listLoading.value = true
-  const [activeResult, trashResult, organizationResult] = await Promise.allSettled([
+  const [activeResult, trashResult, organizationResult, automaticResult, memoryReviewResult] = await Promise.allSettled([
     listEntries(false),
     listEntries(true),
     getOrganization(),
+    getAutomaticOrganization(0),
+    pendingReviews(),
   ])
   if (request !== listRequest) {
     return
@@ -801,6 +1243,11 @@ async function refreshLists(): Promise<void> {
   } else {
     failed = true
   }
+  automaticResults.value = automaticResult.status === 'fulfilled' ? automaticResult.value.records : []
+  automaticPendingCount.value = automaticResult.status === 'fulfilled'
+    ? automaticResults.value.filter(record => record.status === 'ready' || record.status === 'failed').length
+    : null
+  memoryPendingCount.value = memoryReviewResult.status === 'fulfilled' ? memoryReviewResult.value.length : null
   listError.value = failed ? '条目列表暂时无法更新。' : ''
   listLoading.value = false
   if (showingSearch.value) {
@@ -811,10 +1258,10 @@ async function refreshLists(): Promise<void> {
 async function loadInitialLibrary(): Promise<void> {
   await prepareDraftRecovery()
   await refreshLists()
-  const first = recentEntries.value[0]
-  if (first && view.value === 'active' && !homeOpen.value && !draft.value && !selectedId.value) {
-    await openActiveEntry(first.id)
-  }
+  // The global home is the stable startup scene. A recovered draft remains in
+  // memory and is opened only when the user enters its content space.
+  homeOpen.value = true
+  homeList.value = false
 }
 
 async function prepareDraftRecovery(): Promise<void> {
@@ -829,7 +1276,9 @@ async function prepareDraftRecovery(): Promise<void> {
     recoveryMayExist = Boolean(stored)
     if (stored && !draft.value) {
       const recovered = stored.draft
+      recovered.sourceReferences = []
       recovered.privacyLevel ??= recovered.private ? 'local_only' : 'normal'
+      recovered.privacyFloor ??= null
       let latest: Entry | undefined
       if (isReady.value && recovered.id) {
         try {
@@ -847,13 +1296,18 @@ async function prepareDraftRecovery(): Promise<void> {
         recovered.id = null
         recovered.version = null
         recovered.private ||= latest.private
+        recovered.privacyFloor = null
       } else if (latest) {
         recovered.private ||= latest.private
+        recovered.privacyFloor = latest.privacy_floor ?? null
+        recovered.sourceReferences = latest.source_references ?? []
       }
       if (latest?.private && recovered.privacyLevel !== 'local_only') {
         const latestLevel = latest.privacy_level ?? 'local_only'
         if (latestLevel !== 'normal') recovered.privacyLevel = latestLevel
       }
+      recovered.privacyLevel = atLeastPrivacy(recovered.privacyLevel, recovered.privacyFloor)
+      if (recovered.privacyLevel !== 'normal') recovered.private = true
       const alreadySaved = latest && !latest.deleted_at && snapshotsEqual(
         snapshotDraft(recovered), snapshotDraft(draftFromEntry(latest)),
       )
@@ -891,7 +1345,7 @@ function flushDraftRecovery(): void {
   const current = draft.value
   const savedBaseline = baseline.value
   const recoverable = current && current.kind !== 'memory' && savedBaseline && (isDirty.value || hasConflict.value)
-    ? { draft: { ...current, sources: [] }, baseline: { ...savedBaseline, sources: [] } }
+    ? { draft: { ...current, sources: [], sourceReferences: [] }, baseline: { ...savedBaseline, sources: [] } }
     : undefined
   if (!recoverable && !recoveryMayExist) return
   recoveryMayExist = true
@@ -945,6 +1399,7 @@ async function openActiveEntry(id: string): Promise<void> {
     }
     draft.value = draftFromEntry(entry)
     baseline.value = snapshotDraft(draft.value)
+    editorMode.value = entry.kind === 'memory' ? 'source' : 'rich'
     editorDocumentKey.value = nextDocumentKey()
   } catch (error) {
     if (request !== entryRequest) {
@@ -995,6 +1450,7 @@ function startNewDraft(kind: EntryKind, journalDate?: string): void {
   if (kind === 'journal' && journalDate) next.eventDate = journalDate
   draft.value = next
   baseline.value = snapshotDraft(next)
+  editorMode.value = kind === 'memory' ? 'source' : 'rich'
   trashedEntry.value = null
   selectedId.value = null
   conflictMessage.value = ''
@@ -1009,9 +1465,8 @@ async function requestNewEntry(kind: EntryKind, journalDate?: string): Promise<v
     return
   }
   navigationOpen.value = false
-  if (kindFilter.value !== 'all' && kindFilter.value !== kind) {
-    kindFilter.value = kind
-  }
+  browsingFilters.value = false
+  kindFilter.value = kind
   startNewDraft(kind, journalDate)
 }
 
@@ -1036,6 +1491,9 @@ async function switchView(next: ViewMode): Promise<void> {
   }
   view.value = next
   clearEditor()
+  if (!compact.value) {
+    navigationCollapsed.value = false
+  }
   void nextTick(() => sidebar.value?.querySelector<HTMLButtonElement>('.library-heading button')?.focus())
   if (next === 'trash' && isReady.value) {
     void refreshLists()
@@ -1046,9 +1504,19 @@ async function selectEntry(entry: EntrySummary): Promise<void> {
   if (view.value !== 'active' || !isReady.value) {
     return
   }
+  if (assistantOpen.value) closeAssistant()
   if (draft.value?.id === entry.id) {
+    homeOpen.value = false
+    kindFilter.value = entry.kind
+    organizationView.value = 'active'
+    categoryFilter.value = ''
+    memoryTypeFilter.value = ''
+    searchText.value = ''
+    resetSearchFilters()
+    searchFiltersOpen.value = false
+    navigationOpen.value = false
+    navigationCollapsed.value = false
     if (compact.value) {
-      navigationOpen.value = false
       void nextTick(() => titleInput.value?.focus())
     }
     return
@@ -1057,6 +1525,15 @@ async function selectEntry(entry: EntrySummary): Promise<void> {
     return
   }
   navigationOpen.value = false
+  if (homeOpen.value && !homeList.value) {
+    kindFilter.value = entry.kind
+    searchText.value = ''
+    resetSearchFilters()
+    organizationView.value = 'active'
+    categoryFilter.value = ''
+    memoryTypeFilter.value = ''
+    navigationCollapsed.value = false
+  }
   await openActiveEntry(entry.id)
   if (compact.value) {
     titleInput.value?.focus()
@@ -1086,7 +1563,8 @@ async function selectTrashedEntry(entry: EntrySummary): Promise<void> {
 
 function closeNavigation(): void {
   navigationOpen.value = false
-  navigationButton.value?.focus()
+  if (homeOpen.value) railButton.value?.focus()
+  else navigationButton.value?.focus()
 }
 
 async function focusSearch(): Promise<void> {
@@ -1096,6 +1574,8 @@ async function focusSearch(): Promise<void> {
   if (compact.value) {
     propertiesOpen.value = false
     navigationOpen.value = true
+  } else if (navigationCollapsed.value) {
+    navigationCollapsed.value = false
   }
   await nextTick()
   searchInput.value?.focus()
@@ -1135,20 +1615,28 @@ async function nextSearchPage(): Promise<void> {
   }
 }
 
+function focusNavigationTarget(): void {
+  const target =
+    sidebar.value?.querySelector<HTMLElement>('[aria-current="true"]') ??
+    sidebar.value?.querySelector<HTMLElement>('.entry-open:not(:disabled)') ??
+    sidebar.value?.querySelector<HTMLElement>('.library-heading button')
+  target?.focus()
+}
+
 function toggleNavigation(): void {
-  if (navigationOpen.value) {
-    closeNavigation()
+  railOpen.value = false
+  if (compact.value) {
+    if (navigationOpen.value) {
+      closeNavigation()
+      return
+    }
+    propertiesOpen.value = false
+    navigationOpen.value = true
+    void nextTick(focusNavigationTarget)
     return
   }
-  propertiesOpen.value = false
-  navigationOpen.value = true
-  void nextTick(() => {
-    const target =
-      sidebar.value?.querySelector<HTMLElement>('[aria-current="true"]') ??
-      sidebar.value?.querySelector<HTMLElement>('.entry-open:not(:disabled)') ??
-      sidebar.value?.querySelector<HTMLElement>('.library-heading button')
-    target?.focus()
-  })
+  navigationCollapsed.value = !listHidden.value
+  if (homeOpen.value) homeList.value = !navigationCollapsed.value
 }
 
 function handleLibraryKeys(event: KeyboardEvent): void {
@@ -1214,15 +1702,23 @@ function runFileCommand(command: string): void {
   switch (command) {
     case 'save': void saveDraft(); break
     case 'import': void handleImport('files'); break
+    case 'chat_import': extensionPage.value = 'chat_import'; break
+    case 'offsite': extensionPage.value = 'offsite'; break
+    case 'access': extensionPage.value = 'access'; break
+    case 'folder-watch': folderWatchOpen.value = true; break
     case 'import-folder': void handleImport('folder'); break
     case 'import-clipboard': void openClipboardImport(); break
+    case 'import-web': openWebImport(); break
     case 'cloud-audit': cloudAuditOpen.value = true; break
     case 'model-settings': modelSettingsOpen.value = true; break
     case 'auto-organization': autoOrganizationOpen.value = true; break
     case 'export': void handleExport(); break
     case 'backup': void handleBackup(); break
+    case 'encrypted-backup': backupPasswordMode.value = 'create'; break
     case 'backup-schedule': backupScheduleOpen.value = true; break
     case 'restore-backup': void handleRestoreBackup(); break
+    case 'restore-encrypted-backup': backupPasswordMode.value = 'restore'; break
+    case 'encrypt-library': void handleEncryptLibrary(); break
     case 'open-library': void handleOpenLibrary(); break
     case 'trash': void trashCurrent(); break
     case 'forget-memory': if (draft.value) void forgetSelectedMemory(draft.value); break
@@ -1256,8 +1752,13 @@ function runNewCommand(command: string): void {
 }
 
 function updateCompactMode(event: MediaQueryListEvent): void {
+  const hadSidebarFocus = Boolean(sidebar.value?.contains(document.activeElement))
+  railOpen.value = false
   compact.value = event.matches
   navigationOpen.value = false
+  if (hadSidebarFocus && (event.matches || navigationCollapsed.value)) {
+    void nextTick(() => navigationButton.value?.focus())
+  }
 }
 
 function handleKindChange(): void {
@@ -1280,16 +1781,23 @@ function applySavedEntry(
   target.createdAt = entry.created_at
   target.updatedAt = entry.updated_at
   target.deletedAt = entry.deleted_at
+  target.sourceReferences = entry.source_references ?? target.sourceReferences
 
   if (adoptContent) {
+    const privacyFloor = entry.privacy_floor ?? null
+    const privacyLevel = atLeastPrivacy(
+      entry.privacy_level ?? (entry.private ? 'local_only' : 'normal'),
+      privacyFloor,
+    )
     target.kind = entry.kind
     target.title = entry.title
     target.body = entry.body
     target.eventDate = entry.event_date ?? ''
     target.category = entry.category ?? ''
     target.tagsText = entry.tags.join('，')
-    target.private = entry.private
-    target.privacyLevel = entry.privacy_level ?? (entry.private ? 'local_only' : 'normal')
+    target.private = entry.private || privacyLevel !== 'normal'
+    target.privacyLevel = privacyLevel
+    target.privacyFloor = privacyFloor
     target.memoryType = entry.memory?.memory_type ?? ''
     target.nature = entry.memory?.nature ?? ''
     target.locked = entry.memory?.locked ?? false
@@ -1301,6 +1809,16 @@ function applySavedEntry(
       savedSnapshot.private = true
     }
     if (entry.memory) target.locked = entry.memory.locked
+    if (entry.privacy_floor !== undefined) {
+      target.privacyFloor = entry.privacy_floor
+      const privacyLevel = atLeastPrivacy(target.privacyLevel, entry.privacy_floor)
+      if (privacyLevel !== target.privacyLevel) {
+        target.privacyLevel = privacyLevel
+        target.private = true
+        savedSnapshot.privacyLevel = privacyLevel
+        savedSnapshot.private = true
+      }
+    }
     baseline.value = savedSnapshot
   }
 }
@@ -1328,6 +1846,10 @@ async function saveDraft(): Promise<void> {
     if (compact.value && propertiesOpen.value) closeProperties()
     void nextTick(() => memorySourcesEditor.value?.focusAdd())
     return
+  }
+  if (target.privacyFloor) {
+    target.privacyLevel = atLeastPrivacy(target.privacyLevel, target.privacyFloor)
+    if (target.privacyLevel !== 'normal') target.private = true
   }
 
   const savedSnapshot = snapshotDraft(target)
@@ -1487,6 +2009,13 @@ function showEntryRelationships(id: string): void {
   }
 }
 
+async function openGraphNode(node: { kind: 'entry' | 'entity'; id: string }) {
+  graphOrigin.value = null
+  await nextTick()
+  if (node.kind === 'entry') await openRelatedEntry(node.id)
+  else relationshipTarget.value = { entry: null, entityId: node.id }
+}
+
 async function openRelatedEntry(id: string): Promise<void> {
   relationshipTarget.value = null
   const entry = activeEntries.value.find((item) => item.id === id)
@@ -1543,7 +2072,7 @@ function openConversationsWorkspace(): void {
   conversationsOpen.value = true
 }
 
-async function openQuestionSource(source: { entry_id: string; version: number }): Promise<void> {
+async function openQuestionSource(source: { entry_id: string; version: number | null }): Promise<void> {
   questionsOpen.value = false
   conversationsOpen.value = false
   if (!isReady.value) {
@@ -1557,8 +2086,8 @@ async function openQuestionSource(source: { entry_id: string; version: number })
       return
     }
     await selectEntry(entry)
-    if (draft.value?.id === source.entry_id && entry.version !== source.version) {
-      setFeedback('引用原文在问答后有更新。', 'info')
+    if (draft.value?.id === source.entry_id && source.version !== null && entry.version !== source.version) {
+      setFeedback('引用原文已更新，可与保存时的片段对照。', 'info')
     }
   } catch {
     setFeedback('引用条目已不可用，请重新查找资料。', 'error')
@@ -1831,14 +2360,26 @@ function trapDialogFocus(event: KeyboardEvent): void {
 
 function handleWindowKeydown(event: KeyboardEvent): void {
   if (preparingRecovery.value) return
-  if (event.defaultPrevented || event.isComposing || document.querySelector('dialog[open]')) {
+  if (event.defaultPrevented || event.isComposing || document.querySelector('dialog:modal')) {
     return
   }
   if (libraryActionBusy.value || backupBusy.value) {
     return
   }
   if (event.key === 'Escape') {
-    if (importDialogOpen.value) {
+    if (assistantOpen.value) {
+      event.preventDefault()
+      closeAssistant()
+    } else if (railOpen.value) {
+      event.preventDefault()
+      toggleRail()
+    } else if (workspacePage.value) {
+      event.preventDefault()
+      void leaveWorkspacePage()
+    } else if (management.value) {
+      event.preventDefault()
+      management.value = null
+    } else if (importDialogOpen.value) {
       event.preventDefault()
       closeImportDialog()
     } else if (navigationOpen.value) {
@@ -1854,24 +2395,30 @@ function handleWindowKeydown(event: KeyboardEvent): void {
     return
   }
   switch (event.key.toLowerCase()) {
-    case 'f':
+    case 'k':
       if (!event.shiftKey) {
         event.preventDefault()
         if (!event.repeat) {
-          void focusSearch()
+          void openAssistant(assistantContextTitle.value ? 'current' : 'knowledge')
         }
+      }
+      break
+    case 'f':
+      if (!event.shiftKey) {
+        event.preventDefault()
+        if (!event.repeat) void searchFromBar()
       }
       break
     case 'n':
       event.preventDefault()
       if (!event.repeat) {
-        void requestNewEntry(event.shiftKey ? 'journal' : 'note')
+        void newFromBar(event.shiftKey ? 'journal' : 'note')
       }
       break
     case 's':
       if (!event.shiftKey) {
         event.preventDefault()
-        if (!event.repeat && !navigationOpen.value) {
+        if (!event.repeat && !navigationOpen.value && !workspacePage.value && !management.value) {
           void saveDraft()
         }
       }
@@ -1922,6 +2469,38 @@ async function handleImport(mode: ImportMode): Promise<void> {
   } finally {
     importBusy.value = false
     importProgress.value = null
+    if (importDialogOpen.value) void nextTick(() => importCloseRef.value?.focus())
+  }
+}
+
+function openWebImport(): void {
+  if (!isReady.value || libraryActionBusy.value || libraryWriteBusy.value || fileTransferBusy.value) return
+  webImportUrl.value = ''
+  webImportError.value = ''
+  webImportDialog.value?.showModal()
+}
+
+async function submitWebImport(): Promise<void> {
+  const url = webImportUrl.value.trim()
+  if (!url || !isReady.value || libraryActionBusy.value || libraryWriteBusy.value || fileTransferBusy.value) return
+  importBusy.value = true
+  webImportError.value = ''
+  try {
+    const result = await importWebPage(url)
+    if (result.status === 'failed') {
+      const detail = result.detail ?? ''
+      webImportError.value = webImportErrorText[detail] ?? importErrorText[detail] ?? '网页导入失败，请重试。'
+      return
+    }
+    restoredImportIds.value = []
+    await refreshLists()
+    webImportDialog.value?.close()
+    webImportUrl.value = ''
+    openImportDialog([result])
+  } catch (error) {
+    webImportError.value = `网页导入未完成。 ${describeError(error)}`
+  } finally {
+    importBusy.value = false
     if (importDialogOpen.value) void nextTick(() => importCloseRef.value?.focus())
   }
 }
@@ -2087,6 +2666,7 @@ async function loadLibraryPath(): Promise<void> {
     if (path) {
       libraryPath.value = path
       libraryPathError.value = false
+      await loadLibraryEncryption()
     } else {
       libraryPathError.value = true
     }
@@ -2097,8 +2677,23 @@ async function loadLibraryPath(): Promise<void> {
   }
 }
 
+async function loadLibraryEncryption(): Promise<void> {
+  const request = ++libraryEncryptionRequest
+  try {
+    const encrypted = await workspaceIsEncrypted()
+    if (request === libraryEncryptionRequest) {
+      libraryEncrypted.value = encrypted === true
+    }
+  } catch {
+    if (request === libraryEncryptionRequest) {
+      libraryEncrypted.value = false
+    }
+  }
+}
+
 function resetLibraryState(): void {
   listRequest += 1
+  libraryEncryptionRequest += 1
   listLoading.value = false
   listError.value = ''
   activeEntries.value = []
@@ -2127,7 +2722,11 @@ function resetLibraryState(): void {
   cloudAuditOpen.value = false
   modelSettingsOpen.value = false
   autoOrganizationOpen.value = false
+  extensionPage.value = null
+  folderWatchOpen.value = false
+  folderWatching.value = false
   backupScheduleOpen.value = false
+  backupPasswordMode.value = null
   summaryTarget.value = null
   memoryCandidateTarget.value = null
   importDialogOpen.value = false
@@ -2136,16 +2735,19 @@ function resetLibraryState(): void {
   restoringImportId.value = null
 }
 
-async function switchLibrary(restored: boolean): Promise<void> {
+async function switchLibrary(
+  restored: boolean,
+  label = restored ? '恢复的资料库' : '其他资料库',
+): Promise<void> {
   if (libraryActionBusy.value || libraryWriteBusy.value || (!restored && fileTransferBusy.value)) {
     return
   }
-  if (!(await confirmDiscardIfNeeded(restored ? '打开恢复的资料库' : '打开其他资料库'))) {
+  if (!(await confirmDiscardIfNeeded(`打开${label}`))) {
     return
   }
 
   libraryActionBusy.value = true
-  switchingMessage.value = restored ? '正在打开恢复的资料库…' : '正在切换资料库…'
+  switchingMessage.value = restored ? `正在打开${label}…` : '正在切换资料库…'
   void nextTick(() => switchingOverlay.value?.focus())
   try {
     const result = await openWorkspaceLibrary(restored)
@@ -2183,53 +2785,68 @@ async function switchLibrary(restored: boolean): Promise<void> {
   }
 }
 
-function confirmPrivateBackup(): Promise<boolean> {
+function confirmBackupPassword(password: string): void {
+  const mode = backupPasswordMode.value
+  backupPasswordMode.value = null
+  if (mode === 'create') {
+    void handleBackup(password)
+  } else if (mode === 'restore') {
+    void handleRestoreBackup(password)
+  }
+}
+
+function confirmPrivateBackup(encrypted = false): Promise<boolean> {
   return askConfirmation(
     '确认备份私密内容',
-    '资料库中包含私密内容，完整备份文件未经加密。继续后请再次选择保存位置。',
+    encrypted
+      ? '加密备份将包含私密内容。继续后请再次选择保存位置。'
+      : '资料库中包含私密内容，完整备份文件未经加密。继续后请再次选择保存位置。',
     '继续备份',
   )
 }
 
-function describeBackup(result: BackupOutcome, action: '备份' | '恢复'): string {
+function describeBackup(result: BackupOutcome, action: '备份' | '恢复', encrypted = false): string {
   const counts = `${result.entries} 条条目，${result.originals} 个原件`
   if (action === '恢复') {
-    return `已从备份恢复 ${counts} 到：${result.path}。原资料库仍然保留。`
+    return `已从${encrypted ? '加密备份' : '备份'}恢复 ${counts} 到：${result.path}。原资料库仍然保留。`
   }
-  return `已创建完整备份（${counts}）：${result.path}`
+  return `已创建${encrypted ? '加密备份' : '完整备份'}（${counts}）：${result.path}`
 }
 
-async function handleBackup(): Promise<void> {
+async function handleBackup(password?: string): Promise<void> {
+  const encrypted = password !== undefined
   if (!isReady.value || fileTransferBusy.value || libraryActionBusy.value) {
     return
   }
 
   backupBusy.value = true
-  setFeedback('正在创建完整备份…')
+  setFeedback(encrypted ? '正在创建加密备份…' : '正在创建完整备份…')
   try {
-    const result = await backupWorkspace(false)
+    const result = await backupWorkspace(false, password)
     if (result === null) {
       setFeedback('已取消备份。')
       return
     }
-    setFeedback(describeBackup(result, '备份'), 'success')
+    setFeedback(describeBackup(result, '备份', encrypted), 'success')
   } catch (error) {
     if (!isWorkspaceError(error, 'PRIVATE_CONFIRMATION_REQUIRED')) {
       setFeedback(backupError(error), 'error')
       return
     }
-    if (!(await confirmPrivateBackup())) {
+    if (!(await confirmPrivateBackup(encrypted))) {
       setFeedback('已取消备份。')
       return
     }
-    setFeedback('正在创建完整备份（含私密内容），请再次选择保存位置…')
+    setFeedback(encrypted
+      ? '正在创建加密备份（含私密内容），请再次选择保存位置…'
+      : '正在创建完整备份（含私密内容），请再次选择保存位置…')
     try {
-      const result = await backupWorkspace(true)
+      const result = await backupWorkspace(true, password)
       if (result === null) {
         setFeedback('已取消备份。')
         return
       }
-      setFeedback(describeBackup(result, '备份'), 'success')
+      setFeedback(describeBackup(result, '备份', encrypted), 'success')
     } catch (retryError) {
       setFeedback(backupError(retryError), 'error')
     }
@@ -2240,7 +2857,10 @@ async function handleBackup(): Promise<void> {
 
 function backupError(error: unknown): string {
   if (isWorkspaceError(error, 'BACKUP_PATH_INVALID')) {
-    return '请选择当前资料库目录以外的 ZIP 保存位置。'
+    return '请选择当前资料库目录以外的保存位置。'
+  }
+  if (isWorkspaceError(error, 'BACKUP_PASSWORD_INVALID')) {
+    return '无法创建加密备份，请检查密码是否符合要求。'
   }
   if (isWorkspaceError(error, 'BACKUP_ORIGINAL_UNAVAILABLE')) {
     return '备份失败。资料库中的原件缺失或校验失败。'
@@ -2248,20 +2868,21 @@ function backupError(error: unknown): string {
   return '完整备份失败，请检查保存位置后重试。'
 }
 
-async function handleRestoreBackup(): Promise<void> {
+async function handleRestoreBackup(password?: string): Promise<void> {
+  const encrypted = password !== undefined
   if (!isReady.value || fileTransferBusy.value || libraryActionBusy.value) {
     return
   }
 
   restoreBackupBusy.value = true
-  setFeedback('正在从备份恢复…')
+  setFeedback(encrypted ? '正在从加密备份恢复…' : '正在从备份恢复…')
   try {
-    const result = await restoreWorkspaceBackup()
+    const result = await restoreWorkspaceBackup(password)
     if (result === null) {
       setFeedback('已取消恢复。')
       return
     }
-    setFeedback(describeBackup(result, '恢复'), 'success')
+    setFeedback(describeBackup(result, '恢复', encrypted), 'success')
     const openRestored = await askConfirmation(
       '恢复完成',
       `备份已恢复到：${result.path}\n\n原资料库仍然保留。选择「打开恢复的资料库」将切换到新资料库，未保存的修改会按提示处理；选择「取消」则留在当前资料库。`,
@@ -2271,14 +2892,80 @@ async function handleRestoreBackup(): Promise<void> {
       await switchLibrary(true)
     }
   } catch (error) {
-    const message = isWorkspaceError(error, 'RESTORE_UNSUPPORTED_VERSION')
-      ? '当前版本无法打开此备份。'
-      : isWorkspaceError(error, 'RESTORE_INVALID')
-        ? '备份校验失败，或选择的恢复位置不可用。'
-        : '从备份恢复失败，请检查恢复位置和磁盘空间。'
+    const message = isWorkspaceError(error, 'RESTORE_DECRYPT_FAILED') || isWorkspaceError(error, 'BACKUP_PASSWORD_INVALID')
+      ? '密码不正确，或加密备份已损坏。'
+      : isWorkspaceError(error, 'RESTORE_UNSUPPORTED_VERSION')
+        ? '当前版本无法打开此备份。'
+        : isWorkspaceError(error, 'BACKUP_PATH_INVALID') || isWorkspaceError(error, 'FILE_PATH_INVALID')
+          ? '请选择有效的备份文件和恢复位置。'
+          : isWorkspaceError(error, 'RESTORE_INVALID')
+            ? '备份校验失败，或选择的恢复位置不可用。'
+            : '从备份恢复失败，请检查恢复位置和磁盘空间。'
     setFeedback(message, 'error')
   } finally {
     restoreBackupBusy.value = false
+  }
+}
+
+function encryptLibraryError(error: unknown): string {
+  if (isWorkspaceError(error, 'LIBRARY_ALREADY_ENCRYPTED')) {
+    return '当前资料库已加密，不能重复创建加密副本。'
+  }
+  if (isWorkspaceError(error, 'BACKUP_PATH_INVALID') || isWorkspaceError(error, 'FILE_PATH_INVALID')) {
+    return '请选择有效的保存位置。'
+  }
+  if (isWorkspaceError(error, 'ENCRYPT_LIBRARY_FAILED') || isWorkspaceError(error, 'BACKUP_FAILED')) {
+    return '创建加密资料库副本失败，请检查保存位置和磁盘空间。'
+  }
+  return '创建加密资料库副本失败，请重试。'
+}
+
+function confirmEncryptLibrary(): Promise<boolean> {
+  return askConfirmation(
+    '创建加密资料库副本',
+    '将复制已保存的内容，包括私密资料和废纸篓。未保存的修改不在副本中。\n\n' +
+      '原资料库仍保持明文，不会被覆盖或删除。副本仅能在本机 Windows 当前账户下自动解锁，' +
+      '不会生成 Markdown 明文副本或每日 ZIP 备份。跨机使用请另行创建密码备份。导出操作仍可能产生明文。',
+    '选择位置并创建',
+  )
+}
+
+async function handleEncryptLibrary(): Promise<void> {
+  if (!isReady.value || fileTransferBusy.value || libraryActionBusy.value || libraryWriteBusy.value) {
+    return
+  }
+  if (libraryEncrypted.value) {
+    setFeedback('当前资料库已加密，不能重复创建加密副本。', 'error')
+    return
+  }
+  if (!(await confirmEncryptLibrary())) {
+    setFeedback('已取消创建加密资料库副本。')
+    return
+  }
+
+  encryptLibraryBusy.value = true
+  setFeedback('正在创建加密资料库副本…')
+  try {
+    const result = await encryptWorkspaceLibrary()
+    if (result === null) {
+      setFeedback('已取消创建加密资料库副本。')
+      return
+    }
+    const counts = `${result.entries} 条条目，${result.originals} 个原件`
+    setFeedback(`已创建加密资料库副本（${counts}）：${result.path}`, 'success')
+    const openEncrypted = await askConfirmation(
+      '加密资料库副本已创建',
+      `加密副本已创建到：${result.path}\n\n原资料库仍保持明文。选择「打开加密资料库」将切换到新资料库，` +
+        '未保存的修改会按提示处理；选择「取消」则留在当前资料库。',
+      '打开加密资料库',
+    )
+    if (openEncrypted) {
+      await switchLibrary(true, '加密资料库')
+    }
+  } catch (error) {
+    setFeedback(encryptLibraryError(error), 'error')
+  } finally {
+    encryptLibraryBusy.value = false
   }
 }
 
@@ -2303,7 +2990,7 @@ watch([
 ], scheduleDraftRecovery)
 
 watch(editorDocumentKey, () => {
-  editorMode.value = 'source'
+  editorMode.value = draft.value?.kind === 'memory' ? 'source' : 'rich'
   propertiesOpen.value = false
   void nextTick(() => {
     if (documentScroll.value) {
@@ -2333,26 +3020,32 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app-shell">
-    <header class="commandbar" aria-label="工作区命令" :inert="libraryActionBusy || backupBusy || preparingRecovery || importDialogOpen">
-      <button
-        ref="navigationButton"
-        type="button"
-        class="command-button compact-navigation"
-        aria-controls="library"
-        :aria-expanded="navigationOpen"
-        :disabled="importDialogOpen"
-        @click="toggleNavigation"
-      >
-        <span class="symbol" aria-hidden="true">&#xE700;</span>
-        <span class="visually-hidden">条目列表</span>
-      </button>
-      <WorkspaceMenu label="文件" :items="fileCommands" @select="runFileCommand" />
-      <span class="commandbar__divider" aria-hidden="true"></span>
-      <WorkspaceMenu label="新建" :items="newEntryCommands" @select="runNewCommand" />
-    </header>
-
-    <div class="workspace" :inert="libraryActionBusy || backupBusy || preparingRecovery || importDialogOpen">
+  <div class="app-shell" :class="{ 'App--home': activePage === 'home', 'App--journal': activePage === 'journal', 'App--knowledge': activePage === 'knowledge' }">
+    <DesktopTopBar
+      :active="activePage"
+      :counts="{ journal: activeEntries.filter(entry => entry.kind === 'journal').length, knowledge: activeEntries.filter(entry => entry.kind === 'note').length }"
+      :quick-items="quickEntryCommands"
+      :disabled="preparingRecovery || libraryActionBusy || backupBusy || encryptLibraryBusy || importDialogOpen"
+      :search-disabled="!isReady"
+      @home="navigate('home')"
+      @journal="navigate('journal')"
+      @knowledge="navigate('knowledge')"
+      @search="openAssistant(assistantContextTitle ? 'current' : 'knowledge')"
+      @quick="topQuick"
+      @settings="navigate('settings')"
+    />
+    <ManagementPage v-if="management" :key="management" :page="management" :commands="fileCommands"
+      :inert="railOpen || libraryActionBusy || backupBusy || encryptLibraryBusy || importDialogOpen" @run="runFileCommand" />
+    <div
+      v-show="!management"
+      class="workspace"
+      :class="{
+        'workspace--collapsed': !compact && listHidden,
+        'workspace--journal': !homeOpen && activePage === 'journal',
+        'workspace--knowledge': !homeOpen && activePage === 'knowledge',
+      }"
+      :inert="!!workspacePage || railOpen || libraryActionBusy || backupBusy || encryptLibraryBusy || preparingRecovery || importDialogOpen"
+    >
       <button
         v-if="compact && navigationOpen"
         class="navigation-scrim"
@@ -2361,6 +3054,28 @@ onBeforeUnmount(() => {
         aria-label="关闭条目列表"
         @click="closeNavigation"
       ></button>
+
+      <KnowledgeCollections
+        v-if="!homeOpen && view === 'active' && activePage === 'knowledge'"
+        :entries="activeEntries"
+        :organization="organization"
+        :active-category="categoryFilter"
+        :organization-view="organizationView"
+        :ready="isReady"
+        :busy="libraryWriteBusy || fileTransferBusy"
+        :pending-organization="automaticPendingCount"
+        :trash-count="trashedEntries.length"
+        @category="categoryFilter = $event"
+        @organization="organizationView = $event"
+        @import="navigate('import')"
+        @new-note="requestNewEntry('note')"
+        @organize="openOrganization"
+        @auto-organize="openAutomaticOrganization"
+        @trash="switchView('trash')"
+        @entities="navigate('entities')"
+        @ask="openAssistant('knowledge')"
+        @tag="filterKnowledgeByTag"
+      />
 
       <aside
         id="library"
@@ -2371,7 +3086,7 @@ onBeforeUnmount(() => {
         @keydown="handleLibraryKeys"
       >
         <div class="library-heading">
-          <h1>{{ view === 'trash' ? '废纸篓' : '资料库' }}</h1>
+          <h1>{{ view === 'trash' ? '回收站' : kindFilter === 'all' ? '资料库' : pageLabels[kindFilter] }}</h1>
           <button
             v-if="view === 'trash'"
             type="button"
@@ -2384,39 +3099,35 @@ onBeforeUnmount(() => {
             v-else
             type="button"
             class="command-button library-add"
-            title="新建笔记 (Ctrl+N)"
-            aria-label="新建笔记"
-            @click="requestNewEntry('note')"
+             :title="kindFilter === 'journal' ? '新建日记' : kindFilter === 'memory' ? '新建记忆' : '新建笔记'"
+            @click="requestNewEntry(kindFilter === 'all' ? 'note' : kindFilter)"
           >
             <span class="symbol" aria-hidden="true">&#xE710;</span>
           </button>
         </div>
 
-        <div v-if="view === 'active'" class="library-entities">
-          <button type="button" class="command-button" :aria-current="homeOpen ? 'page' : undefined" @click="openHome">首页</button>
-          <button type="button" class="command-button" :disabled="!isReady || listLoading || !!listError" @click="journalCalendarOpen = true">日历</button>
-          <button type="button" class="command-button" :disabled="!isReady || listLoading || !!listError || libraryWriteBusy" @click="openOrganization">整理</button>
-          <button type="button" class="command-button" :disabled="!isReady" @click="relationshipTarget = { entry: null }">实体</button>
-          <button type="button" class="command-button" :disabled="!isReady" @click="openTimelineWorkspace">时间线</button>
-          <button
-            type="button"
-            class="command-button"
-            :disabled="!isReady || fileTransferBusy || libraryActionBusy || libraryWriteBusy"
-            @click="openQuestionsWorkspace"
-          >
-            问答
-          </button>
-          <button
-            type="button"
-            class="command-button"
-            :disabled="!isReady || fileTransferBusy || libraryActionBusy || libraryWriteBusy"
-            @click="openConversationsWorkspace"
-          >
-            对话
-          </button>
+        <JournalCalendar v-if="view === 'active' && kindFilter === 'journal' && !showingSearch" inline
+          :today="localToday()" :active-date="draft?.eventDate" :entries="activeEntries"
+          @open-entry="selectEntry" @write-journal="writeCalendarJournal" />
+        <nav v-if="!homeOpen && view === 'active' && activePage === 'journal'" class="journal-revisit-nav" aria-label="日记回望">
+          <button type="button" data-revisit-trigger="time" @click="openRevisit('time', $event)"><NavIcon name="timeline" /><span>时间</span></button>
+          <button type="button" data-revisit-trigger="memory" :aria-pressed="kindFilter === 'memory'" @click="openRevisit('memory', $event)"><NavIcon name="memory" /><span>记忆</span></button>
+          <button type="button" data-revisit-trigger="relations" @click="openRevisit('relations', $event)"><NavIcon name="graph" /><span>关系</span></button>
+          <button type="button" data-revisit-trigger="review" @click="openRevisit('review', $event)"><NavIcon name="reports" /><span>回顾</span></button>
+        </nav>
+        <div v-if="view === 'active' && kindFilter === 'memory'" class="section-actions">
+          <button type="button" class="button" :disabled="!isReady" @click="navigate('review')">待审核记忆</button>
+          <button type="button" class="button" @click="requestNewEntry('memory')">新建记忆</button>
         </div>
-
-        <div v-if="view === 'active'" class="library-search">
+        <div v-if="view === 'active' && !homeOpen" class="section-actions shelf-controls">
+          <template v-if="kindFilter !== 'journal'">
+            <button v-for="tab in shelfTabs" :key="tab.id" type="button" class="button"
+              :aria-pressed="organizationView === tab.id" @click="organizationView = tab.id">{{ tab.label }}</button>
+          </template>
+          <button class="command-button" type="button" :aria-expanded="browsingFilters"
+            @click="browsingFilters = !browsingFilters"><NavIcon name="search" />筛选</button>
+        </div>
+        <div v-show="browsingFilters || homeOpen" v-if="view === 'active'" class="library-search">
           <form class="search-box" role="search" aria-label="搜索资料库" @submit.prevent="runSearch()">
             <span class="symbol search-icon" aria-hidden="true">&#xE721;</span>
             <input
@@ -2455,7 +3166,7 @@ onBeforeUnmount(() => {
           语义检索仅在本机运行，比较标题和正文开头，按相似度最多显示 50 条。
         </p>
 
-        <div v-if="view === 'active'" class="library-filters" role="group" aria-label="条目类型筛选">
+        <div v-if="view === 'active' && (browsingFilters || homeOpen)" class="library-filters" role="group" aria-label="条目类型筛选">
           <button
             v-for="filter in kindFilters"
             :key="filter.id"
@@ -2467,7 +3178,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div v-if="view === 'active'" class="library-organization">
+        <div v-if="view === 'active' && (browsingFilters || homeOpen)" class="library-organization">
           <select v-model="organizationView" aria-label="整理状态">
             <option value="active">未归档</option>
             <option value="favorite">收藏</option>
@@ -2484,7 +3195,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="library-rows" :aria-busy="showingSearch ? searchBusy : listLoading">
-          <div v-if="view === 'active' && searchFiltersOpen" id="search-filters" class="search-filters">
+          <div v-if="view === 'active' && searchFiltersOpen && (browsingFilters || homeOpen)" id="search-filters" class="search-filters">
             <label for="search-date-from">事件日期起</label>
             <input id="search-date-from" v-model="searchDateFrom" type="date" />
             <label for="search-date-to">事件日期止</label>
@@ -2545,9 +3256,7 @@ onBeforeUnmount(() => {
                 :title="entry.title"
                 @click="view === 'active' ? selectEntry(entry) : selectTrashedEntry(entry)"
               >
-                <span class="entry-glyph symbol" aria-hidden="true">
-                  {{ entry.kind === 'journal' ? '\uE787' : '\uE7C3' }}
-                </span>
+                <span class="entry-glyph" :class="entry.kind"><NavIcon :name="entry.kind" /></span>
                 <span class="entry-text">
                   <span class="entry-title">{{ entry.title || '未命名条目' }}</span>
                   <span class="entry-detail">
@@ -2576,14 +3285,8 @@ onBeforeUnmount(() => {
         </div>
 
         <footer class="library-footer">
-          <button
-            v-if="view === 'active'"
-            type="button"
-            class="command-button"
-            @click="switchView('trash')"
-          >
-            <span class="symbol" aria-hidden="true">&#xE74D;</span>
-            废纸篓
+          <button v-if="view === 'active'" class="command-button" type="button" :disabled="tools[1].disabled" @click="navigate('organize')">
+            <NavIcon name="auto" />批量整理
           </button>
           <span v-if="showingSearch" class="library-count" role="status">
             <template v-if="!searchBusy && !searchError && isReady">
@@ -2596,17 +3299,27 @@ onBeforeUnmount(() => {
 
       <main class="reading-area" :inert="compact && navigationOpen">
         <WorkspaceHome
+          ref="home"
           v-if="homeOpen"
           :entries="recentEntries"
           :ready="isReady"
           :loading="listLoading"
           :error="listError"
           @open-entry="selectEntry"
-          @review="reviewOpen = true"
+          :can-import="isReady && !fileTransferBusy"
+          @import="navigate('import')"
+          @timeline="openRevisit('time')"
+          @review="openRevisit('review')"
+          @relations="openRevisit('relations')"
+          @ask="openAssistant('knowledge')"
+          @organize="openOrganization"
+          @auto-organize="openAutomaticOrganization"
           @new-journal="requestNewEntry('journal')"
           @new-note="requestNewEntry('note')"
           @retry="refreshLists"
-        />
+        >
+          <ReviewReports v-if="!standaloneReport" ref="reports" :entries="recentEntries" :ready="isReady" @open-entry="selectEntry" />
+        </WorkspaceHome>
         <div v-else-if="entryLoading" class="pane-message" role="status" aria-busy="true">
           正在打开条目…
         </div>
@@ -2618,62 +3331,6 @@ onBeforeUnmount(() => {
         </div>
 
         <template v-else-if="draft && view === 'active'">
-          <div class="document-toolbar" aria-label="条目命令">
-            <div class="document-modes" role="group" aria-label="正文显示方式">
-              <button type="button" :aria-pressed="editorMode === 'source'" @click="editorMode = 'source'">编辑</button>
-              <button v-if="draft.kind !== 'memory'" type="button" :aria-pressed="editorMode === 'rich'" @click="editorMode = 'rich'">富文本</button>
-              <button type="button" :aria-pressed="editorMode === 'preview'" @click="editorMode = 'preview'">预览</button>
-            </div>
-            <div class="document-actions">
-              <button v-if="draft.id" type="button" class="command-button" :disabled="!isReady || saving" @click="showEntryRelationships(draft.id)">关系</button>
-              <button
-                v-if="draft.kind !== 'memory'"
-                type="button"
-                class="command-button"
-                :disabled="summaryUnavailableReason !== ''"
-                :title="summaryUnavailableReason || '在当前已保存版本上使用摘要，可切换本地演练'"
-                :aria-label="summaryUnavailableReason ? `摘要不可用：${summaryUnavailableReason}` : '摘要'"
-                @click="openSummaryWorkspace"
-              >
-                摘要
-              </button>
-              <button
-                v-if="draft.kind !== 'memory'"
-                type="button"
-                class="command-button"
-                :disabled="memoryCandidateUnavailableReason !== ''"
-                :title="memoryCandidateUnavailableReason || '从当前已保存的原文中选段生成记忆候选'"
-                :aria-label="memoryCandidateUnavailableReason ? `记忆候选不可用：${memoryCandidateUnavailableReason}` : '记忆候选'"
-                @click="openMemoryCandidateWorkspace"
-              >
-                记忆候选
-              </button>
-              <button v-if="draft.id && draft.kind === 'memory'" type="button" class="command-button" :disabled="!isReady || saving || memoryBusy" @click="evolutionId = draft.id">演变</button>
-              <button v-if="draft.id" type="button" class="command-button" :disabled="!isReady || saving || memoryBusy" @click="showEntryHistory(draft)">历史</button>
-              <button
-                ref="propertiesButton"
-                type="button"
-                class="command-button"
-                aria-label="属性"
-                aria-controls="entry-properties"
-                :aria-expanded="propertiesOpen"
-                @click="toggleProperties"
-              >
-                <span class="symbol" aria-hidden="true">&#xE946;</span>属性
-              </button>
-              <button
-                type="submit"
-                form="entry-form"
-                class="button button--primary"
-                :disabled="!canSave"
-                :aria-busy="saving"
-                title="Ctrl+S"
-              >
-                保存
-              </button>
-            </div>
-          </div>
-
           <div v-if="conflictMessage" class="document-warning" role="alert">
             <span>{{ conflictMessage }}</span>
             <button type="button" class="button" :disabled="!isReady" @click="reloadAfterConflict">重新加载</button>
@@ -2714,9 +3371,22 @@ onBeforeUnmount(() => {
               </label>
               <div v-else class="property-field">
                 <label for="entry-privacy-level">隐私等级</label>
-                <select id="entry-privacy-level" v-model="draft.privacyLevel" @change="draft.private = draft.privacyLevel !== 'normal'">
-                  <option v-for="(label, level) in privacyLabels" :key="level" :value="level">{{ label }}</option>
+                <select
+                  id="entry-privacy-level"
+                  v-model="draft.privacyLevel"
+                  :aria-describedby="privacyFloorLabel ? 'entry-privacy-floor' : undefined"
+                  @change="draft.private = draft.privacyLevel !== 'normal'"
+                >
+                  <option
+                    v-for="option in privacyOptions"
+                    :key="option.level"
+                    :value="option.level"
+                    :disabled="option.disabled"
+                  >{{ option.label }}</option>
                 </select>
+                <p v-if="privacyFloorLabel" id="entry-privacy-floor" class="privacy-floor-hint" role="note">
+                  此笔记由问答或对话派生并关联来源，最低隐私等级为「{{ privacyFloorLabel }}」，不能选择更低级别。
+                </p>
               </div>
               <template v-if="draft.kind === 'memory'">
                 <div class="property-field">
@@ -2740,19 +3410,15 @@ onBeforeUnmount(() => {
             </aside>
 
             <div ref="documentScroll" class="document-scroll" :inert="compact && propertiesOpen">
-              <form id="entry-form" class="document-sheet" aria-label="编辑条目" @submit.prevent="saveDraft">
-                <input
-                  id="entry-title"
-                  ref="titleInput"
-                  v-model="draft.title"
-                  class="document-title"
-                  type="text"
-                  maxlength="300"
-                  autocomplete="off"
-                  placeholder="无标题"
-                  aria-label="标题"
-                  @keydown.enter="focusBodyFromTitle"
-                />
+              <form id="entry-form" :key="editorDocumentKey" class="document-sheet" :class="{ 'journal-page': draft.kind === 'journal' }" aria-label="编辑条目" @submit.prevent="saveDraft">
+                <svg v-if="draft.kind === 'journal'" class="journal-route-art" viewBox="0 0 280 150" aria-hidden="true">
+                  <path class="journal-route-art__route" d="M16 116c29-34 52-34 77-18 24 16 43 12 66-10 20-19 44-32 71-26 18 4 31 15 42 31" />
+                  <circle cx="16" cy="116" r="4" />
+                  <circle cx="94" cy="98" r="4" />
+                  <circle cx="160" cy="88" r="4" />
+                  <circle cx="272" cy="93" r="4" />
+                  <path d="M5 132c48-10 94-14 138-9 47 5 90 4 132-8" />
+                </svg>
                 <div class="document-meta">
                   <span>{{ entryKindLabels[draft.kind] }}</span>
                   <span v-if="draft.kind === 'memory'">{{ draft.memoryType ? memoryTypeLabels[draft.memoryType] : '未分类' }}</span>
@@ -2765,7 +3431,125 @@ onBeforeUnmount(() => {
                   <span v-if="draft.private" class="document-private">
                     <span class="symbol" aria-hidden="true">&#xE72E;</span>{{ privacyLabels[draft.privacyLevel === 'normal' ? 'local_only' : draft.privacyLevel] }}
                   </span>
+                  <span v-if="privacyFloorLabel" class="document-floor" :title="`关联来源要求最低隐私等级：${privacyFloorLabel}`">
+                    来源保护：{{ privacyFloorLabel }}
+                  </span>
                 </div>
+                <input
+                  id="entry-title"
+                  ref="titleInput"
+                  v-model="draft.title"
+                  class="document-title"
+                  type="text"
+                  maxlength="300"
+                  autocomplete="off"
+                  placeholder="无标题"
+                  aria-label="标题"
+                  @keydown.enter="focusBodyFromTitle"
+                />
+                <div class="document-toolbar" aria-label="条目命令">
+                  <div class="document-modes" role="group" aria-label="正文显示方式">
+                    <button type="button" :aria-pressed="editorMode === 'source'" @click="editorMode = 'source'"><NavIcon name="journal" />编辑</button>
+                    <button v-if="draft.kind !== 'memory'" type="button" :aria-pressed="editorMode === 'rich'" @click="editorMode = 'rich'">富文本</button>
+                    <button type="button" :aria-pressed="editorMode === 'preview'" @click="editorMode = 'preview'">预览</button>
+                  </div>
+                  <div class="document-actions">
+                    <button
+                      type="button"
+                      class="command-button ask-context"
+                      :disabled="!isReady || fileTransferBusy || libraryWriteBusy"
+                      @click="openAssistant('current')"
+                    >
+                      <NavIcon name="assistant" />问问知迹
+                    </button>
+                    <button v-if="draft.id" type="button" class="command-button" :disabled="!isReady || saving" @click="showEntryRelationships(draft.id)">关系</button>
+                    <button
+                      v-if="draft.kind !== 'memory'"
+                      type="button"
+                      class="command-button"
+                      :disabled="summaryUnavailableReason !== ''"
+                      :title="summaryUnavailableReason || '在当前已保存版本上使用摘要，可切换本地演练'"
+                      :aria-label="summaryUnavailableReason ? `摘要不可用：${summaryUnavailableReason}` : '摘要'"
+                      @click="openSummaryWorkspace"
+                    >
+                      摘要
+                    </button>
+                    <button
+                      v-if="draft.kind !== 'memory'"
+                      type="button"
+                      class="command-button"
+                      :disabled="memoryCandidateUnavailableReason !== ''"
+                      :title="memoryCandidateUnavailableReason || '从当前已保存的原文中选段生成记忆候选'"
+                      :aria-label="memoryCandidateUnavailableReason ? `记忆候选不可用：${memoryCandidateUnavailableReason}` : '记忆候选'"
+                      @click="openMemoryCandidateWorkspace"
+                    >
+                      记忆候选
+                    </button>
+                    <button v-if="draft.id && draft.kind === 'memory'" type="button" class="command-button" :disabled="!isReady || saving || memoryBusy" @click="evolutionId = draft.id">演变</button>
+                    <button v-if="draft.id" type="button" class="command-button" :disabled="!isReady || saving || memoryBusy" @click="showEntryHistory(draft)"><NavIcon name="timeline" />历史</button>
+                    <button
+                      ref="propertiesButton"
+                      type="button"
+                      class="command-button"
+                      aria-label="属性"
+                      aria-controls="entry-properties"
+                      :aria-expanded="propertiesOpen"
+                      @click="toggleProperties"
+                    >
+                      <span class="symbol" aria-hidden="true">&#xE946;</span>属性
+                    </button>
+                    <button
+                      type="submit"
+                      form="entry-form"
+                      class="button button--primary"
+                      :disabled="!canSave"
+                      :aria-busy="saving"
+                      title="Ctrl+S"
+                    >
+                      保存
+                    </button>
+                  </div>
+                </div>
+                <section
+                  v-if="draft.kind === 'note' && draft.sourceReferences.length"
+                  class="entry-sources"
+                  aria-labelledby="entry-sources-heading"
+                >
+                  <header class="entry-sources__heading">
+                    <h2 id="entry-sources-heading">来源</h2>
+                    <span>转存问答或对话时保留的资料片段</span>
+                  </header>
+                  <ul class="entry-sources__list">
+                    <li
+                      v-for="(source, index) in draft.sourceReferences"
+                      :key="`${source.entry_id}-${source.version ?? 'legacy'}-${index}`"
+                      class="entry-source"
+                    >
+                      <div class="entry-source__meta">
+                        <span v-if="source.recorded_at">{{ formatLocalDate(source.recorded_at) }}</span>
+                        <span v-if="source.version !== null">第 {{ source.version }} 版</span>
+                        <span class="entry-source__status" :class="`entry-source__status--${source.status}`">
+                          {{ sourceStatusLabels[source.status] }}
+                        </span>
+                      </div>
+                      <button
+                        v-if="sourceCanOpen(source)"
+                        type="button"
+                        class="entry-source__title"
+                        @click="openQuestionSource(source)"
+                      >{{ source.title }}</button>
+                      <span v-else class="entry-source__title">{{ source.title }}</span>
+                      <p v-if="source.excerpt" class="entry-source__excerpt">
+                        <span v-if="source.status === 'changed'" class="entry-source__excerpt-label">保存时片段：</span>
+                        {{ source.excerpt }}
+                      </p>
+                      <p v-if="source.status === 'changed'" class="entry-source__hint">原文已更新，请打开现行原文核对。</p>
+                      <p v-else-if="source.status === 'unavailable'" class="entry-source__hint">来源已移至废纸篓，旧片段仍保留在此。</p>
+                      <p v-else-if="source.status === 'forgotten'" class="entry-source__hint">来源片段已遗忘，不再显示内容。</p>
+                      <p v-else-if="source.status === 'legacy'" class="entry-source__hint">旧版转存仅记录来源条目，不包含版本和片段。</p>
+                    </li>
+                  </ul>
+                </section>
                 <MemorySources
                   v-if="draft.kind === 'memory'"
                   :key="editorDocumentKey"
@@ -2781,6 +3565,28 @@ onBeforeUnmount(() => {
                   v-model="draft.body"
                   :mode="editorMode"
                 />
+                <section
+                  v-if="activePage === 'knowledge' && currentOrganizationResult?.result"
+                  class="entry-organization-suggestion"
+                  aria-labelledby="organization-suggestion-title"
+                >
+                  <header>
+                    <div>
+                      <p class="kicker">Suggested</p>
+                      <h2 id="organization-suggestion-title">资料整理建议</h2>
+                    </div>
+                    <span>第 {{ currentOrganizationResult.source_version }} 版</span>
+                  </header>
+                  <p>{{ currentOrganizationResult.result.summary }}</p>
+                  <div class="entry-organization-suggestion__meta">
+                    <span v-if="currentOrganizationResult.result.category">建议分类 · {{ currentOrganizationResult.result.category }}</span>
+                    <span v-for="tag in currentOrganizationResult.result.tags.slice(0, 6)" :key="tag"># {{ tag }}</span>
+                  </div>
+                  <p v-if="currentOrganizationResult.current_version !== currentOrganizationResult.source_version" class="entry-organization-suggestion__warning">
+                    原文已有更新，请核对后再决定是否采用这条建议。
+                  </p>
+                  <button type="button" @click="autoOrganizationOpen = true">查看并审核整理结果</button>
+                </section>
                 <EntryAttachments
                   v-if="draft.id && draft.kind !== 'memory'"
                   :key="draft.id"
@@ -2788,10 +3594,56 @@ onBeforeUnmount(() => {
                   :entry-id="draft.id"
                   :ready="isReady"
                   @busy="attachmentBusy = $event"
+                  @append="draft.body += $event"
                   @confirm-remove="removeEntryAttachment"
                 />
               </form>
             </div>
+
+            <aside v-if="activePage === 'journal' && !propertiesOpen" class="journal-context" aria-label="当前记录的关联内容">
+              <header class="journal-context__heading">
+                <div><p class="kicker">Nearby</p><h2>与这篇有关</h2></div>
+                <button type="button" data-revisit-trigger="memory" @click="openRevisit('memory', $event)">回望</button>
+              </header>
+
+              <section class="journal-context__card">
+                <p class="kicker">Context</p>
+                <h3>{{ draft.kind === 'memory' ? '这段记忆从原文中来' : '继续问这篇记录' }}</h3>
+                <p>{{ draft.tagsText ? `当前标签：${draft.tagsText}` : '还没有标签。添加标签后，相关记录会在这里更容易被找到。' }}</p>
+                <button type="button" @click="openAssistant('current')">问问知迹</button>
+              </section>
+
+              <button v-if="memoryPendingCount" type="button" class="journal-context__pending" @click="navigate('review')">
+                <span>待确认记忆</span>
+                <strong>{{ memoryPendingCount }}</strong>
+                <small>查看原文与来源</small>
+              </button>
+
+              <nav class="journal-context__links" aria-label="日记回望">
+                <button type="button" data-revisit-trigger="time" @click="openRevisit('time', $event)"><NavIcon name="timeline" />时间线</button>
+                <button type="button" data-revisit-trigger="relations" @click="openRevisit('relations', $event)"><NavIcon name="graph" />关系</button>
+                <button type="button" data-revisit-trigger="review" @click="openRevisit('review', $event)"><NavIcon name="reports" />回顾</button>
+              </nav>
+
+              <section class="journal-context__related" aria-labelledby="journal-related-title">
+                <header><h3 id="journal-related-title">相关记录</h3><span>{{ journalRelatedEntries.length }} 条</span></header>
+                <ul v-if="journalRelatedEntries.length">
+                  <li v-for="entry in journalRelatedEntries" :key="entry.id">
+                    <button type="button" @click="selectEntry(entry)">
+                      <NavIcon :name="entry.kind" />
+                      <span><strong>{{ entry.title || '未命名条目' }}</strong><small>{{ entry.category || entryKindLabels[entry.kind] }} · {{ formatLocalDate(entry.updated_at) }}</small></span>
+                    </button>
+                  </li>
+                </ul>
+                <p v-else>还没有共同分类或标签的相关记录。</p>
+              </section>
+
+              <svg class="journal-context__ornament" viewBox="0 0 220 82" aria-hidden="true">
+                <circle cx="176" cy="18" r="8"></circle>
+                <path d="M8 58c28-15 53-16 73-2 19 13 43 11 68-1 20-10 40-12 63-4"></path>
+                <path d="M14 69c31-9 61-8 89 0s54 8 105-2"></path>
+              </svg>
+            </aside>
           </div>
         </template>
 
@@ -2841,7 +3693,11 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-else class="pane-message pane-message--empty">
-          <template v-if="activeEntries.length">
+          <template v-if="kindFilter !== 'all' && !filteredEntries.length && !showingSearch">
+            <p>这里还没有{{ entryKindLabels[kindFilter] }}</p>
+            <button type="button" class="button button--primary" @click="requestNewEntry(kindFilter)">新建{{ entryKindLabels[kindFilter] }}</button>
+          </template>
+          <template v-else-if="activeEntries.length">
             <p>选择一个条目</p>
             <button v-if="compact" type="button" class="button" @click="toggleNavigation">打开条目列表</button>
           </template>
@@ -2854,6 +3710,8 @@ onBeforeUnmount(() => {
       </main>
     </div>
 
+    <ReviewReports v-if="standaloneReport" ref="reports" dialog-only :entries="recentEntries" :ready="isReady"
+      @close="standaloneReport = false" @open-entry="openRelatedEntry($event.id)" />
     <EntryHistory
       v-if="historyTarget"
       :entry-id="historyTarget.id"
@@ -2864,9 +3722,12 @@ onBeforeUnmount(() => {
       @restored="applyRestoredRevision"
     />
 
+    <RelationGraph v-if="graphOrigin" :origin="graphOrigin" @close="graphOrigin = null"
+      @open="openGraphNode" />
     <RelationshipsWorkspace
       v-if="relationshipTarget"
       :entry="relationshipTarget.entry"
+      :initial-entity="relationshipTarget.entityId"
       :entries="activeEntries"
       @close="relationshipTarget = null"
       @open-entry="openRelatedEntry"
@@ -2876,6 +3737,21 @@ onBeforeUnmount(() => {
       v-if="timelineOpen"
       @close="timelineOpen = false"
       @open-entry="openTimelineEntry"
+    />
+
+    <RevisitWorkspace
+      v-if="revisitOpen"
+      :entries="activeEntries"
+      :ready="isReady"
+      :current-entry="currentEntrySummary"
+      :initial-tab="revisitInitialTab"
+      @close="closeRevisit"
+      @open-entry="openEntryFromRevisit"
+      @memory-review="openMemoryReviewFromRevisit"
+      @timeline="openTimelineFromRevisit"
+      @graph="openGraphFromRevisit"
+      @reports="openReportsFromRevisit"
+      @new-memory="newMemoryFromRevisit"
     />
 
     <JournalCalendar
@@ -2899,13 +3775,28 @@ onBeforeUnmount(() => {
 
     <QuestionsWorkspace
       v-if="questionsOpen"
-      @close="questionsOpen = false"
+      @close="questionsOpen = false" @chat="navigate('chat')"
       @open-source="openQuestionSource"
+      @saved="refreshLists"
     />
 
     <Conversations
-      v-if="conversationsOpen"
-      @close="conversationsOpen = false"
+      v-if="assistantOpen"
+      key="assistant-dock"
+      presentation="dock"
+      :initial-scope="assistantScope"
+      :current-content-title="assistantContextTitle"
+      :current-content-id="currentEntrySummary?.id || ''"
+      :current-content-kind="currentEntrySummary?.kind"
+      @close="closeAssistant"
+      @questions="conversationsOpen = false; assistantOpen = false; questionsOpen = true"
+      @open-source="openQuestionSource"
+      @saved="refreshLists"
+    />
+    <Conversations
+      v-else-if="conversationsOpen"
+      key="conversations-page"
+      @close="conversationsOpen = false" @questions="navigate('questions')"
       @open-source="openQuestionSource"
       @saved="refreshLists"
     />
@@ -2914,7 +3805,13 @@ onBeforeUnmount(() => {
     <ModelSettings v-if="modelSettingsOpen" @close="modelSettingsOpen = false" />
     <AutomaticOrganization v-if="autoOrganizationOpen" @close="autoOrganizationOpen = false"
       @open-source="(source) => { autoOrganizationOpen = false; void openQuestionSource(source) }" />
+    <DesktopExtensions v-if="isReady && extensionPage" :page="extensionPage" :entries="activeEntries"
+      @close="extensionPage = null" @imported="refreshLists" />
+    <FolderWatch v-if="isReady" :key="libraryPath ?? ''" :open="folderWatchOpen"
+      @close="folderWatchOpen = false" @active="folderWatching = $event" @imported="refreshLists" />
     <BackupSchedule v-if="backupScheduleOpen" @close="backupScheduleOpen = false" />
+    <BackupPassword v-if="backupPasswordMode" :mode="backupPasswordMode"
+      @confirm="confirmBackupPassword" @close="backupPasswordMode = null" />
 
     <SummaryWorkspace
       v-if="summaryTarget"
@@ -2934,7 +3831,7 @@ onBeforeUnmount(() => {
       @open="openEvolutionEntry"
       @merged="applyMemoryMerge"
     />
-    <MemoryReview v-if="reviewOpen" :entries="activeEntries" @close="reviewOpen = false" @saved="refreshLists" />
+    <MemoryReview v-if="reviewOpen" :entries="activeEntries" @close="reviewOpen = false" @library="navigate('memory-library')" @saved="refreshLists" />
     <MemoryCandidateWorkspace
       v-if="memoryCandidateTarget"
       :entry-id="memoryCandidateTarget.entryId"
@@ -2952,11 +3849,12 @@ onBeforeUnmount(() => {
       <span
         v-if="libraryPath && !libraryPathError"
         class="library-location"
-        :title="`当前资料库：${libraryPath}`"
+        :title="`当前资料库：${libraryPath}${libraryEncrypted ? '（已加密）' : ''}`"
       >
         <span class="symbol" aria-hidden="true">&#xE8B7;</span>
         <span class="visually-hidden">当前资料库：</span>
         <span class="library-location__name">{{ libraryName }}</span>
+        <span v-if="libraryEncrypted" class="library-location__name">（已加密）</span>
       </span>
       <button
         v-else-if="libraryPathError && isReady"
@@ -2968,8 +3866,12 @@ onBeforeUnmount(() => {
         资料库路径不可用，重试
       </button>
       <span
+        :key="feedback?.text ?? 'idle'"
         class="status-feedback"
-        :class="{ 'status-feedback--error': feedback?.tone === 'error' }"
+        :class="{
+          'status-feedback--error': feedback?.tone === 'error',
+          'status-feedback--success': feedback?.tone === 'success',
+        }"
         :title="feedback?.text"
         role="status"
       >{{ feedback?.text }}</span>
@@ -2994,6 +3896,28 @@ onBeforeUnmount(() => {
           <button class="button" value="cancel" autofocus>取消</button>
           <button class="button button--primary" value="confirm">{{ confirmation.action }}</button>
         </div>
+      </form>
+    </dialog>
+
+    <dialog ref="webImportDialog" class="confirmation-dialog clipboard-dialog"
+      aria-labelledby="web-import-title" @cancel="importBusy && $event.preventDefault()">
+      <form @submit.prevent="submitWebImport">
+        <header class="dialog__header">
+          <h2 id="web-import-title">导入网址</h2>
+          <button type="button" class="button" :disabled="importBusy" @click="webImportDialog?.close()">取消</button>
+        </header>
+        <div class="dialog__body clipboard-fields">
+          <label for="web-import-url">公网网页地址</label>
+          <input id="web-import-url" v-model="webImportUrl" type="text" inputmode="url" maxlength="8192"
+            autocomplete="off" placeholder="https://example.org/" :disabled="importBusy" autofocus />
+          <p>提取网页正文并保存为私人笔记，同时保留原始 HTML。</p>
+          <p v-if="webImportError" role="alert">{{ webImportError }}</p>
+        </div>
+        <footer class="confirmation-dialog__actions">
+          <button type="submit" class="button button--primary" :disabled="importBusy || !webImportUrl.trim() || !isReady">
+            {{ importBusy ? '正在导入…' : '导入网页' }}
+          </button>
+        </footer>
       </form>
     </dialog>
 
@@ -3118,3 +4042,116 @@ onBeforeUnmount(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.privacy-floor-hint {
+  margin: -6px 0 14px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.document-floor {
+  display: inline-flex;
+  align-items: center;
+}
+
+.entry-sources {
+  margin: 0 0 20px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--chrome);
+}
+
+.entry-sources__heading {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.entry-sources__heading h2 {
+  margin: 0;
+  font-size: 13px;
+}
+
+.entry-sources__heading span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.entry-sources__list {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.entry-source {
+  display: grid;
+  gap: 4px;
+}
+
+.entry-source__meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.entry-source__status {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.entry-source__status--changed {
+  color: var(--warning);
+}
+
+.entry-source__status--unavailable,
+.entry-source__status--forgotten {
+  color: var(--error);
+}
+
+.entry-source__title {
+  justify-self: start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+span.entry-source__title {
+  color: inherit;
+  cursor: default;
+}
+
+.entry-source__excerpt {
+  margin: 2px 0 0;
+  padding-left: 10px;
+  border-left: 3px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+
+.entry-source__excerpt-label {
+  color: inherit;
+}
+
+.entry-source__hint {
+  margin: 2px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+</style>

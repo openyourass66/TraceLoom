@@ -43,6 +43,7 @@ from entries import VISIBLE_ENTRY, Workspace, read_connection
 from memories import _load_sources
 from model_settings import ModelSettings, select_profile
 from privacy import entry_privacy
+from redaction import redact_source, redact_text
 from relationships import UUID_PATTERN
 from summary_deepseek import (
     DEEPSEEK_MODEL,
@@ -72,6 +73,7 @@ class _CandidatePreview:
     created_at: float
     allow_private: bool = False
     profile_id: str | None = None
+    redact: bool = True
 
 
 class _CandidatePreviewCache:
@@ -112,6 +114,7 @@ class MemoryCandidatePreviewRequest(BaseModel):
     end: StrictInt
     allow_private: StrictBool = False
     profile_id: StrictStr | None = Field(default=None, max_length=36)
+    redact: StrictBool = True
 
     @field_validator("entry_id")
     @classmethod
@@ -406,6 +409,7 @@ def create_memory_candidates_router(
             payload.allow_private,
         )
         usage_snapshot = usage()
+        outbound = redact_source(source, payload.redact)
         profile = _try_load_profile(lambda: select_profile(model_settings, "memory_candidate", payload.profile_id, load_cloud))
 
         preview_id: str | None = None
@@ -417,6 +421,7 @@ def create_memory_candidates_router(
                 created_at=time.monotonic(),
                 allow_private=payload.allow_private,
                 profile_id=payload.profile_id,
+                redact=payload.redact,
             )
             previews.add(preview)
             preview_id = preview.preview_id
@@ -424,6 +429,7 @@ def create_memory_candidates_router(
         return {
             "preview_id": preview_id,
             "source": source,
+            "outbound": outbound,
             "provider": profile.provider if profile else SUMMARY_CLOUD_PROVIDER,
             "model": profile.model if profile else DEEPSEEK_MODEL,
             "endpoint": profile.url if profile else SUMMARY_CLOUD_ENDPOINT,
@@ -452,8 +458,8 @@ def create_memory_candidates_router(
         ) -> DeepSeekResult:
             return generate_cloud(
                 profile,
-                preview.source["title"],
-                preview.source["excerpt"],
+                redact_text(preview.source["title"], preview.redact),
+                redact_text(preview.source["excerpt"], preview.redact),
                 send_guard=send_guard,
             )
 

@@ -16,6 +16,7 @@ from memory_candidates import (
     create_memory_candidates_router,
 )
 from questions_test import expect_error, operation
+from redaction import EMAIL_MARKER, ID_CARD_MARKER, PHONE_MARKER
 from summary import SummaryBudgetRequest, SummaryStatusRequest, create_summary_router
 from summary_deepseek import DeepSeekConfigError, DeepSeekProfile, DeepSeekResult, suggest_memory
 from workspace_test import backend, call
@@ -142,6 +143,42 @@ def verify_workflow(root):
     response = {"candidate": {**CANDIDATE, "source": "model-invented"}}
     expect_error(lambda: generate(preview()), "CANDIDATE_INVALID_RESPONSE")
     print("PASS shared cloud ledger, one-use preview, no automatic save, locked memory and source attribution")
+
+    response = {"candidate": CANDIDATE}
+    redacted = write_entry(EntryCreate(
+        kind="note",
+        title="联系 test@example.com",
+        body="电话+86 138-0013-8000，证110101199003071234",
+    ))
+    redaction_preview = preview_operation(MemoryCandidatePreviewRequest(
+        entry_id=redacted["id"], version=redacted["version"],
+        start=0, end=len(redacted["body"]),
+    ))
+    assert redaction_preview["source"]["title"] == redacted["title"]
+    assert redaction_preview["source"]["excerpt"] == redacted["body"]
+    assert redaction_preview["outbound"]["title"].count(EMAIL_MARKER) == 1
+    assert PHONE_MARKER in redaction_preview["outbound"]["excerpt"]
+    assert ID_CARD_MARKER in redaction_preview["outbound"]["excerpt"]
+    for private_value in ("test@example.com", "138-0013-8000", "110101199003071234"):
+        assert private_value not in json.dumps(
+            {"title": redaction_preview["outbound"]["title"],
+             "excerpt": redaction_preview["outbound"]["excerpt"]}
+        )
+    redaction_result = generate(redaction_preview)
+    assert redaction_result["source"] == redaction_preview["source"]
+    assert calls[-1] == (
+        redaction_preview["outbound"]["title"],
+        redaction_preview["outbound"]["excerpt"],
+    )
+    raw_preview = preview_operation(MemoryCandidatePreviewRequest(
+        entry_id=redacted["id"], version=redacted["version"],
+        start=0, end=len(redacted["body"]), redact=False,
+    ))
+    assert raw_preview["outbound"]["title"] == redacted["title"]
+    assert raw_preview["outbound"]["excerpt"] == redacted["body"]
+    generate(raw_preview)
+    assert calls[-1] == (redacted["title"], redacted["body"])
+    print("PASS candidate preview keeps the raw source, exposes redacted outbound and dispatches the same text")
 
     moved = update_memory(saved["id"], memory_payload(
         preview(journal)["source"], MemoryUpdate, **CANDIDATE, expected_version=saved["version"],

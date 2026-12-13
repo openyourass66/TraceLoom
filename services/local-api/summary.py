@@ -36,6 +36,7 @@ from cloud_workflow import (
 from entries import VISIBLE_ENTRY, Workspace, read_connection
 from model_settings import ModelSettings, select_profile
 from privacy import entry_privacy
+from redaction import redact_source, redact_text
 from relationships import UUID_PATTERN
 from summary_deepseek import (
     DeepSeekConfigError,
@@ -92,6 +93,7 @@ class _Preview:
     fingerprint: str | None = None
     allow_private: bool = False
     profile_id: str | None = None
+    redact: bool = True
 
 
 class _PreviewCache:
@@ -215,6 +217,7 @@ class SummaryPreviewRequest(BaseModel):
     mode: SummaryMode = "simulation"
     allow_private: StrictBool = False
     profile_id: StrictStr | None = Field(default=None, max_length=36)
+    redact: StrictBool = True
 
     @field_validator("entry_id")
     @classmethod
@@ -414,6 +417,10 @@ def create_summary_router(
         return profile
 
     def generate_deepseek(preview: _Preview) -> dict[str, Any]:
+        # Keep the original snapshot for source checks, including when masking is enabled.
+        outbound_title = redact_text(preview.title, preview.redact)
+        outbound_excerpt = redact_text(preview.excerpt, preview.redact)
+
         def check() -> DeepSeekProfile:
             return checked_profile(preview)
 
@@ -421,7 +428,7 @@ def create_summary_router(
             profile: DeepSeekProfile, send_guard: SendGuard
         ) -> DeepSeekResult:
             return generate_cloud(
-                profile, preview.title, preview.excerpt, send_guard=send_guard
+                profile, outbound_title, outbound_excerpt, send_guard=send_guard
             )
 
         result, usage = run_cloud_request(
@@ -454,8 +461,8 @@ def create_summary_router(
                     preview.version,
                     preview.profile_id,
                     preview.fingerprint,
-                    preview.title,
-                    preview.excerpt,
+                    outbound_title,
+                    outbound_excerpt,
                 ),
                 text,
             )
@@ -517,6 +524,7 @@ def create_summary_router(
 
         if payload.mode == "deepseek":
             profile = load_cloud_profile(payload.profile_id)
+            outbound = redact_source(source, payload.redact)
             cached_text = None
             if not payload.allow_private:
                 cached_text = cloud_summaries.get(
@@ -526,8 +534,8 @@ def create_summary_router(
                         source["version"],
                         payload.profile_id,
                         profile.fingerprint,
-                        source["title"],
-                        source["excerpt"],
+                        outbound["title"],
+                        outbound["excerpt"],
                     )
                 )
             preview = _Preview(
@@ -542,6 +550,7 @@ def create_summary_router(
                 fingerprint=profile.fingerprint,
                 allow_private=payload.allow_private,
                 profile_id=payload.profile_id,
+                redact=payload.redact,
             )
             previews.add(preview)
             response = {
@@ -550,6 +559,7 @@ def create_summary_router(
                 "model": profile.model,
                 "endpoint": profile.url,
                 "source": source,
+                "outbound": outbound,
                 "estimated_points": preview.estimated_points,
                 "usage": usage_for("deepseek"),
                 "mode": "deepseek",

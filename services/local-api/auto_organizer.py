@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from cloud_workflow import open_cloud_ledger, run_cloud_request
 from entries import Workspace, read_connection, utc_now, write_transaction
 from model_settings import ModelSettings
+from redaction import redact_text
 from reports import ReportRequest, run_report
 from summary_deepseek import DeepSeekConfigError, DeepSeekProfile, organize
 from summary_usage import SummaryUsageUnavailable
@@ -186,7 +187,13 @@ class AutoOrganizer:
             return
 
         request_id = str(uuid.uuid4())
-        categories = json.loads(consent["categories"])
+        # Outbound text is always redacted.  A consent name that redaction would
+        # change is withheld from the model and from the allowed response set.
+        categories = [
+            name
+            for name in json.loads(consent["categories"])
+            if redact_text(name) == name
+        ]
         with write_transaction(self.workspace) as connection:
             connection.execute(
                 "INSERT INTO automatic_results (id, entry_id, source_version, status, updated_at) "
@@ -200,7 +207,13 @@ class AutoOrganizer:
             return self._profile(consent)
 
         def invoke(target, guard):
-            return self.generate(target, source["title"], source["excerpt"], categories, send_guard=guard)
+            return self.generate(
+                target,
+                redact_text(source["title"]),
+                redact_text(source["excerpt"]),
+                categories,
+                send_guard=guard,
+            )
 
         try:
             response, _usage = run_cloud_request(

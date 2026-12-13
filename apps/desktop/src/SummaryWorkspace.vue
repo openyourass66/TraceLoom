@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ModelPicker from './ModelPicker.vue'
+import RedactionToggle from './RedactionToggle.vue'
 import {
   summaryBudget,
   summaryCancel,
@@ -28,6 +29,7 @@ const dialog = ref<HTMLDialogElement | null>(null)
 const closeButton = ref<HTMLButtonElement | null>(null)
 const mode = ref<SummaryMode>(props.privacyLevel === 'local_only' ? 'simulation' : 'deepseek')
 const profileId = ref('')
+const redact = ref(true)
 const usage = ref<SummaryUsage | null>(null)
 const preview = ref<SummaryPreview | null>(null)
 const previewMode = ref<SummaryMode | null>(null)
@@ -57,6 +59,8 @@ const cachedText = computed(() => {
   if (!isCloud.value || previewMode.value !== mode.value) return ''
   return preview.value?.cached_text ?? ''
 })
+const previewTitle = computed(() => preview.value?.outbound?.title ?? preview.value?.source.title ?? '')
+const previewExcerpt = computed(() => preview.value?.outbound?.excerpt ?? preview.value?.source.excerpt ?? '')
 const busy = computed(() =>
   statusLoading.value || previewLoading.value || budgetSaving.value || generating.value,
 )
@@ -214,7 +218,7 @@ async function requestPreview(targetMode: SummaryMode = mode.value, consent = fa
   resultMode.value = null
   try {
     const next = await summaryPreview(props.entryId, props.version, targetMode,
-      consent || targetMode === 'simulation', profileId.value || undefined)
+      consent || targetMode === 'simulation', profileId.value || undefined, redact.value)
     if (ticket !== previewRequest || targetMode !== mode.value) {
       void summaryCancel(next.preview_id).catch(() => undefined)
       return
@@ -366,7 +370,10 @@ function closeDialog(): void {
   dialog.value?.close()
 }
 
-watch(profileId, () => {
+watch([profileId, redact], () => {
+  // Invalidate an in-flight preview so an older redaction choice cannot land.
+  previewRequest += 1
+  previewLoading.value = false
   revokePreview()
   result.value = null
   resultMode.value = null
@@ -427,6 +434,7 @@ onBeforeUnmount(() => {
         </div>
 
         <ModelPicker v-if="isCloud" v-model="profileId" task="summary" :disabled="busy" />
+        <RedactionToggle v-if="isCloud" v-model="redact" :disabled="busy" />
         <p v-if="isCloud" class="summary-simulation-note summary-cloud-note" role="note">
           <strong>云端摘要</strong> · 仅点击确认后才发送本预览
         </p>
@@ -553,11 +561,11 @@ onBeforeUnmount(() => {
               发送地址：{{ preview.endpoint }}
             </p>
             <div class="summary-source">
-              <p class="summary-source__label">原文标题</p>
-              <p class="summary-source__title">{{ preview.source.title || '未命名条目' }}</p>
-              <p class="summary-source__label">将发送的精确片段</p>
-              <pre v-if="preview.source.excerpt" class="summary-source__excerpt">{{ preview.source.excerpt }}</pre>
-              <p v-else class="summary-hint">将发送整条原文（未截取片段）。</p>
+              <p class="summary-source__label">{{ isCloud ? '将发送的标题' : '原文标题' }}</p>
+              <p class="summary-source__title">{{ previewTitle || '未命名条目' }}</p>
+              <p class="summary-source__label">{{ isCloud ? '将发送的精确片段' : '演练片段' }}</p>
+              <pre v-if="previewExcerpt" class="summary-source__excerpt">{{ previewExcerpt }}</pre>
+              <p v-else class="summary-hint">{{ isCloud ? '将发送整条原文（未截取片段）。' : '整条原文（未截取片段）。' }}</p>
             </div>
             <p v-if="isCloud && preview.source.start !== null && preview.source.end !== null" class="summary-hint">
               片段范围为第 {{ preview.source.start + 1 }}–{{ preview.source.end }} 个字符。
@@ -698,24 +706,24 @@ onBeforeUnmount(() => {
 .summary-simulation-note {
   margin: 0 0 12px;
   padding: 7px 10px;
-  border: 1px solid #cbd9e8;
+  border: 1px solid var(--border);
   border-radius: 4px;
   background: var(--active);
   color: var(--accent);
   font-size: 13px;
 }
 .summary-cloud-note {
-  border-color: #e2cfb2;
-  background: #fffaf1;
-  color: #71491f;
+  border-color: var(--warning-line);
+  background: var(--warning-bg);
+  color: var(--warning);
 }
 .summary-consent {
   margin: 10px 0 0;
   padding: 7px 10px;
-  border: 1px solid #e2cfb2;
+  border: 1px solid var(--warning-line);
   border-radius: 4px;
-  background: #fffaf1;
-  color: #71491f;
+  background: var(--warning-bg);
+  color: var(--warning);
   font-size: 12px;
   line-height: 1.6;
 }
@@ -754,18 +762,18 @@ onBeforeUnmount(() => {
   min-width: 0;
   min-height: 32px;
   padding: 3px 7px;
-  border: 1px solid #cbd3df;
+  border: 1px solid var(--border);
   border-radius: 4px;
   background: var(--surface);
 }
 .summary-budget__row input[aria-invalid="true"] { border-color: var(--error); }
 .summary-hint { margin: 5px 0 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-.summary-error { margin: 0 0 12px; padding: 8px 10px; border: 1px solid #e4bdbd; border-radius: 4px; background: #fff5f5; }
+.summary-error { margin: 0 0 12px; padding: 8px 10px; border: 1px solid var(--error-line); border-radius: 4px; background: var(--error-bg); }
 .summary-error p { margin: 0 0 7px; overflow-wrap: anywhere; }
 .summary-error p:last-child { margin-bottom: 0; }
 .summary-error-text { margin: 5px 0 0; color: var(--error); font-size: 13px; }
 .summary-notice { margin: 5px 0 0; color: var(--accent); font-size: 13px; }
-.summary-warning { margin: 8px 0 0; color: #71491f; font-size: 13px; overflow-wrap: anywhere; }
+.summary-warning { margin: 8px 0 0; color: var(--warning); font-size: 13px; overflow-wrap: anywhere; }
 .summary-empty { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .summary-empty .summary-hint { margin: 0; }
 .summary-preview h3,
@@ -798,9 +806,9 @@ onBeforeUnmount(() => {
 .summary-cache {
   margin-top: 10px;
   padding: 8px 10px;
-  border: 1px solid #e2cfb2;
+  border: 1px solid var(--warning-line);
   border-radius: 4px;
-  background: #fffaf1;
+  background: var(--warning-bg);
 }
 .summary-cache__text {
   margin: 0 0 6px;

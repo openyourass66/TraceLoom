@@ -18,11 +18,15 @@ from pathlib import Path
 from typing import BinaryIO
 
 import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from starlette.responses import JSONResponse
 
 from attachments import create_attachment_router
 from auto_organizer import AutoOrganizer, create_auto_organizer_router
+from folder_watch import FolderWatch
+from desktop_extensions import create_extensions_router
+from chat_import import create_chat_import_router
+from open_access import OpenAccess, PUBLIC_PATHS
 from backup_schedule import BackupSchedule, create_backup_schedule_router
 from cloud_audit import create_cloud_audit_router
 from entries import Workspace, WorkspaceError, create_entry_router, open_workspace
@@ -33,6 +37,7 @@ from model_settings import ModelSettings, create_model_settings_router
 from organization import create_organization_router
 from questions import create_questions_router
 from relationships import create_relationship_router
+from report_schedule import ReportSchedule, create_report_schedule_router
 from search import create_search_router
 from summary import create_summary_router
 from timeline import create_timeline_router
@@ -143,11 +148,20 @@ def create_app(
     usage_dir = summary_usage_dir or workspace.data_dir
     model_settings = ModelSettings(usage_dir)
     auto_organizer = AutoOrganizer(workspace, model_settings, usage_dir)
+    access = OpenAccess(workspace)
+    folder_watch = FolderWatch(workspace)
     backup_schedule = BackupSchedule(workspace)
+    report_schedule = ReportSchedule(workspace)
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
-        async with maintain_markdown(workspace), auto_organizer.lifespan(app), backup_schedule.lifespan():
+        async with (
+            maintain_markdown(workspace),
+            auto_organizer.lifespan(app),
+            folder_watch.lifespan(),
+            backup_schedule.lifespan(),
+            report_schedule.lifespan(),
+        ):
             yield
 
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=lifespan)
@@ -155,7 +169,12 @@ def create_app(
     @app.middleware("http")
     async def require_bearer(request: Request, call_next):
         authorization = request.headers.get("authorization", "").encode("latin-1")
-        if not hmac.compare_digest(authorization, expected_header):
+        if request.scope["path"] in PUBLIC_PATHS:
+            try:
+                access.authorize(request)
+            except HTTPException:
+                return JSONResponse({"detail": "unauthorized"}, status_code=401)
+        elif not hmac.compare_digest(authorization, expected_header):
             return JSONResponse({"detail": "unauthorized"}, status_code=401)
         return await call_next(request)
 
@@ -171,8 +190,13 @@ def create_app(
     app.include_router(create_relationship_router(workspace))
     app.include_router(create_timeline_router(workspace))
     app.include_router(create_workspace_files_router(workspace))
+    app.include_router(folder_watch.router())
+    app.include_router(access.router())
+    app.include_router(create_chat_import_router(workspace))
+    app.include_router(create_extensions_router(workspace))
     app.include_router(create_workspace_backup_router(workspace))
     app.include_router(create_backup_schedule_router(backup_schedule))
+    app.include_router(create_report_schedule_router(report_schedule))
     app.include_router(create_cloud_audit_router(workspace))
     app.include_router(create_search_router(workspace))
     app.include_router(create_model_settings_router(workspace, model_settings))

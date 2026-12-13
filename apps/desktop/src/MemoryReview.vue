@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useWorkspacePage } from './workspacePage'
 import { computed, onMounted, ref, watch } from 'vue'
 import {
   compareReview, type ReviewMatch, createMemory, dismissReview, getEntry, isWorkspaceError, memoryNatureLabels, memoryTypeLabels,
@@ -7,7 +8,8 @@ import {
 } from './workspace'
 
 const props = defineProps<{ entries: EntrySummary[] }>()
-const emit = defineEmits<{ close: []; saved: [] }>()
+const emit = defineEmits<{ library: []; close: []; saved: [] }>()
+const showPage = useWorkspacePage('memory')
 const dialog = ref<HTMLDialogElement>()
 const items = ref<PendingReview[]>([])
 const selected = ref('')
@@ -43,6 +45,28 @@ watch(current, async (row, _, onCleanup) => {
 })
 const canSave = computed(() => !busy.value && current.value?.source && topic.value &&
   title.value.trim() && body.value.trim() && (!targetId.value || target.value))
+
+const saveHint = computed(() => {
+  if (busy.value || !current.value?.source) return ''
+  if (!topic.value) return '请选择记忆类型。'
+  if (targetId.value) {
+    if (!target.value) return '合并目标尚未确认，请重新选择保存方式。'
+    if (!body.value.trim()) return '请填写要追加的内容。'
+  } else {
+    if (!title.value.trim()) return '请填写标题。'
+    if (!body.value.trim()) return '请填写记忆正文。'
+  }
+  return ''
+})
+
+function selectCandidate(id: string) {
+  notice.value = ''
+  reset(id)
+}
+
+function pickCandidate(event: Event) {
+  selectCandidate((event.target as HTMLSelectElement).value)
+}
 
 function reset(id: string) {
   selected.value = id
@@ -151,7 +175,7 @@ async function approve() {
 }
 
 onMounted(() => {
-  dialog.value?.showModal()
+  showPage(dialog.value)
   void load()
 })
 </script>
@@ -161,21 +185,36 @@ onMounted(() => {
     <dialog ref="dialog" class="confirmation-dialog reviews" aria-labelledby="review-title"
       @close="emit('close')" @cancel="busy && $event.preventDefault()">
       <header class="dialog__header">
-        <h2 id="review-title">待审核记忆 · {{ items.length }}</h2>
+        <h2 id="review-title">个人记忆</h2>
         <button class="button" :disabled="busy" @click="dialog?.close()">关闭</button>
       </header>
+      <div class="review-tabs">
+        <button class="button" aria-pressed="true" @click="load" :disabled="busy">待审核 {{ items.length }}</button>
+        <button class="button" :disabled="busy" @click="emit('library')">记忆库</button>
+      </div>
       <div class="dialog__body">
+        <div v-if="items.length" class="narrow-picker">
+          <label>候选记忆<select :value="selected" :disabled="busy" @change="pickCandidate">
+            <option v-for="item in items" :key="item.id" :value="item.id">
+              {{ item.source ? item.title : '来源不可用' }} · {{ new Date(item.created_at).toLocaleString() }}
+            </option>
+          </select></label>
+        </div>
+        <aside v-if="items.length">
+          <h3>候选记忆</h3>
+          <button v-for="item in items" :key="item.id" class="entry-open" :disabled="busy"
+            :aria-current="selected === item.id ? 'true' : undefined" @click="selectCandidate(item.id)">
+            <span class="entry-text">
+              <span class="entry-title">{{ item.source ? item.title : '来源不可用' }}</span>
+              <span class="entry-detail">{{ new Date(item.created_at).toLocaleString() }}</span>
+            </span>
+          </button>
+        </aside>
         <p v-if="notice" role="status">{{ notice }}</p>
-        <p v-if="error" role="alert">{{ error }}</p>
+        <p v-if="error" role="alert">{{ error }} <button v-if="!items.length" class="button" :disabled="busy" @click="load">重试</button></p>
         <p v-if="!items.length && !error">{{ busy ? '正在读取…' : '暂无待审核记忆。可从笔记或日记的「记忆候选」加入选段。' }}</p>
         <fieldset v-if="current" :disabled="busy">
-          <label>候选
-            <select :value="selected" @change="notice = ''; reset(($event.target as HTMLSelectElement).value)">
-              <option v-for="(item, i) in items" :key="item.id" :value="item.id">
-                {{ i + 1 }} · {{ item.source ? item.title : '来源不可用' }} · {{ new Date(item.created_at).toLocaleString() }}
-              </option>
-            </select>
-          </label>
+          <h3>审核详情</h3>
           <template v-if="current.source">
             <section>
               <strong>{{ current.source.title }} · 第 {{ current.source.version }} 版</strong>
@@ -226,6 +265,7 @@ onMounted(() => {
         </fieldset>
       </div>
       <footer v-if="current" class="confirmation-dialog__actions">
+        <p v-if="saveHint" class="save-hint" role="status">{{ saveHint }}</p>
         <button class="button" :disabled="busy" @click="dismissing ? dismiss() : dismissing = true">{{ dismissing ? '确认移除候选' : '移除…' }}</button>
         <button v-if="dismissing" class="button" :disabled="busy" @click="dismissing = false">取消</button>
         <button v-else-if="current.source" class="button button--primary" :disabled="!canSave" @click="approve">
@@ -247,4 +287,21 @@ section { background: var(--sidebar); padding: .75rem; overflow-wrap: anywhere; 
 section p { white-space: pre-wrap; overflow: auto; max-height: 8rem; margin: .4rem 0; }
 small { color: var(--muted); }
 [role="alert"] { color: var(--error); }
+.review-tabs { display: flex; gap: 8px; margin: 0 0 12px; }
+.dialog__body { flex: 1; min-height: 0; }
+aside { min-width: 0; }
+aside button { border-radius: 8px; }
+.narrow-picker { display: none; }
+.save-hint { margin: 0; user-select: text; overflow-wrap: anywhere; }
+@media(max-width: 720px) {
+  .narrow-picker { display: grid; gap: .4rem; }
+  aside { display: none; }
+  .confirmation-dialog__actions { flex-wrap: wrap; }
+  .save-hint { flex-basis: 100%; text-align: right; }
+}
+@media(min-width: 850px) {
+  .dialog__body:has(aside) { display: grid; grid-template-columns: 42% minmax(0,1fr); gap: 20px; align-items: start; }
+  aside { grid-column: 1; grid-row: 1 / span 3; }
+  .dialog__body > :not(aside) { grid-column: 2; }
+}
 </style>

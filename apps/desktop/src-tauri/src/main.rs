@@ -1,9 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod draft_crypto;
 mod library;
 mod sidecar;
 
-use library::Library;
+use library::{resolve_library_root, Library};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sidecar::BackendStatus;
@@ -20,6 +21,11 @@ fn backend_status(library: State<'_, Library>) -> BackendStatus {
 #[tauri::command(rename_all = "snake_case")]
 fn workspace_library_path(library: State<'_, Library>) -> Option<String> {
     library.current_path()
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn workspace_is_encrypted(library: State<'_, Library>) -> Option<bool> {
+    library.is_encrypted()
 }
 
 async fn run_blocking<T, F>(task: F) -> Result<T, String>
@@ -94,30 +100,54 @@ async fn workspace_attachments(
     run_blocking(move || {
         let library = app.state::<Library>();
         match (action.as_str(), attachment_id, name) {
-            ("list", None, None) => library.with_sidecar(|sidecar| sidecar.list_attachments(&id)).map(Some),
+            ("list", None, None) => library
+                .with_sidecar(|sidecar| sidecar.list_attachments(&id))
+                .map(Some),
             ("remove", Some(attachment_id), None) => library
-                .with_sidecar(|sidecar| sidecar.remove_attachment(&id, &attachment_id)).map(Some),
+                .with_sidecar(|sidecar| sidecar.remove_attachment(&id, &attachment_id))
+                .map(Some),
             ("add", None, None) => {
                 let window = app.get_webview_window("main").ok_or("REQUEST_FAILED")?;
-                let Some(files) = app.dialog().file().set_parent(&window).set_title("添加附件").blocking_pick_files() else {
+                let Some(files) = app
+                    .dialog()
+                    .file()
+                    .set_parent(&window)
+                    .set_title("添加附件")
+                    .blocking_pick_files()
+                else {
                     return Ok(None);
                 };
-                let files = files.into_iter()
+                let files = files
+                    .into_iter()
                     .map(|file| file.into_path().map_err(|_| "FILE_PATH_INVALID"))
                     .collect::<Result<Vec<_>, _>>()?;
                 if files.is_empty() {
                     return Ok(None);
                 }
-                library.with_sidecar(|sidecar| sidecar.add_attachments(&id, files)).map(Some)
+                library
+                    .with_sidecar(|sidecar| sidecar.add_attachments(&id, files))
+                    .map(Some)
             }
             ("save", Some(attachment_id), Some(name)) => {
                 let window = app.get_webview_window("main").ok_or("REQUEST_FAILED")?;
-                let name = std::path::Path::new(&name).file_name().and_then(|value| value.to_str()).unwrap_or("附件");
-                let Some(target) = app.dialog().file().set_parent(&window).set_title("另存附件").set_file_name(name).blocking_save_file() else {
+                let name = std::path::Path::new(&name)
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("附件");
+                let Some(target) = app
+                    .dialog()
+                    .file()
+                    .set_parent(&window)
+                    .set_title("另存附件")
+                    .set_file_name(name)
+                    .blocking_save_file()
+                else {
                     return Ok(None);
                 };
                 let path = target.into_path().map_err(|_| "FILE_PATH_INVALID")?;
-                library.with_sidecar(|sidecar| sidecar.save_attachment(&id, &attachment_id, path)).map(Some)
+                library
+                    .with_sidecar(|sidecar| sidecar.save_attachment(&id, &attachment_id, path))
+                    .map(Some)
             }
             _ => Err("VALIDATION_FAILED".to_string()),
         }
@@ -159,9 +189,8 @@ async fn workspace_memory(
     data: Option<Value>,
 ) -> Result<Value, String> {
     run_blocking(move || {
-        app.state::<Library>().with_sidecar(|sidecar| {
-            sidecar.memory(&action, id.as_deref(), data.as_ref())
-        })
+        app.state::<Library>()
+            .with_sidecar(|sidecar| sidecar.memory(&action, id.as_deref(), data.as_ref()))
     })
     .await
 }
@@ -242,6 +271,98 @@ async fn workspace_import(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+async fn workspace_extension(
+    app: AppHandle,
+    action: String,
+    data: Option<Value>,
+) -> Result<Option<Value>, String> {
+    run_blocking(move || {
+        let library = app.state::<Library>();
+        let location = library.current_path().ok_or("REQUEST_FAILED")?;
+        let mut body = data.unwrap_or_else(|| json!({}));
+        if !body.is_object() {
+            return Err("VALIDATION_FAILED".into());
+        }
+        if action == "chat_import" || action == "offsite" {
+            let window = app.get_webview_window("main").ok_or("REQUEST_FAILED")?;
+            let dialog = app.dialog().file().set_parent(&window);
+            let (field, selection) = if action == "chat_import" {
+                let ext = match body["format"].as_str() {
+                    Some("chatgpt") => "json",
+                    Some("wechat") => "csv",
+                    Some("qq") => "txt",
+                    _ => return Err("VALIDATION_FAILED".into()),
+                };
+                (
+                    "path",
+                    dialog
+                        .set_title("导入聊天记录")
+                        .add_filter("导出文件", &[ext])
+                        .blocking_pick_file(),
+                )
+            } else {
+                (
+                    "parent",
+                    dialog
+                        .set_title("选择移动硬盘、NAS 或云盘同步目录")
+                        .blocking_pick_folder(),
+                )
+            };
+            let Some(file) = selection else {
+                return Ok(None);
+            };
+            let path = file.into_path().map_err(|_| "FILE_PATH_INVALID")?;
+            if !path.is_absolute() {
+                return Err("FILE_PATH_INVALID".into());
+            }
+            body[field] = json!(path);
+        }
+        library
+            .with_sidecar_at(Some(&location), |sidecar| sidecar.extension(&action, &body))
+            .map(Some)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn workspace_folder_watch(app: AppHandle, action: String) -> Result<Option<Value>, String> {
+    run_blocking(move || {
+        let library = app.state::<Library>();
+        let location = library.current_path().ok_or("REQUEST_FAILED")?;
+        let path = if action == "start" {
+            let window = app.get_webview_window("main").ok_or("REQUEST_FAILED")?;
+            let Some(folder) = app
+                .dialog()
+                .file()
+                .set_parent(&window)
+                .set_title("选择本次监控的文件夹")
+                .blocking_pick_folder()
+            else {
+                return Ok(None);
+            };
+            Some(folder.into_path().map_err(|_| "FILE_PATH_INVALID")?)
+        } else {
+            None
+        };
+        library
+            .with_sidecar_at(Some(&location), |sidecar| {
+                sidecar.folder_watch(&action, path)
+            })
+            .map(Some)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn workspace_import_web(app: AppHandle, url: String) -> Result<Value, String> {
+    run_blocking(move || {
+        app.state::<Library>()
+            .with_sidecar(|sidecar| sidecar.import_web(url))
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
 async fn workspace_search(app: AppHandle, data: Value) -> Result<Value, String> {
     run_blocking(move || {
         app.state::<Library>()
@@ -253,7 +374,8 @@ async fn workspace_search(app: AppHandle, data: Value) -> Result<Value, String> 
 #[tauri::command(rename_all = "snake_case")]
 async fn workspace_organization(app: AppHandle, data: Option<Value>) -> Result<Value, String> {
     run_blocking(move || {
-        app.state::<Library>().with_sidecar(|sidecar| sidecar.organization(data.as_ref()))
+        app.state::<Library>()
+            .with_sidecar(|sidecar| sidecar.organization(data.as_ref()))
     })
     .await
 }
@@ -324,19 +446,27 @@ async fn workspace_backup_schedule(
     run_blocking(move || {
         let library = app.state::<Library>();
         if action != "enable" {
-            return library.with_sidecar(|sidecar| sidecar.backup_schedule(&action, None)).map(Some);
+            return library
+                .with_sidecar(|sidecar| sidecar.backup_schedule(&action, None))
+                .map(Some);
         }
         let location = library.current_path().ok_or("REQUEST_FAILED")?;
         let window = app.get_webview_window("main").ok_or("REQUEST_FAILED")?;
-        let Some(folder) = app.dialog().file().set_parent(&window)
-            .set_title("选择自动备份文件夹").blocking_pick_folder()
+        let Some(folder) = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("选择自动备份文件夹")
+            .blocking_pick_folder()
         else {
             return Ok(None);
         };
         let parent = folder.into_path().map_err(|_| "BACKUP_PATH_INVALID")?;
         let data = json!({"parent": parent, "include_private": include_private.unwrap_or(false)});
         library
-            .with_sidecar_at(Some(&location), |sidecar| sidecar.backup_schedule("enable", Some(&data)))
+            .with_sidecar_at(Some(&location), |sidecar| {
+                sidecar.backup_schedule("enable", Some(&data))
+            })
             .map(Some)
     })
     .await
@@ -413,40 +543,57 @@ async fn workspace_export(app: AppHandle, include_private: bool) -> Result<Optio
 async fn workspace_backup(
     app: AppHandle,
     include_private: bool,
+    password: Option<String>,
 ) -> Result<Option<Value>, String> {
     run_blocking(move || {
         let window = app.get_webview_window("main").ok_or("REQUEST_FAILED")?;
-        let file = app
-            .dialog()
-            .file()
-            .set_parent(&window)
-            .set_title("备份知迹数据")
-            .set_file_name("知迹备份.zip")
-            .add_filter("ZIP 压缩包", &["zip"])
-            .blocking_save_file();
-        let Some(file) = file else {
+        let dialog = if password.is_some() {
+            app.dialog()
+                .file()
+                .set_parent(&window)
+                .set_title("创建加密备份")
+                .set_file_name("知迹备份.zjb")
+                .add_filter("知迹加密备份", &["zjb"])
+        } else {
+            app.dialog()
+                .file()
+                .set_parent(&window)
+                .set_title("备份知迹数据")
+                .set_file_name("知迹备份.zip")
+                .add_filter("ZIP 压缩包", &["zip"])
+        };
+        let Some(file) = dialog.blocking_save_file() else {
             return Ok(None);
         };
         let path = file.into_path().map_err(|_| "FILE_PATH_INVALID")?;
         app.state::<Library>()
-            .backup(path, include_private)
+            .backup(path, include_private, password)
             .map(Some)
     })
     .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-async fn workspace_restore_backup(app: AppHandle) -> Result<Option<Value>, String> {
+async fn workspace_restore_backup(
+    app: AppHandle,
+    password: Option<String>,
+) -> Result<Option<Value>, String> {
     run_blocking(move || {
         let window = app.get_webview_window("main").ok_or("REQUEST_FAILED")?;
-        let file = app
-            .dialog()
-            .file()
-            .set_parent(&window)
-            .set_title("选择知迹备份")
-            .add_filter("ZIP 压缩包", &["zip"])
-            .blocking_pick_file();
-        let Some(file) = file else {
+        let dialog = if password.is_some() {
+            app.dialog()
+                .file()
+                .set_parent(&window)
+                .set_title("选择知迹加密备份")
+                .add_filter("知迹加密备份", &["zjb"])
+        } else {
+            app.dialog()
+                .file()
+                .set_parent(&window)
+                .set_title("选择知迹备份")
+                .add_filter("ZIP 压缩包", &["zip"])
+        };
+        let Some(file) = dialog.blocking_pick_file() else {
             return Ok(None);
         };
         let path = file.into_path().map_err(|_| "FILE_PATH_INVALID")?;
@@ -463,17 +610,34 @@ async fn workspace_restore_backup(app: AppHandle) -> Result<Option<Value>, Strin
         let parent = parent.into_path().map_err(|_| "FILE_PATH_INVALID")?;
 
         app.state::<Library>()
-            .restore_backup(path, parent)
+            .restore_backup(path, parent, password)
             .map(Some)
     })
     .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-async fn workspace_open_library(
-    app: AppHandle,
-    restored: bool,
-) -> Result<Option<Value>, String> {
+async fn workspace_encrypt_library(app: AppHandle) -> Result<Option<Value>, String> {
+    run_blocking(move || {
+        let window = app.get_webview_window("main").ok_or("REQUEST_FAILED")?;
+        let parent = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("选择加密资料库副本位置")
+            .blocking_pick_folder();
+        let Some(parent) = parent else {
+            return Ok(None);
+        };
+        let parent = parent.into_path().map_err(|_| "FILE_PATH_INVALID")?;
+
+        app.state::<Library>().encrypt_library(parent).map(Some)
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn workspace_open_library(app: AppHandle, restored: bool) -> Result<Option<Value>, String> {
     run_blocking(move || {
         let library = app.state::<Library>();
         let path = if restored {
@@ -514,12 +678,18 @@ fn main() {
                 {
                     match std::env::var_os("ZHIJI_TEST_DATA_DIR") {
                         Some(value) if !value.is_empty() => std::path::PathBuf::from(value),
-                        _ => app.path().app_local_data_dir()?,
+                        _ => resolve_library_root(
+                            &std::env::current_exe()?,
+                            &app.path().app_local_data_dir()?,
+                        )?,
                     }
                 }
                 #[cfg(not(debug_assertions))]
                 {
-                    app.path().app_local_data_dir()?
+                    resolve_library_root(
+                        &std::env::current_exe()?,
+                        &app.path().app_local_data_dir()?,
+                    )?
                 }
             };
             app.manage(Library::start(sidecar, data_dir));
@@ -528,7 +698,10 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             backend_status,
+            draft_crypto::protect_draft,
+            draft_crypto::unprotect_draft,
             workspace_library_path,
+            workspace_is_encrypted,
             workspace_entries,
             workspace_entry,
             workspace_entry_history,
@@ -539,9 +712,13 @@ fn main() {
             workspace_restore,
             workspace_memory,
             workspace_import,
+            workspace_extension,
+            workspace_folder_watch,
+            workspace_import_web,
             workspace_export,
             workspace_backup,
             workspace_restore_backup,
+            workspace_encrypt_library,
             workspace_open_library,
             workspace_search,
             workspace_organization,

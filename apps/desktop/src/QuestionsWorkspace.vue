@@ -1,10 +1,13 @@
 <script setup lang="ts">
+import { useWorkspacePage } from './workspacePage'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ModelPicker from './ModelPicker.vue'
+import RedactionToggle from './RedactionToggle.vue'
 import {
   questionGenerate,
   questionPreview,
   questionCancel,
+  questionSaveNote,
   summaryBudget,
   summaryStatus,
   workspaceErrorText,
@@ -15,8 +18,10 @@ import {
 } from './workspace'
 
 const emit = defineEmits<{
+  chat: []
   close: []
   'open-source': [source: { entry_id: string; version: number }]
+  saved: []
 }>()
 
 const QUESTION_LIMIT = 500
@@ -26,12 +31,14 @@ const USD_CENTS_IN_MICROS = 10_000
 const USD_LIMIT_MICROS = 10_000_000_000
 const USD_LIMIT = USD_LIMIT_MICROS / USD_MICRO_UNIT
 
+const showPage = useWorkspacePage('assistant')
 const dialog = ref<HTMLDialogElement | null>(null)
 const questionInput = ref<HTMLTextAreaElement | null>(null)
 const question = ref('')
 const keywords = ref('')
 const includePrivate = ref(false)
 const profileId = ref('')
+const redact = ref(true)
 const usage = ref<SummaryUsage | null>(null)
 const preview = ref<QuestionPreview | null>(null)
 const result = ref<QuestionResult | null>(null)
@@ -42,6 +49,7 @@ const statusLoading = ref(false)
 const previewLoading = ref(false)
 const budgetSaving = ref(false)
 const generating = ref(false)
+const saveNoteBusy = ref(false)
 
 const statusError = ref('')
 const questionError = ref('')
@@ -50,16 +58,24 @@ const budgetError = ref('')
 const limitError = ref('')
 const generateError = ref('')
 const budgetNotice = ref('')
+const saveNoteError = ref('')
+const saveNoteExpired = ref(false)
+const savedNote = ref<{ id: string; title: string; version: number } | null>(null)
 
 let statusRequest = 0
 let previewRequest = 0
 let budgetRequest = 0
 let generateRequest = 0
+let saveNoteRequest = 0
 
 const questionLength = computed(() => Array.from(question.value.trim()).length)
 const keywordLength = computed(() => Array.from(keywords.value.trim()).length)
 const busy = computed(() =>
-  statusLoading.value || previewLoading.value || budgetSaving.value || generating.value,
+  statusLoading.value ||
+  previewLoading.value ||
+  budgetSaving.value ||
+  generating.value ||
+  saveNoteBusy.value,
 )
 const pendingLimit = computed(() => parseUsdInput(String(limitInput.value)))
 const budgetPending = computed(() =>
@@ -90,6 +106,17 @@ const canSend = computed(() => {
     !budgetPending.value &&
     !busy.value &&
     !generateError.value,
+  )
+})
+const canSaveNote = computed(() => {
+  const current = result.value
+  return Boolean(
+    current &&
+    !current.insufficient &&
+    current.save_id &&
+    !savedNote.value &&
+    !saveNoteExpired.value &&
+    !busy.value,
   )
 })
 
@@ -128,8 +155,23 @@ function endpointHost(endpoint?: string | null): string {
 
 function describeQuestionError(
   error: unknown,
-  stage: 'status' | 'preview' | 'budget' | 'generate',
+  stage: 'status' | 'preview' | 'budget' | 'generate' | 'save',
 ): string {
+  const text = workspaceErrorText(error).trim()
+  if (stage === 'save') {
+    const saveMessages: Record<string, string> = {
+      QUESTION_SAVE_EXPIRED: '此回答已过期或已保存。请先查看笔记列表。',
+      QUESTION_SOURCE_CHANGED: '来源原文已更新，无法保存为私人笔记，请重新查找资料并生成回答。',
+      QUESTION_SOURCE_UNAVAILABLE: '部分来源已不可用，无法保存为私人笔记，请重新查找资料并生成回答。',
+      QUESTION_SOURCE_PRIVATE: '来源隐私等级已变更，无法保存为私人笔记，请重新查找资料并生成回答。',
+      QUESTION_INVALID_RESPONSE: '回答内容无法保存为笔记，请重新查找资料并生成回答。',
+    }
+    if (saveMessages[text]) return saveMessages[text]
+    for (const [code, message] of Object.entries(saveMessages)) {
+      if (text.includes(code)) return message
+    }
+    return '无法保存为私人笔记，请重试。'
+  }
   const messages: Record<string, string> = {
     QUESTION_PREVIEW_EXPIRED: '问答预览已失效，请重新查找资料。',
     QUESTION_SOURCE_CHANGED: '原文已更新，请重新查找资料后再发送。',
@@ -164,7 +206,7 @@ function describeQuestionError(
     budget: '无法保存月度美元预算，请重试。',
     generate: '问答请求失败，请重新查找资料。',
   }
-  return messages[workspaceErrorText(error).trim()] ?? fallback[stage]
+  return messages[text] ?? fallback[stage]
 }
 
 async function loadStatus(): Promise<void> {
@@ -217,12 +259,15 @@ async function findSources(): Promise<void> {
   discardPreview()
   result.value = null
   selectedIds.value = []
+  resetSaveNote()
 
   const ticket = ++previewRequest
   const target = text
   previewLoading.value = true
   try {
-    const next = await questionPreview(target, keywordText, includePrivate.value, profileId.value || undefined)
+    const next = await questionPreview(
+      target, keywordText, includePrivate.value, profileId.value || undefined, redact.value,
+    )
     if (ticket !== previewRequest) {
       if (next.preview_id) void questionCancel(next.preview_id).catch(() => undefined)
       return
@@ -292,6 +337,7 @@ async function send(): Promise<void> {
   try {
     const next = await questionGenerate(current.preview_id, sourceIds)
     if (ticket !== generateRequest) return
+    resetSaveNote()
     result.value = next
     usage.value = next.usage
   } catch (error) {
@@ -301,6 +347,36 @@ async function send(): Promise<void> {
     }
   } finally {
     if (ticket === generateRequest) generating.value = false
+  }
+}
+
+function resetSaveNote(): void {
+  saveNoteRequest += 1
+  saveNoteBusy.value = false
+  savedNote.value = null
+  saveNoteError.value = ''
+  saveNoteExpired.value = false
+}
+
+async function saveNote(): Promise<void> {
+  const current = result.value
+  if (!canSaveNote.value || !current?.save_id) return
+  const saveId = current.save_id
+  const ticket = ++saveNoteRequest
+  saveNoteBusy.value = true
+  saveNoteError.value = ''
+  try {
+    const entry = await questionSaveNote(saveId)
+    if (ticket !== saveNoteRequest) return
+    savedNote.value = { id: entry.id, title: entry.title, version: entry.version }
+    emit('saved')
+  } catch (error) {
+    if (ticket !== saveNoteRequest) return
+    const code = workspaceErrorText(error)
+    saveNoteError.value = describeQuestionError(error, 'save')
+    if (code.includes('QUESTION_SAVE_EXPIRED')) saveNoteExpired.value = true
+  } finally {
+    if (ticket === saveNoteRequest) saveNoteBusy.value = false
   }
 }
 
@@ -347,6 +423,7 @@ function clearInputs(): void {
   discardPreview()
   result.value = null
   selectedIds.value = []
+  resetSaveNote()
 }
 
 function closeDialog(): void {
@@ -359,7 +436,7 @@ function discardPreview(): void {
   if (ticket) void questionCancel(ticket).catch(() => undefined)
 }
 
-watch([question, keywords, includePrivate, profileId], () => {
+watch([question, keywords, includePrivate, profileId, redact], () => {
   questionError.value = ''
   if (
     !preview.value &&
@@ -378,16 +455,18 @@ watch([question, keywords, includePrivate, profileId], () => {
   selectedIds.value = []
   previewError.value = ''
   generateError.value = ''
+  resetSaveNote()
 })
 
 onMounted(() => {
-  dialog.value?.showModal()
+  showPage(dialog.value)
   void nextTick(() => questionInput.value?.focus())
   void loadStatus()
 })
 
 onBeforeUnmount(() => {
   discardPreview()
+  resetSaveNote()
   statusRequest += 1
   previewRequest += 1
   budgetRequest += 1
@@ -405,6 +484,7 @@ onBeforeUnmount(() => {
     >
       <header class="dialog__header">
         <h2 id="questions-dialog-title">问答</h2>
+        <button class="button switch-assistant" :disabled="busy" @click="emit('chat')">返回 AI 助手</button>
         <button type="button" class="button" :disabled="generating" @click="closeDialog">
           关闭
         </button>
@@ -445,6 +525,7 @@ onBeforeUnmount(() => {
           <p class="questions-hint">{{ keywordLength }}/{{ KEYWORD_LIMIT }} · 关键词只影响本机候选资料。</p>
           <label><input v-model="includePrivate" type="checkbox" :disabled="generating" /> 在本次问答中查找私人资料</label>
           <ModelPicker v-model="profileId" task="question" :disabled="busy" />
+          <RedactionToggle v-model="redact" :disabled="busy" />
           <p v-if="questionError" id="questions-question-error" class="questions-error-text" role="alert">
             {{ questionError }}
           </p>
@@ -652,13 +733,39 @@ onBeforeUnmount(() => {
             点击引用可打开对应条目；原文改版时会提示当前显示最新版本。
           </p>
           <p class="questions-hint">
-            本次实际结算后可用：{{ formatUsd(result.usage.available) }}。结果只保留在本机当前对话框中。
+            本次实际结算后可用：{{ formatUsd(result.usage.available) }}。回答只显示在当前对话框，不会自动保存。
           </p>
           <div class="questions-actions">
-            <button type="button" class="button" :disabled="generating" @click="findSources">
+            <button type="button" class="button" :disabled="busy" @click="findSources">
               重新查找资料
             </button>
+            <button
+              v-if="!result.insufficient && result.save_id"
+              type="button"
+              class="button"
+              :disabled="!canSaveNote"
+              :aria-busy="saveNoteBusy"
+              @click="saveNote"
+            >
+              {{ savedNote
+                ? '已保存为私人笔记'
+                : saveNoteBusy
+                  ? '正在保存…'
+                  : '保存为私人笔记' }}
+            </button>
           </div>
+          <p v-if="!result.insufficient && result.save_id && !savedNote && !saveNoteExpired" class="questions-hint">
+            可在回答生成后 30 分钟内保存。笔记会关联本次发送的全部来源并继承隐私限制。保存不会再次调用模型。
+          </p>
+          <p v-if="savedNote" class="questions-notice" role="status">
+            已保存为私人笔记「{{ savedNote.title }}」。
+            <button
+              type="button"
+              class="button"
+              @click="emit('open-source', { entry_id: savedNote.id, version: savedNote.version })"
+            >打开笔记</button>
+          </p>
+          <p v-if="saveNoteError" class="questions-error-text" role="alert">{{ saveNoteError }}</p>
         </section>
       </div>
 
@@ -708,7 +815,7 @@ onBeforeUnmount(() => {
   width: 100%;
   min-width: 0;
   padding: 6px 8px;
-  border: 1px solid #cbd3df;
+  border: 1px solid var(--border);
   border-radius: 4px;
   background: var(--surface);
   color: var(--text);
@@ -736,9 +843,9 @@ onBeforeUnmount(() => {
 .questions-error {
   margin: 8px 0 12px;
   padding: 8px 10px;
-  border: 1px solid #e4bdbd;
+  border: 1px solid var(--error-line);
   border-radius: 4px;
-  background: #fff5f5;
+  background: var(--error-bg);
 }
 .questions-error p { margin: 0 0 7px; overflow-wrap: anywhere; }
 .questions-error p:last-child { margin-bottom: 0; }
@@ -746,7 +853,7 @@ onBeforeUnmount(() => {
 .questions-notice { margin: 6px 0 0; color: var(--accent); font-size: 13px; }
 .questions-warning {
   margin: 8px 0 0;
-  color: #71491f;
+  color: var(--warning);
   font-size: 13px;
   overflow-wrap: anywhere;
 }
@@ -793,7 +900,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   min-height: 32px;
   padding: 3px 7px;
-  border: 1px solid #cbd3df;
+  border: 1px solid var(--border);
   border-radius: 4px;
   background: var(--surface);
 }

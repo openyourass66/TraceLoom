@@ -77,12 +77,59 @@ def verify(command: list[str], root: Path) -> None:
         assert backup.read_bytes() == b"previous backup"
         request("POST", "/backups/create", {"path": str(data / "内部.zip"), "include_private": True}, expect=(400, 422))
 
+        encrypted = root / "加密备份.zjb"
+        encrypted.write_bytes(b"previous")
+        password = " 测试备份🔐密码 1234 "
+        protected = {"path": str(encrypted), "password": password}
+        request("POST", "/backups/create", protected, expect=409)
+        request("POST", "/backups/create", {"path": str(encrypted)}, expect=400)
+        request("POST", "/backups/create", {**payload, "password": password}, expect=400)
+        for invalid_password in ("", "too short", "密" * 257):
+            reply = request("POST", "/backups/create", {
+                **protected, "password": invalid_password,
+            }, expect=400)
+            assert reply == {"detail": "BACKUP_PASSWORD_INVALID"}
+        assert encrypted.read_bytes() == b"previous"
+
         original.unlink()
+        request("POST", "/backups/create", {**protected, "include_private": True}, expect=409)
+        assert encrypted.read_bytes() == b"previous"
         assert request("POST", "/backups/create", {**payload, "include_private": True}, expect=(409, 500))[
             "detail"
         ] == "BACKUP_ORIGINAL_UNAVAILABLE"
         assert backup.read_bytes() == b"previous backup"
         original.write_bytes(source_bytes)
+        for attempt in range(2):
+            result = request("POST", "/backups/create", {**protected, "include_private": True})
+            assert result["path"] == str(encrypted)
+            content = encrypted.read_bytes()
+            assert content.startswith(b"ZHIJI-BACKUP")
+            assert all(item not in content for item in (password.encode(), source_bytes, b"manifest.json"))
+            if attempt:
+                assert content[:40] != previous_header
+            previous_header = content[:40]
+        destination = root / "解密验证"
+        destination.mkdir()
+        restore_request = {**protected, "parent": str(destination)}
+        reply = request("POST", "/backups/restore", {
+            **restore_request, "password": password.strip(),
+        }, expect=400)
+        assert reply == {"detail": "RESTORE_DECRYPT_FAILED"}
+        damaged = bytearray(content)
+        damaged[len(content) // 2] ^= 1
+        for broken in (content[:12], content[:-1], bytes(damaged), content + b"x"):
+            encrypted.write_bytes(broken)
+            reply = request("POST", "/backups/restore", restore_request, expect=400)
+            assert reply == {"detail": "RESTORE_DECRYPT_FAILED"}
+            assert not list(destination.iterdir())
+        encrypted.write_bytes(content)
+        restored_path = Path(request("POST", "/backups/restore", restore_request)["path"])
+        assert (restored_path / object_name).read_bytes() == source_bytes
+        with closing(sqlite3.connect(restored_path / "zhiji.sqlite3")) as restored_db:
+            assert restored_db.execute(
+                "SELECT title FROM entries WHERE id = ?", (private_note["id"],)
+            ).fetchone() == (private_note["title"],)
+        print("PASS encrypted backup, private consent, wrong password, tampering and restore", flush=True)
         print("PASS private trash requires confirmation, denied and failed backups preserve the prior file", flush=True)
 
         second_source = root / "并发导入.txt"
@@ -114,7 +161,7 @@ def verify(command: list[str], root: Path) -> None:
             files = {name: archive.read(name) for name in archive.namelist()}
         manifest = json.loads(files["manifest.json"])
         assert manifest["format"] == "zhiji-backup" and manifest["format_version"] == 1
-        assert manifest["data_version"] == 16
+        assert manifest["data_version"] == 18
         assert set(files) == {"manifest.json", *(member["path"] for member in manifest["files"])}
         assert files[object_name] == source_bytes
         for member in manifest["files"]:
@@ -209,15 +256,22 @@ def verify_chat_privacy(command: list[str], root: Path) -> None:
         json.dumps([], ensure_ascii=False), json.dumps(["第一段"], ensure_ascii=False),
     )
 
-    def rewrite_snapshot(source: Path, destination: Path, *, data_version: int) -> None:
-        # Build a package whose SQLite snapshot lacks chat_turns.
+    def rewrite_snapshot(
+        source: Path,
+        destination: Path,
+        *,
+        data_version: int,
+        drop_tables: tuple[str, ...],
+    ) -> None:
+        # Build a package whose SQLite snapshot has only that version's tables.
         with ZipFile(source) as archive:
             files = {name: archive.read(name) for name in archive.namelist()}
         with TemporaryDirectory(prefix="zhiji-chat-snapshot-") as temporary:
             database = Path(temporary) / "zhiji.sqlite3"
             database.write_bytes(files["zhiji.sqlite3"])
             with closing(sqlite3.connect(database)) as connection, connection:
-                connection.execute("DROP TABLE chat_turns")
+                for table in drop_tables:
+                    connection.execute(f"DROP TABLE IF EXISTS {table}")
                 connection.execute(f"PRAGMA user_version = {data_version}")
             database_bytes = database.read_bytes()
         manifest = json.loads(files["manifest.json"])
@@ -245,7 +299,7 @@ def verify_chat_privacy(command: list[str], root: Path) -> None:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 turn,
             )
-            assert connection.execute("PRAGMA user_version").fetchone() == (16,)
+            assert connection.execute("PRAGMA user_version").fetchone() == (18,)
         assert request("POST", "/backups/create", payload, expect=409)["detail"] == "PRIVATE_CONFIRMATION_REQUIRED"
         assert not backup.exists()
         summary = request("POST", "/backups/create", {**payload, "include_private": True})
@@ -258,7 +312,7 @@ def verify_chat_privacy(command: list[str], root: Path) -> None:
                     assert connection.execute(
                         "SELECT thread_id, seq, question, answer FROM chat_turns"
                     ).fetchall() == [("thread-a", 1, "合成问题", "合成回答")]
-        assert manifest["data_version"] == 16
+        assert manifest["data_version"] == 18
 
         restored = request("POST", "/backups/restore", {
             "path": str(backup), "parent": str(parent),
@@ -270,23 +324,68 @@ def verify_chat_privacy(command: list[str], root: Path) -> None:
                 "SELECT thread_id, seq, question, answer FROM chat_turns"
             ).fetchall() == [("thread-a", 1, "合成问题", "合成回答")]
 
+        # A genuine v16 package has chat_turns but not chat_note_sources.
+        v16 = root / "合法 v16 对话备份.zip"
+        rewrite_snapshot(backup, v16, data_version=16, drop_tables=("chat_note_sources", "chat_note_source_snapshots"))
+        v16_restored = request("POST", "/backups/restore", {
+            "path": str(v16), "parent": str(parent),
+        })
+        v16_path = Path(v16_restored["path"])
+        with backend(command, v16_path) as v16_port:
+            with closing(sqlite3.connect(v16_path / "zhiji.sqlite3")) as connection:
+                assert connection.execute("PRAGMA user_version").fetchone() == (18,)
+                assert connection.execute(
+                    "SELECT thread_id, seq, question, answer FROM chat_turns"
+                ).fetchall() == [("thread-a", 1, "合成问题", "合成回答")]
+                assert connection.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'chat_note_sources'"
+                ).fetchone() == ("chat_note_sources",)
+            assert call(v16_port, "GET", "/entries")[0]["title"] == "公开笔记"
+
         # A v15 package legitimately lacks chat_turns and still restores.
         legacy = root / "旧版对话备份.zip"
-        rewrite_snapshot(backup, legacy, data_version=15)
+        rewrite_snapshot(
+            backup, legacy, data_version=15, drop_tables=("chat_turns", "chat_note_sources", "chat_note_source_snapshots"),
+        )
         legacy_restored = request("POST", "/backups/restore", {
             "path": str(legacy), "parent": str(parent),
         })
         with backend(command, Path(legacy_restored["path"])) as legacy_port:
             with closing(sqlite3.connect(Path(legacy_restored["path"]) / "zhiji.sqlite3")) as connection:
-                assert connection.execute("PRAGMA user_version").fetchone() == (16,)
+                assert connection.execute("PRAGMA user_version").fetchone() == (18,)
                 assert connection.execute("SELECT COUNT(*) FROM chat_turns").fetchone() == (0,)
             assert call(legacy_port, "GET", "/entries")[0]["title"] == "公开笔记"
 
         # A v16 package must carry the chat schema.
         broken = root / "缺少对话表.zip"
-        rewrite_snapshot(backup, broken, data_version=16)
+        rewrite_snapshot(
+            backup, broken, data_version=16, drop_tables=("chat_turns", "chat_note_sources", "chat_note_source_snapshots"),
+        )
         assert request("POST", "/backups/restore", {
             "path": str(broken), "parent": str(parent),
+        }, expect=400)["detail"] == "RESTORE_INVALID"
+
+        # A valid v17 archive restores before the workspace adds its v18 snapshots.
+        v17 = root / "legacy-v17.zip"
+        rewrite_snapshot(backup, v17, data_version=17, drop_tables=("chat_note_source_snapshots",))
+        v17_restored = request("POST", "/backups/restore", {"path": str(v17), "parent": str(parent)})
+        with backend(command, Path(v17_restored["path"])):
+            with closing(sqlite3.connect(Path(v17_restored["path"]) / "zhiji.sqlite3")) as connection:
+                assert connection.execute("PRAGMA user_version").fetchone() == (18,)
+                assert connection.execute("SELECT COUNT(*) FROM chat_note_source_snapshots").fetchone() == (0,)
+
+        broken_v18 = root / "incomplete-v18.zip"
+        rewrite_snapshot(backup, broken_v18, data_version=18, drop_tables=("chat_note_source_snapshots",))
+        assert request("POST", "/backups/restore", {
+            "path": str(broken_v18), "parent": str(parent),
+        }, expect=400)["detail"] == "RESTORE_INVALID"
+
+        # A v17 package must carry the note-source schema.
+        broken_v17 = root / "缺少来源表.zip"
+        rewrite_snapshot(backup, broken_v17, data_version=17, drop_tables=("chat_note_sources", "chat_note_source_snapshots"))
+        assert request("POST", "/backups/restore", {
+            "path": str(broken_v17), "parent": str(parent),
         }, expect=400)["detail"] == "RESTORE_INVALID"
 
         # The restored chat data still blocks an unconfirmed backup.
@@ -297,7 +396,7 @@ def verify_chat_privacy(command: list[str], root: Path) -> None:
             assert call(restored_port, "POST", "/backups/create", {"path": str(root / "再次备份.zip")}, expect=409)[
                 "detail"
             ] == "PRIVATE_CONFIRMATION_REQUIRED"
-    print("PASS synthetic chat turns force private backups and survive v15/v16 restore validation", flush=True)
+    print("PASS synthetic chat turns force private backups and survive v15/v16/v17/v18 restore validation", flush=True)
 
 
 def verify_migration_rollback(command: list[str], root: Path) -> None:

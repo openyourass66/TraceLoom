@@ -1,11 +1,28 @@
 """Exercise local comparison, privacy and visibility through a real isolated workspace."""
 
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
-from memory_evolution import _signal
+from memory_evolution import EvolutionRequest, _signal, evolution
+from search import _normalize
+from semantic_search import SemanticIndex
 from workspace_test import backend, call
+
+
+class FakeSimilarity:
+    """Deterministic stand-in for the local BGE model during integration tests."""
+
+    def __init__(self, scores=None, default=0.1):
+        self.scores = {_normalize(key): value for key, value in (scores or {}).items()}
+        self.default = default
+        self.batches = []
+
+    def similarities(self, anchor, candidates):
+        self.batches.append((anchor, tuple(candidates)))
+        return [self.scores.get(candidate, self.default) for candidate in candidates]
 
 
 def check_short_signals():
@@ -39,19 +56,86 @@ def check_short_signals():
     print("PASS synonym rewrites, constrained opposites, unit conversions and rejected counterexamples")
 
 
+def check_semantic_injection(database, ids):
+    """Exercise thresholds, model failure and paging with an injected scorer."""
+
+    scores = {
+        "每天晚上我都会跑步": 0.97,
+        "我始终坚决公司新的远程办公方案": 0.96,
+        "我很喜欢周末去公园散步": 0.94,
+        "今天天气很好": 0.2,
+    }
+    fake = FakeSimilarity(scores, default=0.95)
+    with closing(sqlite3.connect(str(database))) as connection:
+        connection.row_factory = sqlite3.Row
+
+        page = evolution(connection, ids["anchor"], EvolutionRequest(limit=20), fake)
+        rows = {item["id"]: item for item in page["results"]}
+        assert rows[ids["duplicate"]]["semantic_hint"] == "possible_duplicate"
+        assert rows[ids["duplicate"]]["semantic_similarity"] == 0.97
+        assert rows[ids["low"]]["semantic_hint"] is None
+        assert rows[ids["other_type"]]["semantic_hint"] is None
+        deterministic = {item["id"]: item["signal"] for item in page["results"]}
+
+        conflicts = evolution(connection, ids["conflict_anchor"], EvolutionRequest(), fake)
+        conflict_rows = {item["id"]: item for item in conflicts["results"]}
+        assert conflict_rows[ids["conflict"]]["semantic_hint"] == "possible_conflict"
+        assert conflict_rows[ids["conflict"]]["semantic_similarity"] == 0.96
+        assert conflict_rows[ids["conflict_old"]]["timing"] == "different_day"
+        assert conflict_rows[ids["conflict_old"]]["semantic_hint"] == "possible_conflict"
+
+        negations = evolution(connection, ids["negation_anchor"], EvolutionRequest(), fake)
+        negation_rows = {item["id"]: item for item in negations["results"]}
+        assert negation_rows[ids["negation"]]["semantic_hint"] == "possible_conflict"
+
+        full = evolution(connection, ids["page"][0], EvolutionRequest(limit=20), fake)
+        expected_ids = [item["id"] for item in full["results"]]
+        paged_ids = []
+        offset = 0
+        while offset is not None:
+            chunk = evolution(
+                connection, ids["page"][0], EvolutionRequest(limit=1, offset=offset), fake,
+            )
+            paged_ids.extend(item["id"] for item in chunk["results"])
+            offset = chunk["next_offset"]
+        assert paged_ids == expected_ids
+        assert set(paged_ids) == set(ids["page"])
+        assert all(item["semantic_hint"] == "possible_duplicate"
+                   for item in full["results"] if item["signal"] != "anchor")
+
+        cap = evolution(connection, ids["cap"][0], EvolutionRequest(limit=50), fake)
+        assert len([item for item in cap["results"]
+                    if item["semantic_hint"] == "possible_duplicate"]) == len(ids["cap"]) - 1
+        assert max(len(batch[1]) for batch in fake.batches) <= 50
+
+        # A missing model silently falls back to the deterministic signal.
+        missing = SemanticIndex(Path(database).parent / "不存在的模型")
+        fallback = evolution(connection, ids["anchor"], EvolutionRequest(limit=20), missing)
+        assert all(item["semantic_hint"] is None for item in fallback["results"])
+        assert {item["id"]: item["signal"] for item in fallback["results"]} == deterministic
+
+        # Cross-source comparison has no shared topic, so it keeps deterministic
+        # results and never adds semantic hints.
+        cross = evolution(
+            connection, ids["anchor"], EvolutionRequest(cross_source=True), fake,
+        )
+        assert all(item["semantic_hint"] is None for item in cross["results"])
+    print("PASS injected high/low similarity, conflict polarity, model fallback and multi-page stability")
+
+
 def verify(command, directory):
     check_short_signals()
     with backend(command, directory) as port:
         def post(path, data, expect=200):
             return call(port, "POST", path, data, expect=expect)
 
-        def record(body, date, title="阅读计划", level="normal", tags=None):
+        def record(body, date, title="阅读计划", level="normal", tags=None, memory_type="state"):
             note = post("/entries", {
                 "kind": "note", "title": title, "body": body, "privacy_level": level,
             }, 201)
             return post("/memories", {
                 "title": title, "body": body, "event_date": date, "kind": "memory",
-                "memory_type": "state", "nature": "fact", "tags": tags or ["兴趣"],
+                "memory_type": memory_type, "nature": "fact", "tags": tags or ["兴趣"],
                 "sources": [{"entry_id": note["id"], "version": 1}],
             }, 201)
 
@@ -152,6 +236,46 @@ def verify(command, directory):
         assert {item["signal"] for item in long_rows} == {"anchor", "different"}
         long_cross = post("/memories/" + long["id"] + "/evolution", {"cross_source": True})["results"]
         assert [item["id"] for item in long_cross] == [long["id"]]
+
+        # The real local model supplies review-only hints for short, same-type,
+        # same-topic statements that the deterministic comparison cannot decide.
+        sem_anchor = record("我每天晚上都去跑步", day, "语义近似")
+        sem_duplicate = record("每天晚上我都会跑步", day, "语义近似")
+        sem_low = record("今天天气很好", day, "语义近似")
+        sem_other_type = record("每天晚上我都会跑步", day, "语义近似", memory_type="idea")
+        conflict_anchor = record("我一直都很支持公司新的远程办公方案", day, "语义冲突")
+        conflict = record("我始终坚决反对公司新的远程办公方案", day, "语义冲突")
+        conflict_old = record("我始终坚决反对公司新的远程办公方案", "2025-02-02", "语义冲突")
+        negation_anchor = record("我其实并不喜欢周末去公园散步", day, "语义否定")
+        negation = record("我很喜欢周末去公园散步", day, "语义否定")
+        semantic_page_ids = [record("我每天晚上都去跑步", day, "语义分页")["id"]]
+        semantic_page_ids += [
+            record(f"我每天晚上都去跑步第{index}次", day, "语义分页")["id"]
+            for index in range(7)
+        ]
+        semantic_cap_ids = [record("我每天晚上都去跑步", day, "语义上限")["id"]]
+        semantic_cap_ids += [
+            record(f"我每天晚上都去跑步第{index}次", day, "语义上限")["id"]
+            for index in range(30)
+        ]
+
+        real = post("/memories/" + sem_anchor["id"] + "/evolution", {})["results"]
+        real_by_id = {item["id"]: item for item in real}
+        duplicate_hint = real_by_id[sem_duplicate["id"]]
+        assert duplicate_hint["semantic_hint"] == "possible_duplicate"
+        assert duplicate_hint["semantic_similarity"] >= 0.9
+        assert real_by_id[sem_low["id"]]["semantic_hint"] is None
+        assert real_by_id[sem_other_type["id"]]["semantic_hint"] is None
+        real_conflicts = post("/memories/" + conflict_anchor["id"] + "/evolution", {})["results"]
+        conflict_by_id = {item["id"]: item for item in real_conflicts}
+        assert conflict_by_id[conflict["id"]]["semantic_hint"] == "possible_conflict"
+        assert conflict_by_id[conflict_old["id"]]["semantic_hint"] == "possible_conflict"
+        assert conflict_by_id[conflict_old["id"]]["timing"] == "different_day"
+        assert conflict_by_id[conflict["id"]]["timing"] == "same_day"
+        real_negation = post("/memories/" + negation_anchor["id"] + "/evolution", {})["results"]
+        negation_row, = [item for item in real_negation if item["id"] == negation["id"]]
+        assert negation_row["semantic_hint"] == "possible_conflict"
+        print("PASS real local model hints for same-type paraphrases, low similarity and explicit opposites")
         print("PASS default page boundary, NFKC tags and long content cutoff")
         print("PASS chronological paging, shared tags, explicit dates, privacy, polarity and numeric changes")
         post("/entries/" + unknown["id"] + "/trash", {"expected_version": 1})
@@ -171,6 +295,14 @@ def verify(command, directory):
     with backend(command, directory) as port:
         assert len(post(path, {})["results"]) == 2
         assert call(port, "GET", "/entries/" + base["id"]) == base
+    check_semantic_injection(directory / "zhiji.sqlite3", {
+        "anchor": sem_anchor["id"], "duplicate": sem_duplicate["id"],
+        "low": sem_low["id"], "other_type": sem_other_type["id"],
+        "conflict_anchor": conflict_anchor["id"], "conflict": conflict["id"],
+        "conflict_old": conflict_old["id"], "page": semantic_page_ids,
+        "cap": semantic_cap_ids,
+        "negation_anchor": negation_anchor["id"], "negation": negation["id"],
+    })
     print("PASS source updates, hidden entries, restart and read-only comparison")
 
 

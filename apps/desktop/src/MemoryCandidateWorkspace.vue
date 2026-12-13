@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ModelPicker from './ModelPicker.vue'
+import RedactionToggle from './RedactionToggle.vue'
 import {
   getEntry,
   memoryCandidateGenerate,
@@ -18,6 +19,7 @@ import type { PrivacyLevel } from './workspace'
 
 const props = defineProps<{ entryId: string; version: number; privacyLevel: PrivacyLevel }>()
 const profileId = ref('')
+const redact = ref(true)
 const emit = defineEmits<{ close: []; 'use-draft': [result: CandidateResult] }>()
 
 const MIN_SELECTION = 1
@@ -96,8 +98,11 @@ const insufficient = computed(() =>
     usage.value.available < preview.value.estimated_points,
   ),
 )
+const previewTitle = computed(() =>
+  preview.value?.outbound?.title ?? preview.value?.source.title ?? '',
+)
 const previewExcerpt = computed(() =>
-  preview.value?.source.excerpt || frozenSelection.value?.excerpt || '',
+  preview.value?.outbound?.excerpt ?? preview.value?.source.excerpt ?? frozenSelection.value?.excerpt ?? '',
 )
 const canGenerate = computed(() => {
   const current = preview.value
@@ -398,6 +403,7 @@ async function requestPreview(): Promise<void> {
       expected.end,
       props.privacyLevel === 'private',
       profileId.value || undefined,
+      redact.value,
     )
     if (ticket !== previewRequest) {
       if (next.preview_id) void memoryCandidateCancel(next.preview_id).catch(() => undefined)
@@ -536,7 +542,12 @@ function closeDialog(): void {
   dialog.value?.close()
 }
 
-watch(profileId, () => clearOutput())
+watch([profileId, redact], () => {
+  previewRequest += 1
+  previewLoading.value = false
+  requestedSelection.value = null
+  clearOutput()
+})
 
 onMounted(() => {
   dialog.value?.showModal()
@@ -626,6 +637,7 @@ onBeforeUnmount(() => {
         <section class="candidate-budget" aria-labelledby="candidate-budget-title">
           <h3 id="candidate-budget-title">云端预算</h3>
           <ModelPicker v-model="profileId" task="memory_candidate" :disabled="busy" />
+          <RedactionToggle v-model="redact" :disabled="busy" />
           <p class="candidate-hint">与摘要共享同一个云端美元账本，每个自然月单独设定。</p>
 
           <p v-if="statusLoading" class="candidate-status" role="status">正在读取美元额度状态…</p>
@@ -727,9 +739,9 @@ onBeforeUnmount(() => {
             </p>
 
             <div class="candidate-source">
-              <p class="candidate-label">原文标题与版本</p>
+              <p class="candidate-label">将发送的标题与本地来源版本</p>
               <p class="candidate-source-title">
-                {{ preview.source.title || sourceTitle || '未命名条目' }}
+                {{ previewTitle || sourceTitle || '未命名条目' }}
                 <span class="candidate-source-version">v{{ preview.source.version }}</span>
               </p>
               <p class="candidate-label">将发送的精确片段</p>
@@ -853,7 +865,7 @@ onBeforeUnmount(() => {
   min-height: 12rem;
   max-height: 32vh;
   padding: 8px 10px;
-  border: 1px solid #cbd3df;
+  border: 1px solid var(--border);
   border-radius: 4px;
   background: var(--surface);
   color: var(--text);
@@ -878,9 +890,9 @@ onBeforeUnmount(() => {
 .candidate-error {
   margin: 8px 0 12px;
   padding: 8px 10px;
-  border: 1px solid #e4bdbd;
+  border: 1px solid var(--error-line);
   border-radius: 4px;
-  background: #fff5f5;
+  background: var(--error-bg);
 }
 .candidate-error p { margin: 0 0 7px; overflow-wrap: anywhere; }
 .candidate-error p:last-child { margin-bottom: 0; }
@@ -888,7 +900,7 @@ onBeforeUnmount(() => {
 .candidate-notice { margin: 6px 0 0; color: var(--accent); font-size: 13px; }
 .candidate-warning {
   margin: 8px 0 0;
-  color: #71491f;
+  color: var(--warning);
   font-size: 13px;
   overflow-wrap: anywhere;
 }
@@ -923,7 +935,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   min-height: 32px;
   padding: 3px 7px;
-  border: 1px solid #cbd3df;
+  border: 1px solid var(--border);
   border-radius: 4px;
   background: var(--surface);
 }
@@ -953,10 +965,10 @@ onBeforeUnmount(() => {
 .candidate-consent {
   margin: 10px 0 0;
   padding: 7px 10px;
-  border: 1px solid #e2cfb2;
+  border: 1px solid var(--warning-line);
   border-radius: 4px;
-  background: #fffaf1;
-  color: #71491f;
+  background: var(--warning-bg);
+  color: var(--warning);
   font-size: 12px;
   line-height: 1.6;
 }

@@ -107,7 +107,11 @@ def _keyword_terms(keywords: str) -> list[str]:
 
 
 def _candidate_statement(
-    terms: list[str], *, require_all: bool, include_private: bool = False,
+    terms: list[str],
+    *,
+    require_all: bool,
+    include_private: bool = False,
+    kind: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Build one parameterized candidate query for all terms."""
 
@@ -153,6 +157,7 @@ def _candidate_statement(
             "entries.updated_at AS updated_at "
             f"{source} "
             f"WHERE entries.deleted_at IS NULL AND {_privacy_clause(include_private)} "
+            f"{'AND entries.kind = :entry_kind ' if kind else ''}"
             f"AND {VISIBLE_ENTRY} "
             "AND trim(entries.body, char(9) || char(10) || char(13) || ' ') "
             "<> '' "
@@ -168,6 +173,8 @@ def _candidate_statement(
     if require_all:
         statement += "HAVING COUNT(*) = :term_count "
         params["term_count"] = len(terms)
+    if kind:
+        params["entry_kind"] = kind
     statement += (
         "ORDER BY title_hit DESC, long_hits DESC, hit_count DESC, "
         "updated_at DESC, entry_id ASC LIMIT :limit"
@@ -182,12 +189,18 @@ def _select_candidates(
     *,
     require_all: bool = False,
     include_private: bool = False,
+    kind: str | None = None,
 ) -> list[sqlite3.Row]:
     """Return the best candidate entries for one term set."""
 
     if not terms:
         return []
-    statement, params = _candidate_statement(terms, require_all=require_all, include_private=include_private)
+    statement, params = _candidate_statement(
+        terms,
+        require_all=require_all,
+        include_private=include_private,
+        kind=kind,
+    )
     return connection.execute(statement, params).fetchall()
 
 
@@ -229,7 +242,13 @@ def _privacy_clause(include_private: bool) -> str:
 
 
 def find_question_sources(
-    workspace: Workspace, question: str, keywords: str = "", *, include_private: bool = False,
+    workspace: Workspace,
+    question: str,
+    keywords: str = "",
+    *,
+    include_private: bool = False,
+    kind: str | None = None,
+    entry_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Find up to eight entries in the requested privacy scope.
 
@@ -252,17 +271,39 @@ def find_question_sources(
     else:
         primary, fallback = _question_terms(question or "")
         require_all = False
-    if not primary:
+    if not primary and not entry_id:
         return []
 
     with read_connection(workspace) as connection:
-        rows = _select_candidates(
-            connection, primary, require_all=require_all, include_private=include_private,
-        )
-        terms = primary
-        if not rows and fallback:
-            rows = _select_candidates(connection, fallback, include_private=include_private)
-            terms = fallback
+        if entry_id:
+            row = connection.execute(
+                "SELECT entries.id AS id, entries.title AS title, "
+                "entries.version AS version, entries.body AS body, entries.created_at AS recorded_at, "
+                f"entries.is_private, s.body_norm AS body_norm "
+                f"FROM entries JOIN {SEARCH_TABLE} s ON s.entry_id = entries.id "
+                "WHERE entries.id = ? AND entries.deleted_at IS NULL "
+                f"AND {_privacy_clause(include_private)} AND {VISIBLE_ENTRY}",
+                (entry_id,),
+            ).fetchone()
+            rows = [{"entry_id": entry_id}] if row is not None else []
+            terms = [*primary, *fallback]
+        else:
+            rows = _select_candidates(
+                connection,
+                primary,
+                require_all=require_all,
+                include_private=include_private,
+                kind=kind,
+            )
+            terms = primary
+            if not rows and fallback:
+                rows = _select_candidates(
+                    connection,
+                    fallback,
+                    include_private=include_private,
+                    kind=kind,
+                )
+                terms = fallback
         if not rows:
             return []
         entry_ids = [str(row["entry_id"]) for row in rows]
@@ -274,8 +315,9 @@ def find_question_sources(
             f"FROM entries JOIN {SEARCH_TABLE} s ON s.entry_id = entries.id "
             f"WHERE entries.id IN ({placeholders}) "
             f"AND entries.deleted_at IS NULL AND {_privacy_clause(include_private)} "
+            f"{'AND entries.kind = ? ' if kind and not entry_id else ''}"
             f"AND {VISIBLE_ENTRY}",
-            entry_ids,
+            [*entry_ids, *([kind] if kind and not entry_id else [])],
         ).fetchall()
     by_id = {row["id"]: row for row in details}
 

@@ -14,6 +14,7 @@ from auto_organizer import AutoOrganizer, EditOrganization, EnableOrganization
 from entries import EntryCreate, EntryUpdate, create_entry_router, open_workspace
 from model_settings import ModelSettings, ProfileId, SaveProfile
 from model_settings_test import CUSTOM, KEY
+from redaction import EMAIL_MARKER, ID_CARD_MARKER, PHONE_MARKER
 from summary_deepseek import DeepSeekRejected, DeepSeekResult
 from workspace_test import backend, call
 
@@ -139,6 +140,71 @@ def verify_dispatch(root: Path) -> None:
         settings.delete(ProfileId(id=saved["id"]))
 
 
+def verify_redaction(root: Path) -> None:
+    workspace = open_workspace(root / "redaction-library")
+    settings = ModelSettings(root / "redaction-models")
+    routes = create_entry_router(workspace).routes
+    create = next(route.endpoint for route in routes if route.path == "/entries" and "POST" in route.methods)
+    sent = []
+    response_category = "收集箱"
+
+    def generate(_profile, title, excerpt, categories, *, send_guard):
+        with send_guard(json.dumps(
+            {"title": title, "excerpt": excerpt, "categories": categories}
+        ).encode()):
+            sent.append((title, excerpt, categories))
+        result = {
+            "summary": "脱敏摘要", "keywords": ["整理"], "tags": ["自动"],
+            "category": response_category,
+        }
+        return DeepSeekResult(json.dumps(result), 20, 10, 0, 144)
+
+    organizer = AutoOrganizer(workspace, settings, root / "redaction-models", generate=generate)
+    saved = settings.save(SaveProfile(**CUSTOM, api_key=KEY))
+    try:
+        with closing(workspace.connect()) as connection:
+            connection.execute(
+                "INSERT INTO categories (name) VALUES (?)",
+                ("联系人 test@example.com",),
+            )
+        organizer.enable(EnableOrganization(
+            profile_id=saved["id"], revision=saved["revision"],
+            categories=["收集箱", "联系人 test@example.com"],
+        ))
+        organizer.ledger.set_monthly_limit(1_000_000)
+        note = create(EntryCreate(
+            kind="note",
+            title="身份证110101199003071234",
+            body="邮箱 test@example.com，电话 13800138000",
+        ))
+        organizer.run_once()
+        assert len(sent) == 1
+        title, excerpt, categories = sent[0]
+        # A category that redaction would alter is withheld from the model.
+        assert categories == ["收集箱"]
+        assert ID_CARD_MARKER in title
+        assert EMAIL_MARKER in excerpt and PHONE_MARKER in excerpt
+        for private_value in ("test@example.com", "13800138000", "110101199003071234"):
+            assert private_value not in title and private_value not in excerpt
+        with closing(workspace.connect()) as connection:
+            stored = connection.execute(
+                "SELECT title, body FROM entries WHERE id = ?", (note["id"],)
+            ).fetchone()
+        assert tuple(stored) == (note["title"], note["body"])
+
+        # The model may not choose a category outside the filtered outbound list.
+        response_category = "联系人 test@example.com"
+        create(EntryCreate(kind="note", title="第二篇", body="普通正文"))
+        organizer.run_once()
+        assert any(
+            item["detail"] == "ORGANIZATION_INVALID_RESPONSE"
+            for item in organizer.list(0)["records"]
+        )
+        print("PASS organization always redacts outbound text and withholds categories redaction would change", flush=True)
+    finally:
+        settings.delete(ProfileId(id=saved["id"]))
+
+
 def verify_sidecar(command, root: Path) -> None:
     archive_path = root / "backup.zip"
     with backend(command, root / "sidecar") as port:
@@ -174,5 +240,6 @@ if __name__ == "__main__":
     with TemporaryDirectory(prefix="zhiji-organization-test-") as temporary:
         root = Path(temporary)
         verify_dispatch(root)
+        verify_redaction(root)
         verify_sidecar(command, root)
     print("PASS organization authorization, privacy, budget, audit, edits, lock, withdrawal and restore")

@@ -326,6 +326,90 @@ def verify_workflow(root, path):
     print("PASS private consent, explicit revocation, one-time use and local-only simulation", flush=True)
 
 
+def verify_redaction(root):
+    from cloud_audit import create_cloud_audit_router
+
+    path = root / "redaction-switch.db"
+    fixture_profile(path)
+    workspace = open_workspace(root / "redaction-workspace")
+    routes = create_entry_router(workspace).routes
+    create = next(route.endpoint for route in routes if route.path == "/entries" and "POST" in route.methods)
+    entry = create(EntryCreate(
+        kind="note",
+        title="联系 test@example.com",
+        body="电话+86 138-0013-8000，证110101199003071234",
+    ))
+    sent = []
+    request_bodies = []
+
+    class CapturingConnection(FakeConnection):
+        def request(self, method, url, body=None, headers=None):
+            sent.append(json.loads(json.loads(body)["input"]))
+            request_bodies.append(body)
+            super().request(method, url, body, headers)
+
+    def generate(profile, title, excerpt, *, send_guard):
+        return summarize(
+            profile, title, excerpt, send_guard=send_guard,
+            connection_factory=lambda *a, **kw: CapturingConnection(),
+        )
+
+    router = create_summary_router(workspace, load_cloud=lambda: load_deepseek(path), generate_cloud=generate)
+    endpoint = {route.path.rsplit("/", 1)[-1]: route.endpoint for route in router.routes}
+    audit_list, audit_detail = [route.endpoint for route in create_cloud_audit_router(workspace).routes]
+    endpoint["budget"](SummaryBudgetRequest(monthly_limit=1_000_000, mode="deepseek"))
+
+    def preview(**options):
+        return endpoint["preview"](SummaryPreviewRequest(
+            entry_id=entry["id"], version=entry["version"], mode="deepseek", **options,
+        ))
+
+    def run(item):
+        return endpoint["generate"](SummaryGenerateRequest(preview_id=item["preview_id"]))
+
+    assert SummaryPreviewRequest(entry_id=entry["id"], version=entry["version"]).redact is True
+    first = preview()
+    assert first["source"]["title"] == entry["title"]
+    assert first["source"]["excerpt"] == entry["body"]
+    outbound = first["outbound"]
+    assert "test@example.com" not in outbound["title"]
+    assert "【邮箱】" in outbound["title"]
+    assert "138-0013-8000" not in outbound["excerpt"]
+    assert "110101199003071234" not in outbound["excerpt"]
+    assert "【手机号】" in outbound["excerpt"] and "【身份证号】" in outbound["excerpt"]
+    assert "cached_text" not in first
+
+    first_result = run(first)
+    assert len(sent) == 1
+    assert sent[0] == {
+        "title": outbound["title"], "excerpt": outbound["excerpt"],
+    }
+    for private_value in ("test@example.com", "138-0013-8000", "110101199003071234"):
+        assert private_value not in json.dumps(sent[0])
+    (record,) = audit_list()["records"]
+    audited = audit_detail(record["id"])["request_body"]
+    assert audited.encode() == request_bodies[0]
+    assert "test@example.com" not in audited and "138-0013-8000" not in audited
+
+    # The cache is keyed by the actual outbound text, so the switch cannot
+    # reuse a redacted summary for a raw send or the other way around.
+    raw_preview = preview(redact=False)
+    assert "cached_text" not in raw_preview
+    assert raw_preview["outbound"]["title"] == entry["title"]
+    assert raw_preview["outbound"]["excerpt"] == entry["body"]
+    raw_result = run(raw_preview)
+    assert len(sent) == 2 and sent[1] == {"title": entry["title"], "excerpt": entry["body"]}
+
+    redacted_hit = preview()
+    assert redacted_hit["cached_text"] == first_result["text"]
+    assert len(sent) == 2
+    raw_hit = preview(redact=False)
+    assert raw_hit["cached_text"] == raw_result["text"]
+    assert len(sent) == 2
+    print("PASS cloud summary sends and caches redacted outbound text exactly matching the audit payload", flush=True)
+    print("PASS redaction switch keeps cache entries isolated and the raw preview available locally", flush=True)
+
+
 def verify_cache_limits():
     cache = _SummaryCache()
     def key(index):
@@ -462,5 +546,6 @@ if __name__ == "__main__":
         root = Path(directory)
         path = verify_transport(root)
         verify_workflow(root, path)
+        verify_redaction(root)
         verify_cache_limits()
         verify_cache(root)

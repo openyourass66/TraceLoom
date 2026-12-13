@@ -22,8 +22,18 @@ from search import _normalize
 MAX_ITEMS = 100
 MAX_TOPICS = 8
 MAX_COMPARISONS = 5
+MAX_MONTHS = 12
+MAX_GOALS = 5
 MAX_QUERY_LENGTH = 128
 FINGERPRINT_PATTERN = r"^[0-9a-f]{64}$"
+GOAL_MARKERS = tuple(
+    _normalize(value) for value in ("目标", "计划", "打算", "决定", "立志")
+)
+GOAL_TAG = _normalize("目标")
+GOAL_GENERIC_LABELS = frozenset(
+    _normalize(value)
+    for value in ("目标", "计划", "打算", "决定", "立志", "进度", "完成")
+)
 REPORT_DATE = "COALESCE(e.event_date, substr(e.created_at, 1, 10))"
 ITEM_FIELDS = (
     "entry_id", "version", "title", "day", "summary",
@@ -181,13 +191,23 @@ def _item(candidate: dict[str, Any]) -> dict[str, Any]:
     return {key: candidate[key] for key in ITEM_FIELDS}
 
 
+def _is_annual_scope(payload: ReportRequest) -> bool:
+    """A calendar year is the annual review scope used by the desktop UI."""
+    return (
+        payload.date_from[5:] == "01-01"
+        and payload.date_to[5:] == "12-31"
+        and payload.date_from[:4] == payload.date_to[:4]
+    )
+
+
 def _topic_summary(
-    candidates: list[dict[str, Any]],
+    candidates: list[dict[str, Any]], *, annual: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """CANDIDATE_SQL orders newest first, so each day is a contiguous group."""
     groups: dict[str, dict[str, Any]] = {}
     for candidate in candidates:
         seen: set[str] = set()
+        month = candidate["day"][:7]
         for label in (*candidate["keywords"], *candidate["tags"]):
             key = _normalize(label)
             if not key or key in seen:
@@ -197,15 +217,25 @@ def _topic_summary(
             if group is None:
                 groups[key] = {
                     "name": label, "count": 1, "days": 1,
+                    "months": {month: 1},
                     "first": candidate, "last": candidate,
                 }
             else:
                 group["count"] += 1
                 if group["first"]["day"] != candidate["day"]:
                     group["days"] += 1
+                group["months"][month] = group["months"].get(month, 0) + 1
                 group["first"] = candidate
 
-    ordered = sorted(groups, key=lambda key: (-groups[key]["count"], key))
+    def order_key(key: str) -> tuple[int, int, str]:
+        group = groups[key]
+        if annual:
+            # Surface themes that stay present across the year before
+            # concentrated single-month repeats.
+            return (-len(group["months"]), -group["count"], key)
+        return (0, -group["count"], key)
+
+    ordered = sorted(groups, key=order_key)
     topics = [
         {"name": groups[key]["name"], "count": groups[key]["count"]}
         for key in ordered[:MAX_TOPICS]
@@ -213,13 +243,77 @@ def _topic_summary(
     comparisons = []
     for key in ordered:
         group = groups[key]
-        if group["days"] > 1:
+        months = sorted(group["months"].items())[-MAX_MONTHS:]
+        if group["days"] > 1 and (not annual or len(months) > 1):
             comparisons.append({
-                **group, "first": _item(group["first"]), "last": _item(group["last"]),
+                "name": group["name"],
+                "count": group["count"],
+                "days": group["days"],
+                "months": [
+                    {"month": month, "count": count} for month, count in months
+                ],
+                "first": _item(group["first"]),
+                "last": _item(group["last"]),
             })
             if len(comparisons) == MAX_COMPARISONS:
                 break
     return topics, comparisons
+
+
+def _goal_labels(candidate: dict[str, Any]) -> list[tuple[str, str]]:
+    labels: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for label in (*candidate["keywords"], *candidate["tags"]):
+        key = _normalize(label)
+        if not key or key in seen or key in GOAL_GENERIC_LABELS:
+            continue
+        seen.add(key)
+        labels.append((key, label))
+    return labels
+
+
+def _goal_source(candidate: dict[str, Any]) -> bool:
+    text = _normalize(f"{candidate['title']} {candidate['summary']}")
+    return (
+        any(marker in text for marker in GOAL_MARKERS)
+        or any(_normalize(tag) == GOAL_TAG for tag in candidate["tags"])
+    )
+
+
+def _goal_summary(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Find goal clues and their latest strictly later same-topic follow-up."""
+    # Candidates arrive newest first. Keep only the newest index per topic.
+    newest: dict[str, int] = {}
+    plans: dict[tuple[str, str], tuple[int, int | None, str]] = {}
+    for index, candidate in enumerate(candidates):
+        labels = _goal_labels(candidate)
+        for key, _ in labels:
+            newest.setdefault(key, index)
+        if not _goal_source(candidate):
+            continue
+
+        group = ("topic", labels[0][0]) if labels else ("entry", candidate["entry_id"])
+        latest = None
+        topic = ""
+        for key, label in labels:
+            position = newest[key]
+            if candidates[position]["day"] <= candidate["day"]:
+                continue
+            if latest is None or position < latest:
+                latest = position
+                topic = label
+                group = ("topic", key)
+        # Earlier plans replace later ones for the same matched topic.
+        plans[group] = (index, latest, topic)
+
+    return [
+        {
+            "origin": _item(candidates[origin]),
+            "latest": _item(candidates[latest]) if latest is not None else None,
+            "topic": topic,
+        }
+        for origin, latest, topic in sorted(plans.values())[:MAX_GOALS]
+    ]
 
 
 def _fingerprint(payload: ReportRequest, query: str, candidates: list[dict[str, Any]]) -> str:
@@ -258,13 +352,15 @@ def _build(connection: sqlite3.Connection, payload: ReportRequest) -> dict[str, 
         if candidate is not None and _matches(candidate, query):
             candidates.append(candidate)
     fingerprint = _fingerprint(payload, query, candidates)
-    topics, comparisons = _topic_summary(candidates)
+    topics, comparisons = _topic_summary(candidates, annual=_is_annual_scope(payload))
+    goals = _goal_summary(candidates)
     items = [_item(candidate) for candidate in candidates[:MAX_ITEMS]]
     return {
         "fingerprint": fingerprint,
         "total": len(candidates),
         "topics": topics,
         "comparisons": comparisons,
+        "goals": goals,
         "items": items,
     }
 
@@ -276,6 +372,7 @@ def _with_status(report: dict[str, Any], status: str) -> dict[str, Any]:
         "total": report["total"],
         "topics": report["topics"],
         "comparisons": report["comparisons"],
+        "goals": report["goals"],
         "items": report["items"],
     }
 

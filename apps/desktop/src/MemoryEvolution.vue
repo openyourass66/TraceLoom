@@ -28,7 +28,8 @@ const mergeError = ref('')
 const trashOther = ref(false)
 let mergeRequest = 0
 const conflict = (item: EvolutionItem) => item.timing === 'same_day' &&
-  (item.signal === 'opposite' || item.signal === 'quantity')
+  (item.signal === 'opposite' || item.signal === 'quantity' ||
+    item.semantic_hint === 'possible_conflict')
 const flagged = computed(() => rows.value.filter(conflict))
 const visible = computed(() => onlyConflicts.value ? flagged.value : rows.value)
 const mergeBlockReason = computed(() => {
@@ -149,6 +150,16 @@ async function confirmMerge(): Promise<void> {
 
 function clue(item: EvolutionItem) {
   if (item.signal === 'anchor') return '当前记忆'
+  if (item.semantic_hint === 'possible_duplicate') {
+    return item.timing === 'unknown'
+      ? '可能重复 · 日期待核对，语义近似'
+      : '可能重复 · 语义近似，待核对'
+  }
+  if (item.semantic_hint === 'possible_conflict') {
+    if (item.timing === 'same_day') return '可能冲突 · 语义近似但倾向相反，待核对'
+    if (item.timing === 'unknown') return '日期待核对 · 语义近似但倾向相反'
+    return '演变线索 · 语义近似但倾向相反'
+  }
   if (item.signal === 'same') return '表述相同或等价'
   if (item.signal === 'different') return ''
   const reason = item.signal === 'quantity' ? '数值不同' : '倾向相反'
@@ -234,7 +245,7 @@ onMounted(() => {
         </div>
         <small v-if="crossSource">跨来源对照不限标题和标签，只比较引用了不同原文、且原文仍可用的记忆。同来源的记忆不会重复对照。</small>
         <small v-else>按同名标题或标签对照。</small>
-        <small>按事件日期从早到晚排列，缺失时用记录日期。提示只比较短文本中的同义改写、倾向相反（如支持与反对）和数值差异（含同维度单位换算），不判断更多语义细节，请结合出处判断。同日出现倾向相反或数值不同时列为可能冲突。</small>
+        <small>按事件日期排列，缺失时用记录日期。同名或同标签的同类型短文本可获得本地语义提示。请核对出处后决定是否合并。跨日出现相反表述时保留为演变线索。</small>
         <p v-if="error" role="alert">{{ error }} <button class="button" @click="load()">重试</button></p>
         <p v-else-if="!busy && !visible.length">已加载的记录中没有匹配项。</p>
         <p v-else-if="!busy && rows.length === 1 && !onlyConflicts">
@@ -244,7 +255,11 @@ onMounted(() => {
           <li v-for="item in visible" :key="item.id" :class="{ active: item.id === id }">
             <div class="meta">
               <strong>{{ item.event_date || item.created_at.slice(0, 10) + ' 记录' }}</strong>
-              <span v-if="clue(item)" :class="{ warning: conflict(item) }">{{ clue(item) }}</span>
+              <span
+                v-if="clue(item)"
+                :class="{ warning: conflict(item) }"
+                :title="item.semantic_hint ? '本地语义模型仅提供待核对提示，不会自动合并或覆盖。' : ''"
+              >{{ clue(item) }}</span>
             </div>
             <h3>{{ item.title }}</h3>
             <small>

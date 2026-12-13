@@ -13,10 +13,12 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from entries import Workspace, _regular_entry, read_connection, utc_now, write_transaction
+from vault_files import decrypt_original_to, encrypt_original
 from workspace_files import (
     MAX_ORIGINAL_BYTES, MAX_PATH_LENGTH, SHA256_PATTERN, ImportRequest,
-    _OriginalConflict, _OriginalTooLarge, _copy_hashed, _original_relative_path,
-    _publish_staged_original, _remove_quietly,
+    _OriginalConflict, _OriginalTooLarge, _copy_hashed, _hash_source,
+    _original_relative_path, _publish_staged_original, _remove_quietly,
+    _vault_key,
 )
 
 ATTACHMENT_COLUMNS = "id, name, media_type, byte_size, sha256, created_at"
@@ -46,10 +48,15 @@ def _attach_one(workspace: Workspace, entry_id: str, raw_path: str) -> dict[str,
             raise AttachmentError("not_a_file")
         if path.stat().st_size > MAX_ORIGINAL_BYTES:
             raise AttachmentError("file_too_large")
-        sha256, size = _copy_hashed(path, stage, MAX_ORIGINAL_BYTES)
+        key = _vault_key(workspace)
+        if key is None:
+            sha256, size = _copy_hashed(path, stage, MAX_ORIGINAL_BYTES)
+        else:
+            sha256, size = _hash_source(path, MAX_ORIGINAL_BYTES)
+            encrypt_original(key, path, stage, sha256, size)
         with write_transaction(workspace) as connection:
             _require_active(connection, entry_id)
-            _publish_staged_original(workspace, stage, sha256)
+            _publish_staged_original(workspace, stage, sha256, key=key)
             existing = connection.execute(
                 f"SELECT {ATTACHMENT_COLUMNS} FROM entry_attachments WHERE entry_id = ? AND sha256 = ?",
                 (entry_id, sha256),
@@ -157,9 +164,18 @@ def create_attachment_router(workspace: Workspace) -> APIRouter:
                 source = workspace.originals_dir / sha256[:2] / sha256
                 if source.resolve(strict=True) != source or not source.is_file():
                     raise AttachmentError("original_conflict")
-                copied = _copy_hashed(source, stage, attachment["byte_size"])
-                if copied != (sha256, attachment["byte_size"]):
-                    raise AttachmentError("original_conflict")
+                key = _vault_key(workspace)
+                if key is None:
+                    copied = _copy_hashed(source, stage, attachment["byte_size"])
+                    if copied != (sha256, attachment["byte_size"]):
+                        raise AttachmentError("original_conflict")
+                else:
+                    with stage.open("xb") as output:
+                        decrypt_original_to(
+                            key, source, output, sha256, attachment["byte_size"]
+                        )
+                        output.flush()
+                        os.fsync(output.fileno())
                 os.replace(stage, target)
         except (OSError, ValueError, AttachmentError, _OriginalTooLarge):
             raise HTTPException(status_code=500, detail="ATTACHMENT_SAVE_FAILED") from None

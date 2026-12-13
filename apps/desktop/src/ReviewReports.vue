@@ -1,16 +1,20 @@
 <script setup lang="ts">
+import { useWorkspacePage } from './workspacePage'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   isWorkspaceError,
   reviewReports,
+  reviewSchedule,
+  type ReviewPeriod,
   type EntrySummary,
   type ReviewReport,
   type ReviewReportAction,
+  type ReviewReportComparison,
   type ReviewReportItem,
 } from './workspace'
 
-const props = defineProps<{ entries: EntrySummary[]; ready: boolean }>()
-const emit = defineEmits<{ openEntry: [EntrySummary] }>()
+const props = defineProps<{ entries: EntrySummary[]; ready: boolean; dialogOnly?: boolean }>()
+const emit = defineEmits<{ openEntry: [EntrySummary]; close: [] }>()
 
 const MAX_ITEMS = 100
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000
@@ -24,17 +28,29 @@ interface AppliedReview extends DateRange {
   q: string
 }
 
+interface TrendMonth {
+  month: string
+  count: number
+  width: string
+}
+
+const showPage = useWorkspacePage('reports')
 const dialog = ref<HTMLDialogElement | null>(null)
 const homeReport = ref<ReviewReport | null>(null)
 const homeLoading = ref(false)
 const homeBusy = ref(false)
 const homeError = ref('')
-const homeRange = weekRange(0)
+const homeRange = ref(weekRange(0))
+const pendingPeriods = ref<ReviewPeriod[]>([])
+const scheduleFailed = ref(false)
+const scheduleError = ref(false)
+let scheduleRequest = 0
 let homeRequest = 0
 
-const preset = ref<'week' | 'month' | 'custom'>('week')
+const preset = ref<'week' | 'month' | 'year' | 'custom'>('week')
 const weekOffset = ref(0)
 const monthOffset = ref(0)
+const yearOffset = ref(0)
 const topicDraft = ref('')
 const customFrom = ref('')
 const customTo = ref('')
@@ -54,7 +70,23 @@ const appliedLabel = computed(() => (applied.value ? rangeLabel(applied.value.fr
 const appliedDateRange = computed(() => (applied.value ? `${applied.value.from} 至 ${applied.value.to}` : ''))
 const weekOffsetText = computed(() => weekLabel(weekOffset.value))
 const monthOffsetText = computed(() => monthLabel(monthOffset.value))
+const yearOffsetText = computed(() => yearLabel(yearOffset.value))
 const statusLabels = { new: '未标记', saved: '已保存', ignored: '已忽略' } as const
+const annualScope = computed(() => isYearRange(applied.value))
+const goalClues = computed(() => {
+  const goals = report.value?.goals
+  if (!Array.isArray(goals)) return []
+  return goals.filter(goal => Boolean(goal?.origin))
+})
+const comparisonTrends = computed<TrendMonth[][]>(() =>
+  (report.value?.comparisons ?? []).map(comparison => monthTrend(comparison)),
+)
+const annualClues = computed<ReviewReportComparison[]>(() => {
+  if (!annualScope.value) return []
+  return (report.value?.comparisons ?? []).filter(
+    comparison => (comparison.months?.length ?? 0) > 1,
+  )
+})
 
 function pad2(value: number): string {
   return String(value).padStart(2, '0')
@@ -106,6 +138,11 @@ function monthRange(offset: number): DateRange {
   return { from: formatDay(first), to: formatDay(last) }
 }
 
+function yearRange(offset = 0): DateRange {
+  const year = today().getFullYear() + offset
+  return { from: `${year}-01-01`, to: `${year}-12-31` }
+}
+
 function weekLabel(offset: number): string {
   if (offset === 0) return '本周'
   if (offset === -1) return '上周'
@@ -120,7 +157,30 @@ function monthLabel(offset: number): string {
   return offset < 0 ? `${-offset} 个月前` : `${offset} 个月后`
 }
 
+function yearLabel(offset: number): string {
+  if (offset === 0) return '今年'
+  if (offset === -1) return '去年'
+  if (offset === 1) return '明年'
+  return offset < 0 ? `${-offset} 年前` : `${offset} 年后`
+}
+
+function isYearRange(range: DateRange | null): boolean {
+  if (!range) return false
+  const first = parseDay(range.from)
+  const last = parseDay(range.to)
+  return Boolean(
+    first && last
+    && first.getMonth() === 0 && first.getDate() === 1
+    && last.getMonth() === 11 && last.getDate() === 31
+    && first.getFullYear() === last.getFullYear(),
+  )
+}
+
 function rangeLabel(from: string, to: string): string {
+  const range = { from, to }
+  if (isYearRange(range)) {
+    return yearLabel(parseDay(from)!.getFullYear() - today().getFullYear())
+  }
   const weekStart = parseDay(from)
   if (weekStart && formatDay(addDays(weekStart, 6)) === to) {
     const difference = Math.round((weekStart.getTime() - mondayOf(today()).getTime()) / WEEK_MS)
@@ -138,6 +198,25 @@ function rangeLabel(from: string, to: string): string {
   return ''
 }
 
+function monthTrend(comparison: ReviewReportComparison): TrendMonth[] {
+  const months = comparison.months ?? []
+  if (months.length < 2) return []
+  const max = Math.max(...months.map(month => month.count))
+  return months.map(month => ({
+    ...month,
+    width: `${(month.count / max) * 100}%`,
+  }))
+}
+
+function trendAt(index: number): TrendMonth[] {
+  return comparisonTrends.value[index] ?? []
+}
+
+function trendLabel(month: string): string {
+  const match = /^(\d{4})-(\d{2})$/.exec(month)
+  return match ? `${match[1]}年${Number(match[2])}月` : month
+}
+
 function normalize(result: ReviewReport): ReviewReport {
   const comparisons = Array.isArray(result.comparisons) ? result.comparisons : []
   return { ...result, comparisons, items: result.items.slice(0, MAX_ITEMS) }
@@ -146,7 +225,7 @@ function normalize(result: ReviewReport): ReviewReport {
 function describe(cause: unknown): string {
   if (isWorkspaceError(cause, 'REPORT_EMPTY')) return '该范围没有可回顾的已整理内容。'
   if (isWorkspaceError(cause, 'REPORT_STALE')) return '回顾内容已变化，请重新读取后再操作。'
-  return '无法读取周月回顾，请稍后重试。'
+  return '无法读取回顾，请稍后重试。'
 }
 
 function fetchReview(
@@ -165,7 +244,7 @@ function fetchReview(
 }
 
 function isHomeQuery(query: AppliedReview): boolean {
-  return !query.q && query.from === homeRange.from && query.to === homeRange.to
+  return !query.q && query.from === homeRange.value.from && query.to === homeRange.value.to
 }
 
 async function loadHome(): Promise<void> {
@@ -174,7 +253,7 @@ async function loadHome(): Promise<void> {
   homeLoading.value = true
   homeError.value = ''
   try {
-    const result = await fetchReview(homeRange, '')
+    const result = await fetchReview(homeRange.value, '')
     if (ticket !== homeRequest) return
     homeReport.value = normalize(result)
   } catch (cause) {
@@ -191,7 +270,7 @@ async function restoreHome(): Promise<void> {
   homeBusy.value = true
   homeError.value = ''
   try {
-    const result = await fetchReview(homeRange, '', 'reset', current.fingerprint)
+    const result = await fetchReview(homeRange.value, '', 'reset', current.fingerprint)
     if (ticket !== homeRequest) return
     homeReport.value = normalize(result)
   } catch (cause) {
@@ -201,17 +280,32 @@ async function restoreHome(): Promise<void> {
   }
 }
 
-function openReview(): void {
+async function loadSchedule(): Promise<void> {
   if (!props.ready) return
-  preset.value = 'week'
+  const ticket = ++scheduleRequest
+  try {
+    const result = await reviewSchedule()
+    if (ticket !== scheduleRequest) return
+    pendingPeriods.value = result.periods
+    scheduleFailed.value = result.failed
+    scheduleError.value = false
+  } catch {
+    if (ticket === scheduleRequest) scheduleError.value = true
+  }
+}
+
+function openReview(period?: ReviewPeriod): void {
+  if (!props.ready) return
+  preset.value = period ? 'custom' : 'week'
   weekOffset.value = 0
   monthOffset.value = 0
+  yearOffset.value = 0
   topicDraft.value = ''
-  customFrom.value = ''
-  customTo.value = ''
+  customFrom.value = period?.date_from ?? ''
+  customTo.value = period?.date_to ?? ''
   rangeError.value = ''
-  dialog.value?.showModal()
-  void applyRange(weekRange(0), '')
+  showPage(dialog.value)
+  void applyRange(period ? { from: period.date_from, to: period.date_to } : weekRange(0), '')
 }
 
 async function applyRange(range: DateRange, q: string): Promise<void> {
@@ -244,6 +338,17 @@ function chooseMonth(offset: number): void {
   preset.value = 'month'
   monthOffset.value = offset
   void applyRange(monthRange(offset), topicDraft.value.trim())
+}
+
+function chooseYear(offset: number): void {
+  if (busy.value) return
+  const range = yearRange(offset)
+  preset.value = 'year'
+  yearOffset.value = offset
+  customFrom.value = range.from
+  customTo.value = range.to
+  rangeError.value = ''
+  void applyRange(range, topicDraft.value.trim())
 }
 
 function selectCustom(): void {
@@ -302,6 +407,7 @@ async function decide(action: 'save' | 'ignore' | 'reset'): Promise<void> {
     if (ticket !== requestTicket) return
     const next = normalize(result)
     report.value = next
+    void loadSchedule()
     if (isHomeQuery(query)) {
       homeReport.value = next
       homeError.value = ''
@@ -315,6 +421,7 @@ async function decide(action: 'save' | 'ignore' | 'reset'): Promise<void> {
 
 function onDialogClosed(): void {
   if (deciding.value) return
+  emit('close')
   requestTicket += 1
   loading.value = false
   report.value = null
@@ -334,8 +441,29 @@ function openItem(item: ReviewReportItem): void {
   emit('openEntry', entry)
 }
 
-watch(() => props.ready, (ready) => {
-  if (ready) void loadHome()
+defineExpose({ openReview })
+
+watch(() => props.ready && !props.dialogOnly, (ready, _, onCleanup) => {
+  if (!ready) return
+  homeRange.value = weekRange(0)
+  void loadHome()
+  void loadSchedule()
+  const timer = window.setInterval(() => {
+    const week = weekRange(0)
+    if (!homeBusy.value && week.from !== homeRange.value.from) {
+      homeRange.value = week
+      homeReport.value = null
+      void loadHome()
+    }
+    void loadSchedule()
+  }, 60_000)
+  onCleanup(() => {
+    window.clearInterval(timer)
+    scheduleRequest++
+    pendingPeriods.value = []
+    scheduleError.value = false
+    scheduleFailed.value = false
+  })
 }, { immediate: true })
 
 onBeforeUnmount(() => {
@@ -345,11 +473,23 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="review-home" aria-labelledby="review-home-heading">
+  <section v-if="!dialogOnly" class="review-home" aria-labelledby="review-home-heading">
     <div class="review-home__head">
       <h3 id="review-home-heading">AI 发现</h3>
-      <button type="button" class="button" :disabled="!ready || homeLoading || homeBusy" @click="openReview">
-        打开周月回顾
+      <button type="button" class="button" :disabled="!ready || homeLoading || homeBusy" @click="openReview()">
+        查看回顾 ↗
+      </button>
+    </div>
+    <div v-if="scheduleError" class="review-home__error">
+      <span role="alert">待查看回顾读取失败</span>
+      <button type="button" class="button" @click="loadSchedule">重试</button>
+    </div>
+    <p v-else-if="scheduleFailed" class="review-muted" role="status">部分回顾生成失败，一分钟内自动重试。</p>
+    <div v-if="pendingPeriods.length" class="review-presets" role="group" aria-label="待查看回顾">
+      <strong>待查看</strong>
+      <button v-for="period in pendingPeriods" :key="period.kind + period.date_from"
+        class="button" type="button" :disabled="!ready || busy" @click="openReview(period)">
+        {{ period.kind === 'week' ? '周回顾' : '月回顾' }} · {{ period.date_from }} 至 {{ period.date_to }}
       </button>
     </div>
     <p v-if="homeLoading" class="review-muted" role="status">正在汇总本周的整理结果…</p>
@@ -372,7 +512,7 @@ onBeforeUnmount(() => {
           </ul>
           <p v-else class="review-muted">本周暂无主题。</p>
           <div class="review-home__actions">
-            <button type="button" class="button" :disabled="homeBusy" @click="openReview">
+            <button type="button" class="button" :disabled="homeBusy" @click="openReview()">
               查看 {{ homeReport.total }} 条发现
             </button>
             <span v-if="homeReport.status === 'saved'" class="review-saved">本周回顾已标记保存。</span>
@@ -387,7 +527,7 @@ onBeforeUnmount(() => {
     <dialog ref="dialog" class="confirmation-dialog review-dialog" aria-labelledby="review-dialog-title"
       @cancel="deciding && $event.preventDefault()" @close="onDialogClosed">
       <header class="dialog__header">
-        <h2 id="review-dialog-title">周月回顾</h2>
+        <h2 id="review-dialog-title">AI 回顾</h2>
         <button type="button" class="button" :disabled="deciding" @click="dialog?.close()">关闭</button>
       </header>
       <div class="review-body">
@@ -401,6 +541,10 @@ onBeforeUnmount(() => {
               :disabled="busy" @click="chooseMonth(-1)">上月</button>
             <button type="button" class="button" :aria-pressed="preset === 'month' && monthOffset === 0"
               :disabled="busy" @click="chooseMonth(0)">本月</button>
+            <button type="button" class="button" :aria-pressed="preset === 'year' && yearOffset === 0"
+              :disabled="busy" @click="chooseYear(0)">今年</button>
+            <button type="button" class="button" :aria-pressed="preset === 'year' && yearOffset === -1"
+              :disabled="busy" @click="chooseYear(-1)">去年</button>
             <button type="button" class="button" :aria-pressed="preset === 'custom'"
               :disabled="busy" @click="selectCustom">自选</button>
           </div>
@@ -414,6 +558,11 @@ onBeforeUnmount(() => {
             <button type="button" class="button" :disabled="busy" @click="chooseMonth(monthOffset - 1)">上一月</button>
             <span>{{ monthOffsetText }}</span>
             <button type="button" class="button" :disabled="busy" @click="chooseMonth(monthOffset + 1)">下一月</button>
+          </div>
+          <div v-else-if="preset === 'year'" class="review-nav year-view" role="group" aria-label="按年翻阅">
+            <button type="button" class="button" :disabled="busy" @click="chooseYear(yearOffset - 1)">上一年</button>
+            <span>{{ yearOffsetText }} · {{ appliedDateRange }}</span>
+            <button type="button" class="button" :disabled="busy" @click="chooseYear(yearOffset + 1)">下一年</button>
           </div>
 
           <form v-if="preset === 'custom'" class="review-custom" @submit.prevent="applyCustom">
@@ -476,10 +625,74 @@ onBeforeUnmount(() => {
                   </button>
                 </li>
               </ul>
+              <section v-if="annualScope && annualClues.length" class="review-comparisons review-annual"
+                aria-labelledby="review-annual-title">
+                <h4 id="review-annual-title">年度线索</h4>
+                <p class="review-muted">跨月份出现的主题与成长线索，可跳转核对全年最早和最近的来源。</p>
+                <ul class="review-annual__list">
+                  <li v-for="clue in annualClues" :key="clue.name">
+                    <button type="button" class="review-topic-button" :disabled="busy" @click="filterTopic(clue.name)">
+                      {{ clue.name }}<span class="review-count">{{ clue.months?.length ?? 0 }} 个月 · {{ clue.count }} 条</span>
+                    </button>
+                    <span class="review-muted">{{ clue.first.day }} 至 {{ clue.last.day }}</span>
+                    <button type="button" class="button" :disabled="!entryFor(clue.first)"
+                      @click="openItem(clue.first)">最早来源</button>
+                    <button type="button" class="button" :disabled="!entryFor(clue.last)"
+                      @click="openItem(clue.last)">最近来源</button>
+                  </li>
+                </ul>
+              </section>
+              <section v-if="goalClues.length" class="review-comparisons review-goals"
+                aria-labelledby="review-goals-title">
+                <h4 id="review-goals-title">{{ annualScope ? '年度目标线索' : '目标线索' }}</h4>
+                <p class="review-muted">
+                  {{ annualScope ? '对照年内计划与后续同主题记录，核实全年目标进展。' : '对照计划与后续同主题记录，核实目标进展。' }}
+                </p>
+                <details v-for="(goal, index) in goalClues" :key="`${goal.origin.entry_id}:${goal.origin.version}:${index}`"
+                  class="review-comparison" :open="index === 0">
+                  <summary>
+                    <span class="review-comparison__name">{{ goal.topic || goal.origin.title || '未命名目标' }}</span>
+                    <span class="review-count">
+                      {{ goal.latest ? `最新同主题 · ${goal.latest.day}` : '暂无后续同主题记录' }}
+                    </span>
+                  </summary>
+                  <div class="review-comparison__pair">
+                    <article>
+                      <header>
+                        <time :datetime="goal.origin.day">{{ goal.origin.day }}</time>
+                        <strong>{{ goal.origin.title || '未命名条目' }}</strong>
+                        <span class="review-tag">原始计划</span>
+                      </header>
+                      <p>{{ goal.origin.summary }}</p>
+                      <button type="button" class="button" :disabled="!entryFor(goal.origin)"
+                        @click="openItem(goal.origin)">
+                        {{ entryFor(goal.origin) ? '查看原始计划' : '原文不在当前列表' }}
+                      </button>
+                    </article>
+                    <article v-if="goal.latest">
+                      <header>
+                        <time :datetime="goal.latest.day">{{ goal.latest.day }}</time>
+                        <strong>{{ goal.latest.title || '未命名条目' }}</strong>
+                        <span class="review-tag">最新同主题</span>
+                      </header>
+                      <p>{{ goal.latest.summary }}</p>
+                      <button type="button" class="button" :disabled="!entryFor(goal.latest)"
+                        @click="openItem(goal.latest)">
+                        {{ entryFor(goal.latest) ? '查看最新同主题记录' : '原文不在当前列表' }}
+                      </button>
+                    </article>
+                    <article v-else class="review-goal__empty">
+                      <p class="review-muted">未找到后续同主题记录。</p>
+                    </article>
+                  </div>
+                </details>
+              </section>
               <section v-if="report.comparisons.length" class="review-comparisons"
                 aria-labelledby="review-comparisons-title">
-                <h4 id="review-comparisons-title">跨记录对照</h4>
-                <p class="review-muted">以相同关键词或标签对照最早和最近的摘要。</p>
+                <h4 id="review-comparisons-title">{{ annualScope ? '全年跨月主题' : '跨记录对照' }}</h4>
+                <p class="review-muted">
+                  {{ annualScope ? '按月份跨度排列全年主题，对照最早和最近的来源摘要。' : '以相同关键词或标签对照最早和最近的摘要。' }}
+                </p>
                 <details v-for="(comparison, index) in report.comparisons" :key="comparison.name"
                   class="review-comparison" :open="index === 0">
                   <summary>
@@ -509,6 +722,18 @@ onBeforeUnmount(() => {
                         {{ entryFor(comparison.last) ? '查看最近原文' : '原文不在当前列表' }}
                       </button>
                     </article>
+                  </div>
+                  <div v-if="trendAt(index).length" class="review-trend">
+                    <p class="review-muted">所选范围最近 {{ trendAt(index).length }} 个有记录月份</p>
+                    <ul class="review-trend__bars" :aria-label="`${comparison.name} 月度条数`">
+                      <li v-for="month in trendAt(index)" :key="month.month">
+                        <span class="review-trend__label">{{ trendLabel(month.month) }}</span>
+                        <span class="review-trend__bar" aria-hidden="true">
+                          <span :style="{ width: month.width }"></span>
+                        </span>
+                        <span class="review-count">{{ month.count }} 条</span>
+                      </li>
+                    </ul>
                   </div>
                 </details>
               </section>
@@ -544,12 +769,10 @@ onBeforeUnmount(() => {
 <style scoped>
 .review-home {
   margin-top: 1.25rem;
-  padding: .75rem .85rem;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--chrome);
+  padding: 0;
+  border: 0;
 }
-.review-home h3 { margin: 0; font-size: 1rem; }
+.review-home h3 { margin: 0; font: bold 18px var(--serif); }
 .review-home__head {
   display: flex;
   flex-wrap: wrap;
@@ -612,6 +835,19 @@ onBeforeUnmount(() => {
   background: var(--chrome);
 }
 .review-comparisons h4 { margin: 0; font-size: .92rem; }
+.review-annual__list {
+  display: grid;
+  gap: .4rem;
+  margin: .5rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+.review-annual__list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .4rem;
+}
 .review-comparison {
   margin-top: .5rem;
   padding-top: .5rem;
@@ -655,6 +891,40 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
+.review-goal__empty p { margin: 0; }
+.review-trend { margin-top: .55rem; }
+.review-trend__bars {
+  display: grid;
+  gap: .25rem;
+  margin: .3rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+.review-trend__bars li {
+  display: grid;
+  grid-template-columns: minmax(4.5rem, auto) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: .45rem;
+  font-size: .78rem;
+}
+.review-trend__label {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.review-trend__bar {
+  display: block;
+  height: .5rem;
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+}
+.review-trend__bar span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
 .confirmation-dialog.review-dialog {
   width: min(54rem, calc(100% - 2rem));
   max-height: calc(100dvh - 2rem);
@@ -680,10 +950,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: .4rem;
 }
-.review-presets .button[aria-pressed="true"] {
-  border-color: var(--accent);
-  background: var(--active);
-}
+
 .review-nav span { color: var(--muted); font-size: .85rem; }
 .review-custom,
 .review-topic {
@@ -708,7 +975,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   min-height: 32px;
   padding: 3px 7px;
-  border: 1px solid #cbd3df;
+  border: 1px solid var(--border);
   border-radius: 4px;
   background: var(--surface);
 }
@@ -783,5 +1050,6 @@ onBeforeUnmount(() => {
   .review-presets .button,
   .review-decision .button { flex: 1 1 auto; }
   .review-results__head h3 { font-size: .95rem; }
+  .review-trend__bars li { grid-template-columns: minmax(4rem, auto) minmax(0, 1fr) auto; gap: .35rem; }
 }
 </style>

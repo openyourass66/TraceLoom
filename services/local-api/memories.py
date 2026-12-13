@@ -36,6 +36,7 @@ from entries import (
     EntryCreate,
     VersionRequest,
     _payload_values,
+    propagate_derived_privacy,
     read_connection,
     row_to_entry,
     utc_now,
@@ -560,36 +561,6 @@ def export_memory_details(
     return _memory_payload(connection, state)
 
 
-def promote_source_privacy(
-    connection: sqlite3.Connection, source_id: str, now: str
-) -> int:
-    """Upgrade every associated memory when its source becomes more restricted.
-
-    Each higher restriction advances the entry version so existing editors
-    cannot save against an older restriction. Content and source snapshots stay.
-    """
-
-    inherited = _source_privacy(connection, source_id)
-    targets = connection.execute(
-        "SELECT e.id, e.is_private FROM entries e "
-        "JOIN memory_source_history h ON h.memory_id = e.id WHERE h.source_id = ?",
-        (source_id,),
-    ).fetchall()
-    changed = 0
-    for row in targets:
-        current = entry_privacy(connection, row["id"], bool(row["is_private"]))
-        level = strongest_privacy(current, inherited)
-        if level == current:
-            continue
-        connection.execute(
-            "UPDATE entries SET is_private = 1, version = version + 1, updated_at = ? WHERE id = ?",
-            (now, row["id"]),
-        )
-        set_entry_privacy(connection, row["id"], level)
-        changed += 1
-    return changed
-
-
 def create_memory_router(workspace: Workspace) -> APIRouter:
     """Create authenticated memory routes for one workspace."""
 
@@ -674,6 +645,8 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
                     (payload.nature, _dump_sources(sources), memory_id),
                 )
                 set_entry_privacy(connection, memory_id, privacy)
+                if privacy != current:
+                    propagate_derived_privacy(connection, memory_id, privacy, now)
                 snapshot = _snapshot_from_payload(payload, sources, privacy)
                 if payload.review_id:
                     from memory_reviews import consume_review
@@ -713,10 +686,11 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
                 _require_current_sources(connection, target_sources)
                 _require_current_sources(connection, other_sources)
                 sources = _merge_source_lists(target_sources, other_sources)
+                target_privacy = entry_privacy(
+                    connection, memory_id, bool(target["is_private"])
+                )
                 privacy = strongest_privacy(
-                    entry_privacy(
-                        connection, memory_id, bool(target["is_private"])
-                    ),
+                    target_privacy,
                     entry_privacy(
                         connection, payload.other_id, bool(other["is_private"])
                     ),
@@ -758,6 +732,8 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
                     (_dump_sources(sources), memory_id),
                 )
                 set_entry_privacy(connection, memory_id, privacy)
+                if privacy != target_privacy:
+                    propagate_derived_privacy(connection, memory_id, privacy, now)
                 values = (
                     MEMORY_KIND,
                     target_row["title"],
@@ -882,7 +858,10 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
                 historical = snapshot.get("privacy_level")
                 if historical not in ("normal", "private", "local_only"):
                     historical = "local_only" if snapshot.get("private") else "normal"
-                privacy = strongest_privacy(entry_privacy(connection, memory_id, bool(state["is_private"])), historical)
+                current = entry_privacy(
+                    connection, memory_id, bool(state["is_private"])
+                )
+                privacy = strongest_privacy(current, historical)
                 for source in sources:
                     if source["entry_id"]:
                         privacy = strongest_privacy(privacy, _source_privacy(connection, source["entry_id"]))
@@ -904,6 +883,8 @@ def create_memory_router(workspace: Workspace) -> APIRouter:
                     (nature, _dump_sources(sources), memory_id),
                 )
                 set_entry_privacy(connection, memory_id, privacy)
+                if privacy != current:
+                    propagate_derived_privacy(connection, memory_id, privacy, now)
                 restored = _saved_snapshot(values, nature, sources, privacy)
                 restored["memory_type"] = snapshot.get("memory_type")
                 set_memory_type(connection, memory_id, restored["memory_type"])

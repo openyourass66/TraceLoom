@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useWorkspacePage } from './workspacePage'
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
 import RelationEditor from './RelationEditor.vue'
 import RelationSuggestions from './RelationSuggestions.vue'
@@ -11,9 +12,10 @@ import { privacyLabels, type PrivacyLevel, type EntrySummary } from './workspace
 
 const RelationGraph = defineAsyncComponent(() => import('./RelationGraph.vue'))
 const graphOpen = ref(false)
-const props = defineProps<{ entry: NamedEndpoint | null; entries: EntrySummary[] }>()
+const props = defineProps<{ entry: NamedEndpoint | null; entries: EntrySummary[]; initialEntity?: string }>()
 const emit = defineEmits<{ close: []; openEntry: [id: string] }>()
 
+const showPage = useWorkspacePage('graph')
 const dialog = ref<HTMLDialogElement | null>(null)
 const entities = ref<Entity[]>([])
 const entity = ref<Entity | null>(null)
@@ -198,9 +200,11 @@ async function confirmRemove(relation: Relation): Promise<void> {
 }
 
 onMounted(() => {
-  dialog.value?.showModal()
+  showPage(dialog.value)
   if (props.entry) void loadRelations()
-  else void loadEntities()
+  else void loadEntities().then(() => {
+    if (props.initialEntity) void navigate({ kind: 'entity', id: props.initialEntity })
+  })
 })
 onBeforeUnmount(() => {
   entityRequest += 1

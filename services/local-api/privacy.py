@@ -53,6 +53,12 @@ def promote_relation_privacy(
     """, {"kind": kind, "id": item_id, "level": level})
 
 
+def is_derived_note(connection: sqlite3.Connection, entry_id: str) -> bool:
+    return connection.execute(
+        "SELECT 1 FROM chat_note_sources WHERE note_id = ? LIMIT 1", (entry_id,)
+    ).fetchone() is not None
+
+
 def strongest_privacy(first: PrivacyLevel, second: PrivacyLevel) -> PrivacyLevel:
     if "local_only" in (first, second):
         return "local_only"

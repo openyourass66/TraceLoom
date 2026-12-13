@@ -1,11 +1,67 @@
+# Internal documentation and agent instructions stay out of the public source branch.
+/docs/
+/AGENTS.md
+/*.md
+!/README.md
+
+# Local agent and temporary test state.
+/.delegate/
+/.tmp-ui-mock/
+/.tmp-*
+/.codex/
+/data/
+
+# Operating-system and editor files.
+.DS_Store
+Thumbs.db
+desktop.ini
+/.idea/
+/.vscode/
+*.log
+
+# Node and Vite.
+/apps/desktop/node_modules/
+/apps/desktop/dist/
+/apps/desktop/.vite/
+/apps/desktop/coverage/
+
+# Python.
+**/__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 /services/local-api/.venv/
-/services/local-api/__pycache__/
 /services/local-api/build/
 /services/local-api/dist/
 /services/local-api/*.spec
-/apps/desktop/node_modules/
-/apps/desktop/dist/
-/apps/desktop/.sidecar-build/
+/services/local-api/backend-test-*/
+
+# Rust, Tauri and packaged binaries.
+/apps/desktop/src-tauri/target/
 /apps/desktop/src-tauri/binaries/
 /apps/desktop/src-tauri/gen/schemas/
-/apps/desktop/src-tauri/target/
+/apps/desktop/.sidecar-build/
+
+# Local data, archives, credentials and model caches.
+*.sqlite
+*.sqlite3
+*.db
+*.db-shm
+*.db-wal
+backend.lock
+zhiji.vault
+*.zjb
+*.onnx
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+secrets.json

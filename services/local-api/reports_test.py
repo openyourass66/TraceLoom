@@ -158,12 +158,102 @@ def verify(command, root: Path) -> None:
                  "2026-09-15T00:00:00.000000Z"),
             )
 
+        def raw_entry(title, day, summary, keywords=(), tags=(), *, private=False,
+                      private_result=False):
+            entry_id = str(uuid4())
+            connection.execute(
+                "INSERT INTO entries (id, kind, title, body, event_date, category, tags, "
+                "is_private, version, created_at, updated_at) "
+                "VALUES (?, 'note', ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                (entry_id, title, "目标测试正文", day, "目标",
+                 json.dumps(list(tags), ensure_ascii=False), int(private),
+                 f"{day}T00:00:00.000000Z", f"{day}T00:00:00.000000Z"),
+            )
+            connection.execute(
+                "INSERT INTO automatic_results (id, entry_id, source_version, status, result, "
+                "is_private, updated_at) VALUES (?, ?, 1, 'ready', ?, ?, ?)",
+                (str(uuid4()), entry_id, result(summary, keywords, tags, "目标"),
+                 int(private_result), f"{day}T00:00:00.000000Z"),
+            )
+            return entry_id
+
+        raw_entry("计划练习乐器", "2023-08-01", "计划排练", ["钢琴", "合奏"])
+        raw_entry("独奏", "2023-08-02", "练习音阶", ["钢琴"])
+        concert = raw_entry("演出", "2023-08-03", "登台", ["合奏"])
+
+        # Cross-year and cap checks for comparison months.
+        cross_nov = raw_entry("跨年主题一", "2025-11-20", "跨年记录一", ["跨年"])
+        raw_entry("跨年主题二", "2025-12-15", "跨年记录二", ["跨年"])
+        cross_jan = raw_entry("跨年主题三", "2026-01-10", "跨年记录三", ["跨年"])
+        month_ids = [
+            raw_entry(f"长月 {month}", f"{month}-15", f"长月记录 {month}", ["长月"])
+            for month in (
+                "2024-12", "2025-01", "2025-02", "2025-03", "2025-04", "2025-05",
+                "2025-06", "2025-07", "2025-08", "2025-09", "2025-10", "2025-11",
+                "2025-12",
+            )
+        ]
+
+        # A full calendar year keeps every active month for cross-month themes
+        # while entries just outside the year stay out of items, clues and goals.
+        annual_ids = [
+            raw_entry(
+                f"年度主题 {month:02d}", f"2025-{month:02d}-08",
+                f"年度记录 {month:02d}", ["年度主题"],
+            )
+            for month in range(1, 13)
+        ]
+        annual_before = raw_entry(
+            "年度范围前", "2024-12-20", "年度范围外记录", ["年度主题"],
+        )
+        annual_after = raw_entry(
+            "年度范围后", "2026-01-05", "年度范围外记录", ["年度主题"],
+        )
+        annual_private = raw_entry(
+            "年度私密", "2025-07-09", "私密年度记录", ["年度主题"], private=True,
+        )
+        annual_private_result = raw_entry(
+            "年度私密结果", "2025-08-09", "私密年度结果", ["年度主题"],
+            private_result=True,
+        )
+        annual_plan = raw_entry(
+            "计划年度写作", "2025-01-05", "计划全年写作", ["年度写作"],
+        )
+        annual_latest = raw_entry(
+            "年度写作完成", "2025-11-18", "完成年度写作", ["年度写作"],
+        )
+
+        # Goal clues: follow-up, repeated plan, same-day exclusion, private
+        # origin/follow-up exclusion and no follow-up.
+        english = raw_entry("计划学习英语", "2026-06-01", "计划每天学习英语", ["英语"])
+        english_later = raw_entry("英语学习进展", "2026-06-10", "完成英语打卡", ["英语"])
+        run_plan = raw_entry("计划每周跑步", "2026-05-01", "计划每周跑步三次", ["跑步"])
+        run_repeat = raw_entry("打算每天跑步", "2026-05-15", "打算每天跑步", ["跑步"])
+        run_later = raw_entry("跑步完成记录", "2026-05-20", "跑步打卡三次", ["跑步"])
+        travel = raw_entry("计划独自旅行", "2026-04-01", "计划独自旅行", ["旅行"], ["目标"])
+        paint = raw_entry("决定学习绘画", "2026-03-01", "决定学习绘画", ["绘画"])
+        raw_entry("绘画同日记录", "2026-03-01", "绘画同日记录", ["绘画"])
+        fitness = raw_entry("计划健身", "2026-02-10", "计划开始健身", ["健身"])
+        private_fitness = raw_entry(
+            "健身私密记录", "2026-02-20", "私密健身记录", ["健身"], private=True,
+        )
+        garden = raw_entry("计划园艺", "2026-02-05", "计划整理花园", ["园艺"], ["目标"])
+        private_garden = raw_entry(
+            "园艺私密结果", "2026-02-25", "私密园艺记录", ["园艺"], ["目标"],
+            private_result=True,
+        )
+        early = raw_entry("立志早起", "2026-01-15", "立志每天早起", ["早起"])
+
     with backend(command, data) as port:
         def report(**overrides):
             return call(port, "POST", ROUTE, {**RANGE, **overrides})
 
         def ids(page):
             return [item["entry_id"] for item in page["items"]]
+
+        music = report(date_from="2023-08-01", date_to="2023-08-31")
+        assert music["goals"][0]["topic"] == "合奏"
+        assert music["goals"][0]["latest"]["entry_id"] == concert
 
         first = report()
         assert first["total"] == 7 and len(first["items"]) == 7, first
@@ -193,13 +283,18 @@ def verify(command, root: Path) -> None:
         }
         public_keys = set(by_id[a["id"]])
         for comparison in first["comparisons"]:
-            assert set(comparison) == {"name", "count", "days", "first", "last"}
+            assert set(comparison) == {"name", "count", "days", "months", "first", "last"}
             assert set(comparison["first"]) == public_keys
             assert set(comparison["last"]) == public_keys
             assert comparison["days"] == 2
+            assert all(set(month) == {"month", "count"} for month in comparison["months"])
         # "阅读" repeats as a keyword and tag in one record and across days;
         # both are counted once per record.
         assert (comparisons["阅读"]["count"], comparisons["阅读"]["days"]) == (2, 2)
+        assert comparisons["阅读"]["months"] == [{"month": "2026-12", "count": 2}]
+        assert comparisons["人物"]["months"] == [{"month": "2026-12", "count": 2}]
+        assert comparisons["周报"]["months"] == [{"month": "2026-12", "count": 2}]
+        assert first["goals"] == []
         assert comparisons["阅读"]["first"] == by_id[b["id"]]
         assert comparisons["阅读"]["last"] == by_id[c["id"]]
         assert comparisons["人物"]["first"] == by_id[f["id"]]
@@ -229,9 +324,12 @@ def verify(command, root: Path) -> None:
         assert ids(weekly) == [c["id"], a["id"]]
         assert [item["name"] for item in weekly["comparisons"]] == ["周报"]
         assert (weekly["comparisons"][0]["count"], weekly["comparisons"][0]["days"]) == (2, 2)
+        assert weekly["comparisons"][0]["months"] == [{"month": "2026-12", "count": 2}]
         assert weekly["comparisons"][0]["first"] == by_id[a["id"]]
         assert weekly["comparisons"][0]["last"] == by_id[c["id"]]
+        assert weekly["goals"] == []
         assert report(q="私密")["comparisons"] == []
+        assert report(q="私密")["goals"] == []
         print("PASS NFKC keyword, title, summary, tag, category and direct entity filters", flush=True)
 
         scoped = report(date_from="2026-12-05", date_to="2026-12-09")
@@ -239,13 +337,14 @@ def verify(command, root: Path) -> None:
         scoped_items = {item["entry_id"]: item for item in scoped["items"]}
         assert [item["name"] for item in scoped["comparisons"]] == ["人物"]
         assert (scoped["comparisons"][0]["count"], scoped["comparisons"][0]["days"]) == (2, 2)
+        assert scoped["comparisons"][0]["months"] == [{"month": "2026-12", "count": 2}]
         assert scoped["comparisons"][0]["first"] == scoped_items[f["id"]]
         assert scoped["comparisons"][0]["last"] == scoped_items[e["id"]]
         assert ids(report(date_from="2026-12-12", date_to="2026-12-12")) == [c["id"]]
         assert ids(report(date_from="2026-11-01", date_to="2026-11-30")) == [j["id"]]
         empty = report(date_from="2027-01-01", date_to="2027-01-31")
         assert empty["total"] == 0 and empty["topics"] == [] and empty["items"] == []
-        assert empty["comparisons"] == []
+        assert empty["comparisons"] == [] and empty["goals"] == []
         rejected = call(port, "POST", ROUTE, {
             "date_from": "2027-01-01", "date_to": "2027-01-31",
             "action": "save", "fingerprint": empty["fingerprint"],
@@ -255,16 +354,127 @@ def verify(command, root: Path) -> None:
         assert same_day["total"] == 3 and len(same_day["items"]) == 3
         assert same_day["topics"] == [{"name": "同日", "count": 3}]
         assert same_day["comparisons"] == []
+        assert same_day["goals"] == []
         bulk = report(date_from="2026-10-01", date_to="2026-10-02")
         assert bulk["total"] == 105 and len(bulk["items"]) == 100
         assert bulk["topics"] == [{"name": "批量", "count": 105}]
         assert len(bulk["comparisons"]) == 1
         batch = bulk["comparisons"][0]
         assert (batch["name"], batch["count"], batch["days"]) == ("批量", 105, 2)
+        assert batch["months"] == [{"month": "2026-10", "count": 105}]
         assert set(batch["first"]) == public_keys and set(batch["last"]) == public_keys
         assert batch["first"]["day"] == "2026-10-01"
         assert batch["last"]["day"] == "2026-10-02"
+        assert bulk["goals"] == []
         print("PASS inclusive dates, empty reports, same-day exclusion, 100-item cap and full-candidate comparisons", flush=True)
+
+        cross_page = report(date_from="2025-11-01", date_to="2026-01-31")
+        cross = {item["name"]: item for item in cross_page["comparisons"]}["跨年"]
+        assert (cross["count"], cross["days"]) == (3, 3)
+        assert cross["months"] == [
+            {"month": "2025-11", "count": 1},
+            {"month": "2025-12", "count": 1},
+            {"month": "2026-01", "count": 1},
+        ]
+        assert cross["first"]["entry_id"] == cross_nov
+        assert cross["last"]["entry_id"] == cross_jan
+        print("PASS cross-year months stay in ascending order", flush=True)
+
+        annual_page = report(date_from="2025-01-01", date_to="2025-12-31")
+        annual_item_ids = ids(annual_page)
+        assert all(entry_id in annual_item_ids for entry_id in annual_ids)
+        assert annual_before not in annual_item_ids and annual_after not in annual_item_ids
+        assert annual_private not in annual_item_ids
+        assert annual_private_result not in annual_item_ids
+        annual_comparison = {
+            item["name"]: item for item in annual_page["comparisons"]
+        }["年度主题"]
+        assert (annual_comparison["count"], annual_comparison["days"]) == (12, 12)
+        assert annual_comparison["months"] == [
+            {"month": f"2025-{month:02d}", "count": 1} for month in range(1, 13)
+        ]
+        assert annual_comparison["first"]["entry_id"] == annual_ids[0]
+        assert annual_comparison["last"]["entry_id"] == annual_ids[-1]
+        assert annual_page["comparisons"][0]["name"] == "年度主题"
+        annual_goals = {goal["topic"]: goal for goal in annual_page["goals"]}
+        assert annual_goals["年度写作"]["origin"]["entry_id"] == annual_plan
+        assert annual_goals["年度写作"]["latest"]["entry_id"] == annual_latest
+        annual_filtered = report(
+            date_from="2025-01-01", date_to="2025-12-31", q="年度主题",
+        )
+        assert set(ids(annual_filtered)) == set(annual_ids)
+        assert annual_filtered["comparisons"][0]["months"] == annual_comparison["months"]
+        print("PASS annual range keeps cross-month themes, goal clues and excludes outside data", flush=True)
+
+        month_page = report(date_from="2024-12-01", date_to="2025-12-31")
+        month_comparison = {
+            item["name"]: item for item in month_page["comparisons"]
+        }["长月"]
+        assert (month_comparison["count"], month_comparison["days"]) == (13, 13)
+        assert [item["month"] for item in month_comparison["months"]] == [
+            f"2025-{month:02d}" for month in range(1, 13)
+        ]
+        assert all(item["count"] == 1 for item in month_comparison["months"])
+        assert month_ids[0] in ids(month_page)
+        print("PASS only the most recent 12 active months are kept", flush=True)
+
+        goal_page = report(date_from="2026-01-01", date_to="2026-06-30")
+        goals = goal_page["goals"]
+        assert len(goals) == 5
+        assert all(set(goal) == {"origin", "latest", "topic"} for goal in goals)
+        goal_items = {item["entry_id"]: item for item in goal_page["items"]}
+        assert [goal["origin"]["entry_id"] for goal in goals] == [
+            english, run_plan, travel, paint, fitness,
+        ]
+        assert [goal["topic"] for goal in goals] == ["英语", "跑步", "", "", ""]
+        assert goals[0]["origin"] == goal_items[english]
+        assert goals[0]["latest"] == goal_items[english_later]
+        assert goals[0]["origin"]["title"] == "计划学习英语"
+        assert goals[0]["origin"]["summary"] == "计划每天学习英语"
+        assert goals[0]["latest"]["title"] == "英语学习进展"
+        assert goals[1]["origin"] == goal_items[run_plan]
+        assert goals[1]["latest"] == goal_items[run_later]
+        assert goals[1]["origin"]["entry_id"] != run_repeat
+        assert sum(goal["origin"]["entry_id"] == run_repeat for goal in goals) == 0
+        assert goals[2]["origin"]["entry_id"] == travel and goals[2]["latest"] is None
+        assert goals[3]["origin"]["entry_id"] == paint and goals[3]["latest"] is None
+        assert goals[4]["origin"]["entry_id"] == fitness and goals[4]["latest"] is None
+        assert {garden, early}.isdisjoint({goal["origin"]["entry_id"] for goal in goals})
+        print("PASS goal follow-ups, repeated plans, same-day exclusion, no follow-up and 5-item cap", flush=True)
+
+        english_query = report(
+            date_from="2026-01-01", date_to="2026-06-30", q="英语",
+        )
+        assert ids(english_query) == [english_later, english]
+        assert len(english_query["goals"]) == 1
+        assert english_query["goals"][0]["origin"]["entry_id"] == english
+        assert english_query["goals"][0]["latest"]["entry_id"] == english_later
+        assert english_query["goals"][0]["topic"] == "英语"
+
+        fitness_query = report(
+            date_from="2026-02-01", date_to="2026-02-28", q="健身",
+        )
+        assert ids(fitness_query) == [fitness]
+        assert private_fitness not in ids(fitness_query)
+        assert len(fitness_query["goals"]) == 1
+        assert fitness_query["goals"][0]["origin"] == goal_items[fitness]
+        assert fitness_query["goals"][0]["latest"] is None
+        assert fitness_query["goals"][0]["topic"] == ""
+
+        garden_query = report(
+            date_from="2026-02-01", date_to="2026-02-28", q="园艺",
+        )
+        assert ids(garden_query) == [garden]
+        assert private_garden not in ids(garden_query)
+        assert len(garden_query["goals"]) == 1
+        assert garden_query["goals"][0]["origin"]["entry_id"] == garden
+        assert garden_query["goals"][0]["latest"] is None
+
+        private_query = report(
+            date_from="2026-01-01", date_to="2026-06-30", q="私密",
+        )
+        assert ids(private_query) == [] and private_query["goals"] == []
+        print("PASS goal query filtering and private origin/follow-up exclusion", flush=True)
 
         saved = report(action="save", fingerprint=first["fingerprint"])
         assert saved["status"] == "saved" and saved["fingerprint"] == first["fingerprint"]

@@ -94,7 +94,124 @@ def verify(command, root):
         print("PASS offline backup restore, private confirmation, forgotten and trashed entry guards")
 
 
+def verify_natural_mentions(command, root):
+    with backend(command, root) as port:
+        body = "😀我拜访了「周青」，与「周青」见面，推进项目《北山》，参加了“秋季分享会”。读了《普通书名》。"
+        note = call(port, "POST", "/entries", {
+            "kind": "note", "title": "项目日记", "body": body, "privacy_level": "private",
+        }, expect=201)
+        offers = call(port, "POST", "/relationships/suggest", {"id": note["id"]})["items"]
+        assert len(offers) == 3
+        assert {item["label"]: item["item_kind"] for item in offers} == {
+            "周青": "person", "北山": "project", "秋季分享会": "topic",
+        }
+        for item in offers:
+            source = item["source"]
+            assert body[source["start"]:source["end"]] == item["label"]
+            assert item["privacy_level"] == "private"
+            result = call(port, "POST", "/relationships/decide", {
+                "id": note["id"], "key": item["key"], "type": item["type"], "accept": True,
+            })
+            assert result["relation"]["source"]["excerpt"] == item["label"]
+        assert not call(port, "POST", "/relationships/suggest", {"id": note["id"]})["items"]
+        print("PASS natural person, project and event mentions with review, privacy and exact Unicode evidence")
+
+
+def verify_marked_and_repeated(command, root):
+    with backend(command, root) as port:
+        def action(name, data, expect=200):
+            return call(port, "POST", "/relationships/" + name, data, expect=expect)
+
+        def decide(item, note_id, accept=True):
+            return action("decide", {
+                "id": note_id, "key": item["key"], "accept": accept, "type": item["type"],
+            })
+
+        def offered(note_id):
+            return {item["label"]: item for item in action("suggest", {"id": note_id})["items"]}
+
+        person = action("entity-create", {"name": "林晓", "kind": "person", "privacy_level": "local_only"})
+        body = (
+            "😀今天见到了“王芳”，正在推进《远山计划》，还参加了“年度发布会”。\n"
+            "- **项目**：星河\n"
+            "## 事件：春季发布会\n"
+            "**主题：** 春游\n"
+            "| 人物 | 赵强 |\n"
+            "| --- | --- |\n"
+            "再次见到“王芳”，并联系“林晓”。\n"
+            "人物：林\n"
+            "见到了“陈”。"
+        )
+        note = call(port, "POST", "/entries", {
+            "kind": "journal", "title": "自然表达", "body": body,
+            "event_date": "2026-12-12", "privacy_level": "private",
+        }, expect=201)
+        found = offered(note["id"])
+        assert set(found) == {
+            "王芳", "远山计划", "年度发布会", "星河", "春季发布会", "春游", "赵强", "林", "林晓",
+        }
+        assert "陈" not in found
+        assert [item["label"] for item in action("suggest", {"id": note["id"]})["items"]
+                if item["label"] == "王芳"] == ["王芳"]
+        starts = {
+            "王芳": body.index("王芳"),
+            "远山计划": body.index("远山计划"),
+            "年度发布会": body.index("年度发布会"),
+            "星河": body.index("星河"),
+            "春季发布会": body.index("春季发布会"),
+            "春游": body.index("春游"),
+            "赵强": body.index("赵强"),
+            "林": body.index("人物：林") + len("人物："),
+            "林晓": body.index("林晓"),
+        }
+        for label, start in starts.items():
+            source = found[label]["source"]
+            assert source["start"] == start and source["end"] == start + len(label), label
+            assert body[source["start"]:source["end"]] == label
+            expected_privacy = "local_only" if label == "林晓" else "private"
+            assert found[label]["privacy_level"] == expected_privacy, (label, found[label])
+        assert found["王芳"]["reason"] == "人物提及" and found["远山计划"]["reason"] == "项目提及"
+        assert found["年度发布会"]["reason"] == "事件提及" and found["春季发布会"]["reason"] == "事件标注"
+        assert found["星河"]["reason"] == "项目标注" and found["春游"]["reason"] == "主题标注"
+        assert found["赵强"]["reason"] == "人物标注"
+        assert found["林"]["reason"] == "人物标注" and found["林晓"]["target_id"] == person["id"]
+        assert found["春季发布会"]["item_kind"] == "topic" and found["春游"]["item_kind"] == "topic"
+        assert found["赵强"]["item_kind"] == "person"
+        decide(found["林"], note["id"], False)
+        decide(found["赵强"], note["id"], False)
+        assert "林" not in offered(note["id"]) and "赵强" not in offered(note["id"])
+        targets = {}
+        for label in ("王芳", "远山计划", "年度发布会"):
+            relation = decide(found[label], note["id"])["relation"]
+            assert relation["source"]["excerpt"] == label and relation["privacy_level"] == "private"
+            targets[label] = relation["to"]["id"]
+        entities = {item["id"]: item for item in action("entity-list", {})}
+        assert entities[targets["王芳"]]["kind"] == "person"
+        assert entities[targets["远山计划"]]["kind"] == "project"
+        assert entities[targets["年度发布会"]]["kind"] == "topic"
+        assert all(entities[target]["private"] for target in targets.values())
+        remaining = offered(note["id"])
+        assert not {"王芳", "远山计划", "年度发布会"} & set(remaining)
+        other = call(port, "POST", "/entries", {
+            "kind": "note", "title": "项目复盘", "body": "复盘时再次讨论远山计划。",
+        }, expect=201)
+        reused = offered(other["id"])["远山计划"]
+        assert reused["target_id"] == targets["远山计划"] and reused["item_kind"] == "project"
+        relation = decide(reused, other["id"])["relation"]
+        assert relation["to"]["id"] == targets["远山计划"]
+        assert relation["source"]["excerpt"] == "远山计划" and relation["privacy_level"] == "private"
+        archived = action("entity-create", {"name": "旧友", "kind": "person"})
+        action("entity-archive", {"id": archived["id"], "expected_version": archived["version"]})
+        stale = call(port, "POST", "/entries", {
+            "kind": "note", "title": "旧友记录", "body": "今天见到了“旧友”。",
+        }, expect=201)
+        assert "旧友" not in offered(stale["id"])
+        print("PASS Markdown forms, natural expressions, exact offsets, duplicates, known/short names and reuse")
+
+
 if __name__ == "__main__":
     command = [str(Path(sys.argv[1]).resolve())] if len(sys.argv) > 1 else [sys.executable, str(Path(__file__).with_name("main.py"))]
     with TemporaryDirectory(prefix="zhiji-suggest-") as tmp:
         verify(command, Path(tmp) / "library")
+        verify_natural_mentions(command, Path(tmp) / "natural")
+        verify_marked_and_repeated(command, Path(tmp) / "marked")

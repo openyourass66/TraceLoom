@@ -9,6 +9,7 @@ import re
 import sqlite3
 import threading
 import uuid
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
@@ -18,11 +19,23 @@ from typing import Any, Iterator, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from markdown_projection import create_markdown_schema, queue_markdown_repair
-from privacy import PrivacyLevel, create_privacy_schema, entry_privacy, set_entry_privacy, strongest_privacy
+from markdown_projection import (
+    create_markdown_schema,
+    discard_markdown_pending,
+    queue_markdown_repair,
+)
+from privacy import (
+    PrivacyLevel,
+    create_privacy_schema,
+    is_derived_note,
+    entry_privacy,
+    set_entry_privacy,
+    strongest_privacy,
+)
 from search import rebuild_search_index, sync_search_entry
+from vault import Vault
 
-DATA_VERSION = 16
+DATA_VERSION = 18
 DATABASE_FILENAME = "zhiji.sqlite3"
 ORIGINALS_DIRNAME = "originals"
 STAGING_DIRNAME = "staging"
@@ -129,6 +142,39 @@ CHAT_TURNS_SCHEMA = """
 """
 
 
+CHAT_NOTE_SOURCES_SCHEMA = """
+    CREATE TABLE chat_note_sources (
+        note_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+        source_id TEXT NOT NULL REFERENCES entries(id),
+        PRIMARY KEY (note_id, source_id)
+    )
+"""
+CHAT_NOTE_SOURCES_INDEX = (
+    "CREATE INDEX chat_note_sources_source_index ON chat_note_sources (source_id)"
+)
+
+CHAT_NOTE_SOURCE_SNAPSHOTS_SCHEMA = """
+    CREATE TABLE chat_note_source_snapshots (
+        note_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+        source_id TEXT NOT NULL REFERENCES entries(id),
+        position INTEGER NOT NULL CHECK (position >= 0),
+        version INTEGER NOT NULL CHECK (version >= 1),
+        start INTEGER,
+        end INTEGER,
+        excerpt TEXT,
+        title TEXT NOT NULL,
+        PRIMARY KEY (note_id, position),
+        FOREIGN KEY (note_id, source_id) REFERENCES chat_note_sources(note_id, source_id) ON DELETE CASCADE,
+        CHECK ((start IS NULL) = (end IS NULL)),
+        CHECK (start IS NULL OR (start >= 0 AND end >= start))
+    )
+"""
+CHAT_NOTE_SOURCE_SNAPSHOTS_INDEX = (
+    "CREATE INDEX chat_note_source_snapshots_source_index "
+    "ON chat_note_source_snapshots (note_id, source_id)"
+)
+
+
 class WorkspaceError(Exception):
     """A startup failure that is reported only through a stable label."""
 
@@ -146,15 +192,29 @@ class Workspace:
     originals_dir: Path
     staging_dir: Path
     backups_dir: Path
+    vault: Vault | None = None
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     def connect(self, *, foreign_keys: bool = True) -> sqlite3.Connection:
-        connection = sqlite3.connect(
-            self.database_path, timeout=5.0, isolation_level=None
-        )
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON" if foreign_keys else "PRAGMA foreign_keys = OFF")
-        connection.execute("PRAGMA busy_timeout = 5000")
+        if self.vault is None:
+            connection = sqlite3.connect(
+                self.database_path, timeout=5.0, isolation_level=None
+            )
+        else:
+            connection = sqlite3.connect(":memory:", timeout=5.0, isolation_level=None)
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute(
+                "PRAGMA foreign_keys = ON" if foreign_keys else "PRAGMA foreign_keys = OFF"
+            )
+            connection.execute("PRAGMA busy_timeout = 5000")
+            if self.vault is not None:
+                connection.execute("PRAGMA temp_store = MEMORY")
+                if self.vault.image:
+                    connection.deserialize(self.vault.image)
+        except BaseException:
+            connection.close()
+            raise
         return connection
 
 
@@ -181,7 +241,15 @@ def write_transaction(
         try:
             connection.execute("BEGIN IMMEDIATE")
             yield connection
+            if workspace.vault is not None:
+                # Projection is disabled for encrypted workspaces, so triggers
+                # must not leave an ever-growing repair queue behind.
+                discard_markdown_pending(connection)
             connection.execute("COMMIT")
+            if workspace.vault is not None:
+                image = connection.serialize()
+                if image != workspace.vault.image:
+                    workspace.vault.persist(image)
         except BaseException:
             with contextlib.suppress(sqlite3.Error):
                 connection.execute("ROLLBACK")
@@ -197,12 +265,17 @@ def utc_now() -> str:
 def open_workspace(data_dir: Path) -> Workspace:
     """Create or migrate the workspace database while the data lock is held."""
 
+    try:
+        vault = Vault.load(data_dir) if data_dir.is_dir() else None
+    except (OSError, sqlite3.Error):
+        raise WorkspaceError("E_DB_UNREADABLE") from None
     workspace = Workspace(
         data_dir=data_dir,
         database_path=data_dir / DATABASE_FILENAME,
         originals_dir=data_dir / ORIGINALS_DIRNAME,
         staging_dir=data_dir / STAGING_DIRNAME,
         backups_dir=data_dir / BACKUPS_DIRNAME,
+        vault=vault,
     )
     try:
         workspace.originals_dir.mkdir(parents=True, exist_ok=True)
@@ -213,8 +286,9 @@ def open_workspace(data_dir: Path) -> Workspace:
     try:
         _initialize_database(workspace)
         _clear_staging(workspace)
-        with write_transaction(workspace) as connection:
-            queue_markdown_repair(connection)
+        if workspace.vault is None:
+            with write_transaction(workspace) as connection:
+                queue_markdown_repair(connection)
     except WorkspaceError:
         raise
     except (OSError, sqlite3.Error):
@@ -223,13 +297,16 @@ def open_workspace(data_dir: Path) -> Workspace:
 
 
 def _initialize_database(workspace: Workspace) -> None:
-    try:
-        existing = workspace.database_path.stat().st_size > 0
-    except FileNotFoundError:
-        existing = False
-    except OSError:
-        raise WorkspaceError("E_DB_UNREADABLE") from None
-    version = _read_user_version(workspace.database_path) if existing else 0
+    if workspace.vault is not None:
+        existing = bool(workspace.vault.image)
+    else:
+        try:
+            existing = workspace.database_path.stat().st_size > 0
+        except FileNotFoundError:
+            existing = False
+        except OSError:
+            raise WorkspaceError("E_DB_UNREADABLE") from None
+    version = _read_user_version(workspace) if existing else 0
     if version not in range(DATA_VERSION + 1):
         raise WorkspaceError("E_DB_VERSION_UNSUPPORTED")
     if existing:
@@ -240,7 +317,8 @@ def _initialize_database(workspace: Workspace) -> None:
         if version < DATA_VERSION:
             _publish_migration_backup(workspace, version + 1)
 
-    _enable_wal(workspace)
+    if workspace.vault is None:
+        _enable_wal(workspace)
     if version < DATA_VERSION:
         # Replacing the parent table requires foreign keys to be disabled on
         # this connection before BEGIN. Check all references before COMMIT.
@@ -295,6 +373,12 @@ def _initialize_database(workspace: Workspace) -> None:
                 connection.execute(REPORT_DECISIONS_SCHEMA)
             if version < 16:
                 connection.execute(CHAT_TURNS_SCHEMA)
+            if version < 17:
+                connection.execute(CHAT_NOTE_SOURCES_SCHEMA)
+                connection.execute(CHAT_NOTE_SOURCES_INDEX)
+            if version < 18:
+                connection.execute(CHAT_NOTE_SOURCE_SNAPSHOTS_SCHEMA)
+                connection.execute(CHAT_NOTE_SOURCE_SNAPSHOTS_INDEX)
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise WorkspaceError("E_DB_UNREADABLE")
             connection.execute(f"PRAGMA user_version = {DATA_VERSION}")
@@ -313,14 +397,18 @@ def _migrate_memory_schema(connection: sqlite3.Connection) -> None:
     create_memory_schema(connection)
 
 
-def _read_user_version(database_path: Path) -> int:
+def _read_user_version(workspace: Workspace) -> int:
     try:
-        uri = database_path.as_uri() + "?mode=ro"
-        with contextlib.closing(
-            sqlite3.connect(uri, uri=True, timeout=5.0)
-        ) as connection:
-            row = connection.execute("PRAGMA user_version").fetchone()
-    except (ValueError, sqlite3.Error):
+        if workspace.vault is not None:
+            with contextlib.closing(workspace.connect()) as connection:
+                row = connection.execute("PRAGMA user_version").fetchone()
+        else:
+            uri = workspace.database_path.as_uri() + "?mode=ro"
+            with contextlib.closing(
+                sqlite3.connect(uri, uri=True, timeout=5.0)
+            ) as connection:
+                row = connection.execute("PRAGMA user_version").fetchone()
+    except (OSError, ValueError, sqlite3.Error):
         raise WorkspaceError("E_DB_UNREADABLE") from None
     if not row:
         raise WorkspaceError("E_DB_UNREADABLE")
@@ -351,18 +439,27 @@ def _publish_migration_backup(workspace: Workspace, next_version: int) -> None:
     final_path = workspace.backups_dir / f"pre-v{next_version}-{stamp}.sqlite3"
     temp_path = workspace.backups_dir / f".pre-v{next_version}-{stamp}.tmp"
     try:
-        source = workspace.connect()
-        try:
-            target = sqlite3.connect(temp_path, isolation_level=None)
+        if workspace.vault is not None:
+            # Never write a plaintext migration copy of an encrypted library.
+            with workspace.database_path.open("rb") as source, open(
+                temp_path, "xb"
+            ) as target:
+                while block := source.read(1024 * 1024):
+                    target.write(block)
+                target.flush()
+        else:
+            source = workspace.connect()
             try:
-                source.backup(target)
-                check = target.execute("PRAGMA integrity_check").fetchone()
-                if not check or check[0] != "ok":
-                    raise WorkspaceError("E_DB_UNREADABLE")
+                target = sqlite3.connect(temp_path, isolation_level=None)
+                try:
+                    source.backup(target)
+                    check = target.execute("PRAGMA integrity_check").fetchone()
+                    if not check or check[0] != "ok":
+                        raise WorkspaceError("E_DB_UNREADABLE")
+                finally:
+                    target.close()
             finally:
-                target.close()
-        finally:
-            source.close()
+                source.close()
         with open(temp_path, "r+b") as handle:
             os.fsync(handle.fileno())
         os.replace(temp_path, final_path)
@@ -424,6 +521,10 @@ def _verify_schema(workspace: Workspace, version: int) -> None:
         required.add("report_decisions")
     if version >= 16:
         required.add("chat_turns")
+    if version >= 17:
+        required.add("chat_note_sources")
+    if version >= 18:
+        required.add("chat_note_source_snapshots")
     if not required <= names:
         raise WorkspaceError("E_DB_UNREADABLE")
 
@@ -652,21 +753,55 @@ def _check_editable_version(current: sqlite3.Row, expected_version: int) -> None
         raise HTTPException(status_code=409, detail="VERSION_CONFLICT")
 
 
+def propagate_derived_privacy(
+    connection: sqlite3.Connection, source_id: str, level: PrivacyLevel, now: str
+) -> None:
+    """Follow both provenance graphs, including hidden entries, in the writer transaction."""
+    if level == "normal":
+        return
+    pending = deque([source_id])
+    while pending:
+        parent = pending.popleft()
+        children = connection.execute("""
+            SELECT id, kind, is_private FROM entries WHERE id IN (
+                SELECT note_id FROM chat_note_sources WHERE source_id = :parent
+                UNION ALL
+                SELECT memory_id FROM memory_source_history WHERE source_id = :parent
+            )
+        """, {"parent": parent}).fetchall()
+        for child in children:
+            entry_id = child["id"]
+            current = entry_privacy(connection, entry_id, bool(child["is_private"]))
+            # Strict increases only. A node reached twice or via a cycle is already protected.
+            if strongest_privacy(current, level) == current:
+                continue
+            if child["kind"] != "memory":
+                _save_current_revision(connection, entry_id)
+            connection.execute(
+                "UPDATE entries SET is_private = 1, version = version + 1, updated_at = ? WHERE id = ?",
+                (now, entry_id),
+            )
+            set_entry_privacy(connection, entry_id, level)
+            # Text hasn't changed. Search reads the live privacy flag and version from entries.
+            pending.append(entry_id)
+
+
 def _replace_entry(
     connection: sqlite3.Connection, current: sqlite3.Row, payload: EntryCreate
 ) -> dict[str, Any]:
-    from memories import promote_source_privacy
-
     entry_id = current["id"]
+    current_level = entry_privacy(connection, entry_id, bool(current["is_private"]))
     now = utc_now()
     level = payload.privacy_level
     if level is None:
         if not payload.private:
             level = "normal"
-        elif entry_privacy(connection, entry_id, bool(current["is_private"])) == "private":
+        elif current_level == "private":
             level = "private"
         else:
             level = "local_only"
+    if strongest_privacy(current_level, level) != level and is_derived_note(connection, entry_id):
+        raise HTTPException(status_code=409, detail="DERIVED_PRIVACY_REQUIRED")
     _save_current_revision(connection, entry_id)
     connection.execute(
         "UPDATE entries SET kind = ?, title = ?, body = ?, event_date = ?, "
@@ -675,10 +810,175 @@ def _replace_entry(
         (*_payload_values(payload), now, entry_id),
     )
     set_entry_privacy(connection, entry_id, level)
-    if payload.private:
-        promote_source_privacy(connection, entry_id, now)
     sync_search_entry(connection, entry_id)
-    return {**row_to_entry(_regular_entry(connection, entry_id)), "privacy_level": level}
+    if level != current_level and strongest_privacy(current_level, level) == level:
+        propagate_derived_privacy(connection, entry_id, level, now)
+    return _entry_with_privacy(connection, _regular_entry(connection, entry_id))
+
+
+def _entry_source_references(
+    connection: sqlite3.Connection, note_id: str
+) -> list[dict[str, Any]]:
+    """Return saved trace references with their current, derived status.
+
+    Snapshots are immutable; ``status`` is computed from the source entry at
+    read time.  A v17 note only has ``chat_note_sources`` rows, so those are
+    returned as legacy links without a version or captured excerpt.
+    """
+
+    from memory_candidates import _forgotten_overlap
+
+    rows = connection.execute(
+        "SELECT r.source_id AS source_id, r.position AS position, "
+        "r.version AS version, r.start AS start, r.end AS end, "
+        "r.excerpt AS excerpt, r.title AS snapshot_title, "
+        "e.title AS current_title, e.version AS current_version, "
+        "e.created_at AS recorded_at, e.deleted_at AS source_deleted_at, "
+        "m.forgotten_at AS source_forgotten_at "
+        "FROM chat_note_source_snapshots r "
+        "LEFT JOIN entries e ON e.id = r.source_id "
+        "LEFT JOIN memory_state m ON m.entry_id = e.id "
+        "WHERE r.note_id = ? "
+        "ORDER BY r.position ASC, r.source_id ASC",
+        (note_id,),
+    ).fetchall()
+
+    references: list[dict[str, Any]] = []
+    for row in rows:
+        source_id = str(row["source_id"])
+        snapshot_version = int(row["version"])
+        start = None if row["start"] is None else int(row["start"])
+        end = None if row["end"] is None else int(row["end"])
+        excerpt = row["excerpt"] if isinstance(row["excerpt"], str) else None
+        current_version = (
+            None if row["current_version"] is None else int(row["current_version"])
+        )
+        forgotten = row["source_forgotten_at"] is not None
+        if not forgotten and start is not None and end is not None:
+            forgotten = _forgotten_overlap(
+                connection, source_id, snapshot_version, start, end
+            )
+        if forgotten:
+            status = "forgotten"
+            excerpt = None
+        elif row["source_deleted_at"] is not None or current_version is None:
+            status = "unavailable"
+        elif current_version != snapshot_version:
+            status = "changed"
+        else:
+            status = "current"
+        references.append({
+            "entry_id": source_id,
+            "title": "已遗忘来源" if forgotten else str(
+                row["snapshot_title"] or row["current_title"] or "已删除来源"
+            ),
+            "version": snapshot_version,
+            "start": start,
+            "end": end,
+            "excerpt": excerpt,
+            "recorded_at": row["recorded_at"],
+            "current_version": current_version,
+            "status": status,
+        })
+
+    legacy_rows = connection.execute(
+        "SELECT s.source_id AS source_id, e.title AS current_title, "
+        "e.version AS current_version, e.created_at AS recorded_at, "
+        "e.deleted_at AS source_deleted_at, m.forgotten_at AS source_forgotten_at "
+        "FROM chat_note_sources s "
+        "LEFT JOIN entries e ON e.id = s.source_id "
+        "LEFT JOIN memory_state m ON m.entry_id = e.id "
+        "WHERE s.note_id = ? AND NOT EXISTS ("
+        "SELECT 1 FROM chat_note_source_snapshots r "
+        "WHERE r.note_id = s.note_id AND r.source_id = s.source_id) "
+        "ORDER BY s.source_id ASC",
+        (note_id,),
+    ).fetchall()
+    for row in legacy_rows:
+        current_version = (
+            None if row["current_version"] is None else int(row["current_version"])
+        )
+        if row["source_forgotten_at"] is not None:
+            status = "forgotten"
+        elif row["source_deleted_at"] is not None or current_version is None:
+            status = "unavailable"
+        else:
+            status = "legacy"
+        references.append({
+            "entry_id": str(row["source_id"]),
+            "title": "已遗忘来源" if status == "forgotten" else str(row["current_title"] or "已删除来源"),
+            "version": None,
+            "start": None,
+            "end": None,
+            "excerpt": None,
+            "recorded_at": row["recorded_at"],
+            "current_version": current_version,
+            "status": status,
+        })
+    return references
+
+
+def _entry_with_privacy(connection: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    entry = row_to_entry(row)
+    entry["privacy_level"] = entry_privacy(connection, row["id"], entry["private"])
+    if entry["kind"] != "memory" and is_derived_note(connection, row["id"]):
+        entry["privacy_floor"] = entry["privacy_level"]
+    return entry
+
+
+def insert_entry(
+    connection: sqlite3.Connection,
+    payload: EntryCreate,
+    *,
+    chat_sources: tuple[str, ...] = (),
+    source_snapshots: tuple[dict[str, Any], ...] = (),
+) -> dict[str, Any]:
+    """Create the entry and its optional provenance in the same transaction."""
+    entry_id = str(uuid.uuid4())
+    now = utc_now()
+    level = payload.privacy_level or ("local_only" if payload.private else "normal")
+    connection.execute(
+        "INSERT INTO entries "
+        "(id, kind, title, body, event_date, category, tags, is_private, "
+        "version, created_at, updated_at, deleted_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL)",
+        (entry_id, *_payload_values(payload), now, now),
+    )
+    source_ids = tuple(dict.fromkeys((
+        *chat_sources,
+        *(str(source["entry_id"]) for source in source_snapshots),
+    )))
+    if source_ids:
+        connection.executemany(
+            "INSERT INTO chat_note_sources (note_id, source_id) VALUES (?, ?)",
+            ((entry_id, source_id) for source_id in source_ids),
+        )
+    if source_snapshots:
+        distinct_snapshots = {}
+        for source in source_snapshots:
+            key = (source["entry_id"], source["version"], source.get("start"), source.get("end"))
+            distinct_snapshots.setdefault(key, source)
+        connection.executemany(
+            "INSERT INTO chat_note_source_snapshots "
+            "(note_id, source_id, position, version, start, end, excerpt, title) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                (
+                    entry_id,
+                    str(source["entry_id"]),
+                    position,
+                    int(source["version"]),
+                    source.get("start"),
+                    source.get("end"),
+                    source.get("excerpt"),
+                    str(source.get("title", "")),
+                )
+                for position, source in enumerate(distinct_snapshots.values())
+            ),
+        )
+    sync_search_entry(connection, entry_id)
+    set_entry_privacy(connection, entry_id, level)
+    return _entry_with_privacy(connection, _regular_entry(connection, entry_id))
 
 
 def create_entry_router(workspace: Workspace) -> APIRouter:
@@ -707,31 +1007,19 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
             ).fetchone()
             if row is None:
                 raise HTTPException(status_code=404, detail="ENTRY_NOT_FOUND")
-            entry = row_to_entry(row)
+            entry = _entry_with_privacy(connection, row)
             if entry["kind"] == "memory":
                 entry["memory"] = memory_details(connection, entry_id)
-            entry["privacy_level"] = entry_privacy(connection, entry_id, entry["private"])
+            else:
+                references = _entry_source_references(connection, entry_id)
+                if references:
+                    entry["source_references"] = references
             return entry
 
     @router.post("/entries", status_code=201)
     def create_entry(payload: EntryCreate) -> dict[str, Any]:
-        entry_id = str(uuid.uuid4())
-        now = utc_now()
-        level = payload.privacy_level or ("local_only" if payload.private else "normal")
         with write_transaction(workspace) as connection:
-            connection.execute(
-                "INSERT INTO entries "
-                "(id, kind, title, body, event_date, category, tags, is_private, "
-                "version, created_at, updated_at, deleted_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL)",
-                (entry_id, *_payload_values(payload), now, now),
-            )
-            sync_search_entry(connection, entry_id)
-            set_entry_privacy(connection, entry_id, level)
-            row = connection.execute(
-                f"SELECT {ENTRY_COLUMNS} FROM entries WHERE id = ?", (entry_id,)
-            ).fetchone()
-        return {**row_to_entry(row), "privacy_level": level}
+            return insert_entry(connection, payload)
 
     @router.put("/entries/{entry_id}")
     def update_entry(entry_id: str, payload: EntryUpdate) -> dict[str, Any]:

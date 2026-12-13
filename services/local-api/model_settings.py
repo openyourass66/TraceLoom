@@ -20,11 +20,14 @@ from pydantic import (
 )
 
 from entries import Workspace
-from summary_deepseek import DEEPSEEK_URL, DeepSeekConfigError, DeepSeekProfile, load_deepseek
+from summary_deepseek import (
+    DEEPSEEK_URL, LOCAL_ENDPOINT_PATH, LOCAL_PROVIDER, DeepSeekConfigError, DeepSeekProfile,
+    load_deepseek,
+)
 from windows_credentials import CredentialUnavailable, WindowsCredentials
 
 Task = Literal["summary", "question", "memory_candidate", "organization"]
-Provider = Literal["GPT", "DeepSeek", "兼容 API"]
+Provider = Literal["GPT", "DeepSeek", "兼容 API", "本地模型"]
 CC_SWITCH = "cc-switch"
 FALLBACK_PREFIX = "fallback:"
 FALLBACK_TASKS = frozenset({"summary", "question", "memory_candidate"})
@@ -55,28 +58,50 @@ class ProfileFields(BaseModel):
         if not endpoint.isascii() or any(not 33 <= ord(c) <= 126 for c in endpoint):
             raise ValueError("invalid endpoint")
         url = urlsplit(endpoint)
+        try:
+            port = url.port
+        except ValueError:
+            raise ValueError("invalid endpoint") from None
+        if url.scheme == "http":
+            valid = (
+                url.hostname == "127.0.0.1"
+                and port is not None
+                and 0 < port <= 65535
+                and url.path == LOCAL_ENDPOINT_PATH
+            )
+        elif url.scheme == "https":
+            valid = (
+                bool(url.hostname)
+                and port != 0
+                and re.fullmatch(r"/(?:[a-zA-Z0-9_.-]+/)*responses", url.path) is not None
+                and not set(url.path.split("/")) & {".", ".."}
+            )
+        else:
+            valid = False
         if (
-            url.scheme != "https"
-            or not url.hostname
+            not valid
             or url.username is not None
             or url.password is not None
             or url.query
             or url.fragment
-            or not re.fullmatch(r"/(?:[a-zA-Z0-9_.-]+/)*responses", url.path)
-            or set(url.path.split("/")) & {".", ".."}
             or "?" in endpoint
             or "#" in endpoint
-            or url.port == 0
         ):
             raise ValueError("invalid endpoint")
         return endpoint
 
     @model_validator(mode="after")
     def validate_provider_endpoint(self) -> ProfileFields:
+        local = self.provider == LOCAL_PROVIDER
         if (self.provider == "GPT" and self.endpoint != GPT_URL) or (
             self.provider == "DeepSeek" and self.endpoint != DEEPSEEK_URL
         ):
             raise ValueError("use the canonical provider endpoint or the custom provider")
+        if local:
+            if urlsplit(self.endpoint).scheme != "http" or self.input_price or self.output_price:
+                raise ValueError("local models require a loopback HTTP endpoint with zero prices")
+        elif urlsplit(self.endpoint).scheme != "https":
+            raise ValueError("cloud providers require HTTPS")
         return self
 
 
@@ -150,6 +175,7 @@ class ModelSettings:
     def save(self, request: SaveProfile) -> dict[str, Any]:
         profile_id = str(request.id or uuid.uuid4())
         revision = uuid.uuid4().hex
+        local = request.provider == LOCAL_PROVIDER
         metadata = request.model_dump(exclude={"id", "revision", "api_key"})
         new_alias = None
         old_alias = None
@@ -158,26 +184,36 @@ class ModelSettings:
                 old = connection.execute("SELECT * FROM profiles WHERE id = ?", (profile_id,)).fetchone()
                 if request.id is not None and (old is None or old["revision"] != request.revision):
                     raise HTTPException(409, "MODEL_SETTINGS_CHANGED")
-                token = request.api_key.get_secret_value() if request.api_key else ""
-                if not token and (old is None or json.loads(old["metadata"])["endpoint"] != request.endpoint):
-                    raise HTTPException(422, "MODEL_KEY_REQUIRED")
-                if token:
-                    if re.fullmatch(r"[!-~]{1,2560}", token) is None:
-                        raise HTTPException(422, "MODEL_KEY_INVALID")
-                    new_alias = uuid.uuid4().hex
-                    self.credentials.write(new_alias, token)
                 old_alias = old["credential"] if old is not None else None
+                if local:
+                    # Loopback models never use credentials, including a stale
+                    # cloud key from the profile being converted.
+                    token = ""
+                else:
+                    token = request.api_key.get_secret_value() if request.api_key else ""
+                    if not token and (
+                        old is None or json.loads(old["metadata"])["endpoint"] != request.endpoint
+                    ):
+                        raise HTTPException(422, "MODEL_KEY_REQUIRED")
+                    if token:
+                        if re.fullmatch(r"[!-~]{1,2560}", token) is None:
+                            raise HTTPException(422, "MODEL_KEY_INVALID")
+                        new_alias = uuid.uuid4().hex
+                        self.credentials.write(new_alias, token)
                 connection.execute(
                     "INSERT INTO profiles VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
                     "revision = excluded.revision, metadata = excluded.metadata, credential = excluded.credential",
-                    (profile_id, revision, json.dumps(metadata, ensure_ascii=False), new_alias or old_alias),
+                    (
+                        profile_id, revision, json.dumps(metadata, ensure_ascii=False),
+                        "" if local else (new_alias or old_alias),
+                    ),
                 )
         except BaseException:
             if new_alias:
                 with suppress(CredentialUnavailable):
                     self.credentials.delete(new_alias)
             raise
-        if new_alias and old_alias:
+        if old_alias and (new_alias or local):
             with suppress(CredentialUnavailable):
                 self.credentials.delete(old_alias)
         return {**metadata, "id": profile_id, "revision": revision}
@@ -229,8 +265,9 @@ class ModelSettings:
                         if row is None:
                             raise DeepSeekConfigError()
                         metadata = ProfileFields.model_validate_json(row["metadata"])
-                        token = self.credentials.read(row["credential"])
-                        if not token:
+                        local = metadata.provider == LOCAL_PROVIDER
+                        token = "" if local else self.credentials.read(row["credential"])
+                        if not local and not token:
                             raise DeepSeekConfigError()
                         fingerprint = hashlib.sha256(f"{row['revision']}\0{token}".encode()).hexdigest()
                         return DeepSeekProfile(
@@ -252,16 +289,21 @@ def select_profile(settings: ModelSettings | None, task: Task, selection: str | 
     return legacy()
 
 
-def test_connection(profile: DeepSeekProfile, connection_factory=http.client.HTTPSConnection) -> dict[str, Any]:
+def test_connection(profile: DeepSeekProfile, connection_factory=None) -> dict[str, Any]:
     endpoint = urlsplit(profile.url)
     path = endpoint.path.removesuffix("/responses") + "/models"
+    local = profile.provider == LOCAL_PROVIDER
+    headers = {"Accept": "application/json"}
+    if not local:
+        headers["Authorization"] = f"Bearer {profile.token}"
+    if connection_factory is None:
+        connection_factory = (
+            http.client.HTTPConnection if local else http.client.HTTPSConnection
+        )
     try:
         connection = connection_factory(endpoint.hostname, port=endpoint.port, timeout=10)
         try:
-            connection.request("GET", path, headers={
-                "Authorization": f"Bearer {profile.token}",
-                "Accept": "application/json",
-            })
+            connection.request("GET", path, headers=headers)
             response = connection.getresponse()
             if response.status in (401, 403):
                 raise HTTPException(409, "MODEL_TEST_AUTH")

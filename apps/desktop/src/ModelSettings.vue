@@ -25,8 +25,13 @@ const requests = [
 ] as const
 const form = ref({ name: '', provider: 'GPT' as ModelProvider, model: '', endpoint: '', key: '',
   input: '', output: '', inputLimit: 128000 })
-const endpoints = { GPT: 'https://api.openai.com/v1/responses', DeepSeek: 'https://api.deepseek.com/responses' }
-const changeEndpoint = computed(() => form.value.provider === '兼容 API')
+const endpoints: Record<string, string> = {
+  GPT: 'https://api.openai.com/v1/responses',
+  DeepSeek: 'https://api.deepseek.com/responses',
+  '本地模型': 'http://127.0.0.1:11434/v1/responses',
+}
+const local = computed(() => String(form.value.provider) === '本地模型')
+const changeEndpoint = computed(() => local.value || String(form.value.provider) === '兼容 API')
 
 function price(text: string): number | null {
   const parts = /^(\d{1,4})(?:\.(\d{1,3}))?$/.exec(text.trim())
@@ -49,13 +54,17 @@ function configure(profile?: ModelProfile): void {
 }
 
 function providerChanged(): void {
-  const provider = form.value.provider
+  const provider = String(form.value.provider)
   if (provider === '兼容 API') {
     form.value.endpoint = ''
   } else {
-    form.value.endpoint = endpoints[provider]
+    form.value.endpoint = endpoints[provider] ?? ''
   }
   if (provider === 'DeepSeek' && !form.value.model) form.value.model = 'deepseek-flash'
+  if (provider === '本地模型') {
+    form.value.input = '0'
+    form.value.output = '0'
+  }
   form.value.key = ''
 }
 
@@ -65,7 +74,7 @@ function describe(error: unknown): string {
     MODEL_KEY_REQUIRED: '新配置或接收地址发生变化时需要输入 API 密钥。',
     MODEL_KEY_INVALID: 'API 密钥格式无效。',
     MODEL_SETTINGS_CHANGED: '配置已变更，请重新打开并编辑。',
-    MODEL_SETTINGS_INVALID: '请检查模型名称、HTTPS 地址、单价和输入上限。',
+    MODEL_SETTINGS_INVALID: '请检查模型名称、HTTPS 或本机 HTTP 地址、单价和输入上限。',
     MODEL_TEST_AUTH: '服务商拒绝了凭据。请检查 API 密钥和访问权限。',
     MODEL_TEST_REJECTED: '服务商拒绝读取模型列表。',
     MODEL_TEST_UNAVAILABLE: '无法读取模型列表，请检查地址和网络。',
@@ -97,19 +106,20 @@ async function reload(): Promise<void> {
 }
 
 function save(): void {
-  const input = price(form.value.input)
-  const output = price(form.value.output)
+  const value = form.value
+  const localProfile = String(value.provider) === '本地模型'
+  const input = localProfile ? 0 : price(value.input)
+  const output = localProfile ? 0 : price(value.output)
   if (input === null || output === null || input > 1_000_000 || output > 1_000_000) {
     error.value = '请填写已确认的美元单价，每百万 Token 最多保留三位小数。'
     return
   }
   void perform(async () => {
-    const value = form.value
     const saved = await saveModelProfile({
       id: selected.value?.id, revision: selected.value?.revision,
       name: value.name, provider: value.provider, model: value.model, endpoint: value.endpoint,
       input_price: input, output_price: output, input_limit: value.inputLimit,
-      api_key: value.key || undefined,
+      api_key: localProfile ? undefined : (value.key || undefined),
     })
     form.value.key = ''
     selected.value = saved
@@ -185,7 +195,7 @@ onMounted(() => {
                 <button type="button" class="button" :disabled="busy" @click="check(profile)">测试连接</button>
               </li>
             </ul>
-            <small>测试连接仅向所选端点请求模型列表，服务商会收到该配置的 API 密钥。</small>
+            <small>测试连接仅向所选端点请求模型列表；本地模型不会发送 API 密钥。</small>
           </section>
           <section aria-labelledby="model-defaults-title">
             <h3 id="model-defaults-title">按任务使用的默认模型</h3>
@@ -216,23 +226,25 @@ onMounted(() => {
           <label>显示名称 <input v-model="form.name" required maxlength="80" /></label>
           <label>服务商
             <select v-model="form.provider" @change="providerChanged">
-              <option>GPT</option><option>DeepSeek</option><option>兼容 API</option>
+              <option>GPT</option><option>DeepSeek</option><option>兼容 API</option><option>本地模型</option>
             </select>
           </label>
           <label>模型名称 <input v-model="form.model" required maxlength="200" spellcheck="false" /></label>
           <label>Responses API 地址
             <input v-model="form.endpoint" type="url" required maxlength="400" :readonly="!changeEndpoint" spellcheck="false" />
+            <small v-if="local">只接受 http://127.0.0.1:端口/v1/responses。使用本机 HTTP 直连，不发送密钥，也不会访问云端。</small>
           </label>
-          <label>API 密钥
+          <label v-if="!local">API 密钥
             <input v-model="form.key" type="password" autocomplete="new-password" :required="!selected" maxlength="2560"
               :placeholder="selected ? '沿用已保存密钥时留空' : ''" />
           </label>
-          <label>输入单价（美元／百万 Token） <input v-model="form.input" required inputmode="decimal" /></label>
-          <label>输出单价（美元／百万 Token） <input v-model="form.output" required inputmode="decimal" /></label>
+          <label v-if="!local">输入单价（美元／百万 Token） <input v-model="form.input" required inputmode="decimal" /></label>
+          <label v-if="!local">输出单价（美元／百万 Token） <input v-model="form.output" required inputmode="decimal" /></label>
+          <p v-if="local">本地模型不使用 API 密钥，输入和输出单价固定为 0。任务分配、发送确认和审计记录仍会保留。</p>
           <label>服务商输入上限（Token）
             <input v-model.number="form.inputLimit" type="number" required min="2048" max="10000000" />
           </label>
-          <p>根据服务商的输入上限和单价预留预算。密钥保存在 Windows 凭据管理器。</p>
+          <p v-if="!local">根据服务商的输入上限和单价预留预算。密钥保存在 Windows 凭据管理器。</p>
           <div class="model-row">
             <button type="submit" class="button button--primary" :disabled="busy || deleting">保存</button>
             <button type="button" class="button" :disabled="busy" @click="form.key = ''; editing = false">返回</button>
