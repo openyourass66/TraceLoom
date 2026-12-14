@@ -49,10 +49,8 @@ const emit = defineEmits<{
 
 const QUESTION_LIMIT = 500
 const KEYWORD_LIMIT = 128
-const PREVIEW_TTL_MS = 300_000
 const MEMORY_FRAGMENT_LIMIT = 2_000
 const TITLE_LIMIT = 300
-const USD_MICRO_UNIT = 1_000_000
 
 interface SavedNote {
   id: string
@@ -64,7 +62,6 @@ interface SavedNote {
 const showPage = useWorkspacePage('assistant')
 const dialog = ref<HTMLDialogElement | null>(null)
 const sourceDialog = ref<HTMLDialogElement | null>(null)
-const confirmSection = ref<HTMLElement | null>(null)
 const questionInput = ref<HTMLTextAreaElement | null>(null)
 const preferences = readAssistantPreferences()
 
@@ -94,15 +91,9 @@ const stream = ref(preferences.stream)
 const redact = ref(preferences.redact)
 const profileId = ref('')
 const modelSettings = ref<ModelSettings | null>(null)
-const preview = ref<ChatPreview | null>(null)
-const previewCreatedAt = ref<number | null>(null)
-const now = ref(Date.now())
-const selectedIds = ref<string[]>([])
-const previewLoading = ref(false)
-const previewError = ref('')
+const sending = ref(false)
+const sendError = ref('')
 const questionError = ref('')
-const generating = ref(false)
-const generateError = ref('')
 const progressText = ref('')
 
 const deleteTargetId = ref<string | null>(null)
@@ -120,14 +111,13 @@ const queueNotices = ref<Record<string, string>>({})
 
 let threadsRequest = 0
 let threadRequest = 0
-let previewRequest = 0
-let generateRequest = 0
+let sendRequest = 0
 let deleteRequest = 0
 let noteRequest = 0
 let queueRequest = 0
-let ticker: ReturnType<typeof setInterval> | undefined
 let progressTimer: ReturnType<typeof setTimeout> | undefined
 let progressStopped = true
+let activePreviewId: string | null = null
 
 const questionLength = computed(() => Array.from(question.value.trim()).length)
 const keywordLength = computed(() => Array.from(keywords.value.trim()).length)
@@ -143,8 +133,7 @@ const promptSuggestions = computed(() => {
 })
 const busy = computed(() =>
   threadLoading.value ||
-  previewLoading.value ||
-  generating.value ||
+  sending.value ||
   deleting.value ||
   Boolean(saveBusyKey.value) ||
   Boolean(queueBusyKey.value),
@@ -155,48 +144,11 @@ const currentThread = computed(() =>
 )
 const turns = computed(() => currentThread.value?.turns ?? [])
 const blocked = computed(() => turns.value.some((turn) => turn.blocked))
-const previewSources = computed(() =>
-  (preview.value?.sources ?? []).filter((source) => !source.private),
-)
-const selectedCount = computed(
-  () => previewSources.value.filter((source) => selectedIds.value.includes(source.id)).length,
-)
-const budgetShort = computed(() =>
-  Boolean(
-    preview.value?.usage &&
-    preview.value.usage.available < preview.value.estimated_points,
-  ),
-)
-const previewExpired = computed(
-  () =>
-    previewCreatedAt.value !== null &&
-    now.value - previewCreatedAt.value > PREVIEW_TTL_MS,
-)
-const canSend = computed(() => {
-  const current = preview.value
-  if (!current || !current.preview_id || !current.configured) return false
-  if (previewExpired.value || !current.usage) return false
-  if (current.usage.available < current.estimated_points) return false
-  if (mode.value === 'library' && selectedCount.value === 0) return false
-  return !busy.value
-})
 const fallbackProfile = computed(() => {
   const settings = modelSettings.value
   const id = settings?.fallbacks?.question
   if (!settings || !id || id === (profileId.value || settings.assignments.question)) return null
   return settings.profiles.find(profile => profile.id === id) ?? null
-})
-const sendBlocker = computed(() => {
-  const current = preview.value
-  if (!current) return ''
-  if (previewExpired.value) return '发送预览已过期，请返回修改后重新发送。'
-  if (!current.usage) return '无法读取云端预算，暂不能发送。请稍后重试。'
-  if (!current.configured) return '未检测到可用模型配置，无法发送。请检查模型设置或 CC Switch。'
-  if (mode.value === 'library' && !previewSources.value.length) return '没有找到可供引用的普通来源，请返回修改后重试。'
-  if (!current.preview_id) return '尚未形成可发送的预览，请返回修改后重试。'
-  if (budgetShort.value) return '可用额度不足，请在设置 → 模型与预算中核对限额。'
-  if (mode.value === 'library' && selectedCount.value === 0) return '请至少勾选一条原文片段。'
-  return ''
 })
 const pendingDelete = computed(() =>
   modeThreads.value.find((thread) => thread.id === deleteTargetId.value) ?? null,
@@ -212,16 +164,6 @@ const retrievalKind = computed<'journal' | 'note' | undefined>(() => {
   }
   return undefined
 })
-
-function formatUsd(value: number): string {
-  return new Intl.NumberFormat('zh-CN', {
-    style: 'currency',
-    currency: 'USD',
-    currencyDisplay: 'narrowSymbol',
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 6,
-  }).format(value / USD_MICRO_UNIT)
-}
 
 function formatDateTime(value: string): string {
   const date = new Date(value)
@@ -245,27 +187,27 @@ function describeChatError(
   const messages: Record<string, string> = {
     CHAT_THREAD_NOT_FOUND: '对话已删除或不可用，请刷新历史。',
     CHAT_THREAD_BLOCKED: '这段对话引用的原文已改版、删除、遗忘或隐私收紧，不能继续。',
-    CHAT_THREAD_CHANGED: '对话已在别处更新，请刷新历史后重新预览。',
+    CHAT_THREAD_CHANGED: '对话已在别处更新，请刷新历史后重试。',
     CHAT_THREAD_INVALID: '对话数据异常，请刷新历史。',
     CHAT_TURN_NOT_FOUND: '这轮回答已不存在，请刷新对话。',
     CHAT_NOTE_EMPTY: '这轮回答没有可保存的内容。',
     CHAT_MODE_MISMATCH: '对话模式与当前模式不一致，请刷新历史。',
-    ONLINE_SOURCE_EXPIRED: '联网参考已过期，请重新搜索并勾选。',
-    CHAT_PREVIEW_EXPIRED: '发送预览已失效，请重新生成预览。',
-    CHAT_PREVIEW_INVALID: '发送预览无效，请重新生成预览。',
+    ONLINE_SOURCE_EXPIRED: '联网参考已过期，请重新搜索后再试。',
+    CHAT_PREVIEW_EXPIRED: '本次发送准备已失效，请重试。',
+    CHAT_PREVIEW_INVALID: '本次请求无效，请重试。',
     CHAT_STREAM_NOT_ALLOWED: '资料库对话不能使用流式输出。',
     CHAT_SOURCE_NOT_ALLOWED: '普通对话不能携带资料库来源。',
-    CHAT_SOURCE_CHANGED: '引用原文已更新，请重新预览并核对来源。',
+    CHAT_SOURCE_CHANGED: '引用原文已更新，请重新发送。',
     CHAT_SOURCE_PRIVATE: '资料库对话只能使用普通来源，已拦截私密原文。',
-    CHAT_SOURCE_UNAVAILABLE: '部分引用来源已不可用，请重新预览。',
-    CHAT_SELECTION_INVALID: '所选引用无效，请重新预览。',
-    QUESTION_SELECTION_INVALID: '所选引用无效，请重新预览。',
+    CHAT_SOURCE_UNAVAILABLE: '部分引用来源已不可用，请重试。',
+    CHAT_SELECTION_INVALID: '所选引用无效，请重试。',
+    QUESTION_SELECTION_INVALID: '所选引用无效，请重试。',
     CHAT_CITATION_INVALID: '回答引用了未发送的来源，已拒绝展示。',
     CHAT_INVALID_RESPONSE: '回答格式无法识别，已拒绝展示。',
-    QUESTION_SOURCE_CHANGED: '引用原文已更新，请重新预览并核对来源。',
+    QUESTION_SOURCE_CHANGED: '引用原文已更新，请重试。',
     QUESTION_SOURCE_PRIVATE: '资料库对话只能使用普通来源，已拦截私密原文。',
-    QUESTION_SOURCE_UNAVAILABLE: '部分引用来源已不可用，请重新预览。',
-    QUESTION_PREVIEW_EXPIRED: '发送预览已失效，请重新生成预览。',
+    QUESTION_SOURCE_UNAVAILABLE: '部分引用来源已不可用，请重试。',
+    QUESTION_PREVIEW_EXPIRED: '本次发送准备已失效，请重试。',
     SUMMARY_BUDGET_EXCEEDED: '可用额度不足，请在「文件 → 模型设置 → 预算与费用」核对限额后重新预览。',
     SUMMARY_BUDGET_INVALID: '美元预算无效，请检查预算设置。',
     SUMMARY_PREVIEW_EXPIRED: '发送预览已失效，请重新生成预览。',
@@ -300,8 +242,8 @@ function describeChatError(
   const fallback = {
     list: '无法读取对话历史，请重试。',
     read: '无法读取此对话，请重试。',
-    preview: '无法生成发送预览，请重试。',
-    generate: '发送失败，请重新生成预览后再试。',
+    preview: '无法准备本次发送，请重试。',
+    generate: '发送失败，请重试。',
     delete: '无法删除对话，请重试。',
     note: '无法保存私人笔记，请重试。',
     queue: '无法加入待审核记忆，请重试。',
@@ -321,26 +263,24 @@ function pollProgress(previewId: string, ticket: number): void {
   stopProgress()
   progressStopped = false
   const poll = async (): Promise<void> => {
-    if (progressStopped || ticket !== generateRequest) return
+    if (progressStopped || ticket !== sendRequest) return
     try {
       const next = await chatProgress(previewId)
-      if (progressStopped || ticket !== generateRequest) return
+      if (progressStopped || ticket !== sendRequest) return
       if (next.text) progressText.value = next.text
     } catch {
       // Progress is best-effort; the final generate response remains authoritative.
     }
-    if (!progressStopped && ticket === generateRequest) {
+    if (!progressStopped && ticket === sendRequest) {
       progressTimer = setTimeout(poll, 200)
     }
   }
   progressTimer = setTimeout(poll, 200)
 }
 
-function discardPreview(): void {
-  const previewId = preview.value?.preview_id
-  preview.value = null
-  previewCreatedAt.value = null
-  selectedIds.value = []
+function cancelPendingPreview(): void {
+  const previewId = activePreviewId
+  activePreviewId = null
   if (previewId) void chatCancel(previewId).catch(() => undefined)
 }
 
@@ -357,23 +297,21 @@ function resetTurnActions(): void {
 
 function resetConversation(): void {
   resetOnline()
-  previewRequest += 1
-  generateRequest += 1
+  sendRequest += 1
   threadRequest += 1
   noteRequest += 1
   queueRequest += 1
   stopProgress()
-  discardPreview()
+  cancelPendingPreview()
   activeThreadId.value = null
   activeThread.value = null
   threadLoading.value = false
   threadError.value = ''
   question.value = ''
   keywords.value = ''
-  previewLoading.value = false
-  previewError.value = ''
+  sending.value = false
+  sendError.value = ''
   questionError.value = ''
-  generateError.value = ''
   progressText.value = ''
   listNotice.value = ''
   deleteTargetId.value = null
@@ -506,7 +444,21 @@ async function confirmDelete(): Promise<void> {
   }
 }
 
-async function requestPreview(): Promise<void> {
+function previewBlocker(current: ChatPreview, currentMode: ChatMode): string {
+  if (!current.usage) return '无法读取云端预算，暂不能发送。请稍后重试。'
+  if (!current.configured) return '未检测到可用模型配置，无法发送。请检查模型设置或 CC Switch。'
+  const sources = current.sources.filter((source) => !source.private)
+  if (currentMode === 'library' && !sources.length) {
+    return '没有找到可供引用的普通来源，请调整问题或检索关键词后重试。'
+  }
+  if (!current.preview_id) return '尚未形成可发送的请求，请稍后重试。'
+  if (current.usage.available < current.estimated_points) {
+    return '可用额度不足，请在设置 → 模型与预算中核对限额后重试。'
+  }
+  return ''
+}
+
+async function sendQuestion(): Promise<void> {
   if (busy.value || blocked.value) return
   const text = question.value.trim()
   const textLength = Array.from(text).length
@@ -525,52 +477,87 @@ async function requestPreview(): Promise<void> {
     return
   }
 
+  const currentMode = mode.value
+  const currentStream = currentMode === 'plain' && stream.value
+  const currentScope = scope.value
+  const currentThreadId = activeThreadId.value
   questionError.value = ''
-  previewError.value = ''
-  generateError.value = ''
+  sendError.value = ''
   progressText.value = ''
-  discardPreview()
-  const ticket = ++previewRequest
-  previewLoading.value = true
+  const ticket = ++sendRequest
+  sending.value = true
+  let stage: 'preview' | 'generate' = 'preview'
   try {
-    const next = await chatPreview({
-      mode: mode.value,
-      ...(activeThreadId.value ? { id: activeThreadId.value } : {}),
+    const preview = await chatPreview({
+      mode: currentMode,
+      ...(currentThreadId ? { id: currentThreadId } : {}),
       question: text,
       web_ids: webIds.value,
-      keywords: mode.value === 'library' ? keywords.value.trim() : '',
-      ...(mode.value === 'library' && retrievalKind.value ? { kind: retrievalKind.value } : {}),
-      ...(mode.value === 'library' && scope.value === 'current' && props.currentContentId
+      keywords: currentMode === 'library' ? keywords.value.trim() : '',
+      ...(currentMode === 'library' && retrievalKind.value ? { kind: retrievalKind.value } : {}),
+      ...(currentMode === 'library' && currentScope === 'current' && props.currentContentId
         ? { entry_id: props.currentContentId }
         : {}),
       ...(profileId.value ? { profile_id: profileId.value } : {}),
       redact: redact.value,
       history: includeHistory.value,
     })
-    if (ticket !== previewRequest) {
-      if (next.preview_id) void chatCancel(next.preview_id).catch(() => undefined)
+    if (ticket !== sendRequest) {
+      if (preview.preview_id) void chatCancel(preview.preview_id).catch(() => undefined)
       return
     }
-    preview.value = next
-    previewCreatedAt.value = next.preview_id ? Date.now() : null
-    now.value = Date.now()
-    selectedIds.value = next.sources
-      .filter((source) => !source.private)
-      .map((source) => source.id)
-    void nextTick(() => confirmSection.value?.focus())
+    const blocker = previewBlocker(preview, currentMode)
+    if (blocker || !preview.preview_id) {
+      if (preview.preview_id) void chatCancel(preview.preview_id).catch(() => undefined)
+      sendError.value = blocker || '尚未形成可发送的请求，请稍后重试。'
+      return
+    }
+    const sourceIds = currentMode === 'library'
+      ? preview.sources.filter((source) => !source.private).map((source) => source.id)
+      : []
+    if (currentMode === 'library' && !sourceIds.length) {
+      void chatCancel(preview.preview_id).catch(() => undefined)
+      sendError.value = '没有找到可供引用的普通来源，请调整问题或检索关键词后重试。'
+      return
+    }
+    activePreviewId = preview.preview_id
+    stage = 'generate'
+    if (currentStream) {
+      progressText.value = '正在等待模型返回…'
+      pollProgress(preview.preview_id, ticket)
+    }
+    const next = await chatGenerate(preview.preview_id, sourceIds, currentStream)
+    if (ticket !== sendRequest) return
+    activePreviewId = null
+    activeThreadId.value = next.id
+    activeThread.value = next
+    threadError.value = ''
+    resetOnline()
+    question.value = ''
+    keywords.value = ''
+    sendError.value = ''
+    progressText.value = ''
+    void loadThreads()
+    void nextTick(() => questionInput.value?.focus())
   } catch (error) {
-    if (ticket === previewRequest) {
-      previewError.value = describeChatError(error, 'preview')
-      const code = workspaceErrorText(error)
-      if (
-        activeThreadId.value &&
-        (code.includes('CHAT_THREAD_BLOCKED') || code.includes('CHAT_THREAD_CHANGED'))
-      ) {
-        void loadThread(activeThreadId.value)
-      }
+    if (ticket !== sendRequest) return
+    activePreviewId = null
+    sendError.value = describeChatError(error, stage)
+    progressText.value = ''
+    if (stage === 'generate') void loadThreads()
+    const code = workspaceErrorText(error)
+    if (
+      activeThreadId.value &&
+      (code.includes('CHAT_THREAD_BLOCKED') || code.includes('CHAT_THREAD_CHANGED'))
+    ) {
+      void loadThread(activeThreadId.value)
     }
   } finally {
-    if (ticket === previewRequest) previewLoading.value = false
+    stopProgress()
+    if (ticket === sendRequest) {
+      sending.value = false
+      activePreviewId = null
+    }
   }
 }
 
@@ -583,75 +570,11 @@ function closeSources(): void {
   sourceDialog.value?.close()
 }
 
-function cancelPreview(): void {
-  if (generating.value) return
-  discardPreview()
-  previewError.value = ''
-  generateError.value = ''
-  void nextTick(() => questionInput.value?.focus())
-}
-
 function useFallbackModel(): void {
   const fallback = fallbackProfile.value
   if (!fallback || busy.value) return
   profileId.value = fallback.id
-  void requestPreview()
-}
-
-async function sendTurn(): Promise<void> {
-  const current = preview.value
-  if (!canSend.value || !current?.preview_id) return
-  const sourceIds = mode.value === 'library'
-    ? previewSources.value
-      .filter((source) => selectedIds.value.includes(source.id))
-      .map((source) => source.id)
-    : []
-  if (mode.value === 'library' && sourceIds.length === 0) return
-
-  const ticket = ++generateRequest
-  generating.value = true
-  generateError.value = ''
-  progressText.value = mode.value === 'plain' && stream.value
-    ? '正在等待模型返回…'
-    : ''
-  if (mode.value === 'plain' && stream.value) pollProgress(current.preview_id, ticket)
-  try {
-    const next = await chatGenerate(
-      current.preview_id,
-      sourceIds,
-      mode.value === 'plain' && stream.value,
-    )
-    if (ticket !== generateRequest) return
-    activeThreadId.value = next.id
-    activeThread.value = next
-    threadError.value = ''
-    discardPreview()
-    resetOnline()
-    question.value = ''
-    keywords.value = ''
-    previewError.value = ''
-    generateError.value = ''
-    progressText.value = ''
-    void loadThreads()
-    void nextTick(() => questionInput.value?.focus())
-  } catch (error) {
-    if (ticket === generateRequest) {
-      generateError.value = describeChatError(error, 'generate')
-      discardPreview()
-      progressText.value = ''
-      void loadThreads()
-      const code = workspaceErrorText(error)
-      if (
-        activeThreadId.value &&
-        (code.includes('CHAT_THREAD_BLOCKED') || code.includes('CHAT_THREAD_CHANGED'))
-      ) {
-        void loadThread(activeThreadId.value)
-      }
-    }
-  } finally {
-    stopProgress()
-    if (ticket === generateRequest) generating.value = false
-  }
+  void sendQuestion()
 }
 
 function sourceFor(turn: ChatTurn, sourceId: string): QuestionSource | undefined {
@@ -838,7 +761,7 @@ async function queueTurnMemory(turn: ChatTurn, index: number): Promise<void> {
 }
 
 function closeDialog(): void {
-  if (generating.value) return
+  if (sending.value) return
   const element = dialog.value
   if (props.presentation === 'dock' && element?.open) {
     if (element.classList.contains('is-closing')) return
@@ -850,7 +773,7 @@ function closeDialog(): void {
 }
 
 function handleCancel(event: Event): void {
-  if (generating.value) {
+  if (sending.value) {
     event.preventDefault()
     return
   }
@@ -876,21 +799,7 @@ watch(() => props.initialQuestion, (value) => {
 
 watch([question, keywords, webIds], () => {
   questionError.value = ''
-  if (generating.value) return
-  if (
-    !preview.value &&
-    !previewError.value &&
-    !generateError.value &&
-    !previewLoading.value
-  ) {
-    return
-  }
-  previewRequest += 1
-  previewLoading.value = false
-  discardPreview()
-  previewError.value = ''
-  generateError.value = ''
-  progressText.value = ''
+  if (!sending.value) sendError.value = ''
 })
 
 onMounted(() => {
@@ -901,26 +810,17 @@ onMounted(() => {
   void getModelSettings()
     .then((settings) => { modelSettings.value = settings })
     .catch(() => undefined)
-  ticker = setInterval(() => {
-    if (previewCreatedAt.value !== null) now.value = Date.now()
-  }, 1_000)
 })
 
 onBeforeUnmount(() => {
   threadsRequest += 1
   threadRequest += 1
-  previewRequest += 1
-  generateRequest += 1
+  sendRequest += 1
   deleteRequest += 1
   noteRequest += 1
   queueRequest += 1
   stopProgress()
-  const previewId = preview.value?.preview_id
-  if (previewId) void chatCancel(previewId).catch(() => undefined)
-  if (ticker !== undefined) {
-    clearInterval(ticker)
-    ticker = undefined
-  }
+  cancelPendingPreview()
 })
 </script>
 
@@ -940,23 +840,23 @@ onBeforeUnmount(() => {
           <NavIcon name="search" />
           资料库问答
         </button>
-        <button type="button" class="assistant-close" :disabled="generating" aria-label="关闭" title="关闭" @click="closeDialog">
+        <button type="button" class="assistant-close" :disabled="sending" aria-label="关闭" title="关闭" @click="closeDialog">
           <NavIcon name="x" />
         </button>
       </header>
 
       <div v-if="presentation === 'dock'" class="assistant-dock-scope" aria-label="提问范围">
         <span>正在问：</span>
-        <button type="button" :aria-pressed="scope === 'current'" :disabled="busy || Boolean(preview) || !currentContentTitle" @click="changeScope('current')">
+        <button type="button" :aria-pressed="scope === 'current'" :disabled="busy || !currentContentTitle" @click="changeScope('current')">
           当前内容
         </button>
-        <button type="button" :aria-pressed="scope === 'journal'" :disabled="busy || Boolean(preview)" @click="changeScope('journal')">
+        <button type="button" :aria-pressed="scope === 'journal'" :disabled="busy" @click="changeScope('journal')">
           全部日记
         </button>
-        <button type="button" :aria-pressed="scope === 'knowledge'" :disabled="busy || Boolean(preview)" @click="changeScope('knowledge')">
+        <button type="button" :aria-pressed="scope === 'knowledge'" :disabled="busy" @click="changeScope('knowledge')">
           知识库
         </button>
-        <button type="button" :aria-pressed="scope === 'plain'" :disabled="busy || Boolean(preview)" @click="changeScope('plain')">
+        <button type="button" :aria-pressed="scope === 'plain'" :disabled="busy" @click="changeScope('plain')">
           仅对话
         </button>
         <strong v-if="scope === 'current' && currentContentTitle">{{ currentContentTitle }}</strong>
@@ -1043,7 +943,7 @@ onBeforeUnmount(() => {
             </li>
           </ul>
           <p v-else class="conversations-hint">
-            还没有{{ mode === 'plain' ? '普通' : '资料库' }}对话。预览并确认发送，收到回答后会创建会话。
+            还没有{{ mode === 'plain' ? '普通' : '资料库' }}对话。发送问题后，收到回答会创建会话。
           </p>
 
           <div v-if="pendingDelete" class="conversations-delete" role="alertdialog" aria-labelledby="conversations-delete-title">
@@ -1072,110 +972,6 @@ onBeforeUnmount(() => {
           </div>
 
           <template v-else>
-            <template v-if="preview">
-              <section
-                ref="confirmSection"
-                class="conversations-confirm"
-                tabindex="-1"
-                aria-labelledby="conversations-confirm-title"
-              >
-                <header class="conversations-confirm__header">
-                  <div>
-                    <h3 id="conversations-confirm-title">确认发送</h3>
-                    <p class="conversations-hint" :class="{ 'conversations-confirm__meta--off': !redact }">
-                      {{ redact ? '已脱敏' : '未脱敏' }} ·
-                      {{ mode === 'plain' ? '仅对话' : '资料库' }} ·
-                      {{ preview.context.length ? `附带 ${preview.context.length} 轮历史` : '不附带历史' }}
-                    </p>
-                  </div>
-                  <button type="button" class="button" :disabled="generating" @click="cancelPreview">
-                    返回修改
-                  </button>
-                </header>
-
-                <div class="conversations-confirm__body">
-                  <dl class="conversations-facts conversations-facts--compact">
-                    <div><dt>服务</dt><dd>{{ preview.provider || '未配置' }}</dd></div>
-                    <div><dt>模型</dt><dd>{{ preview.model || '未提供' }}</dd></div>
-                    <div><dt>收费预留上限</dt><dd>{{ formatUsd(preview.estimated_points) }}</dd></div>
-                    <div><dt>可用预算</dt><dd>{{ preview.usage ? formatUsd(preview.usage.available) : '未读取' }}</dd></div>
-                  </dl>
-                  <p v-if="preview.endpoint" class="conversations-hint">发送地址：{{ preview.endpoint }}</p>
-
-                  <details class="conversations-outgoing">
-                    <summary>查看将发送的问题与历史</summary>
-                    <div class="conversations-send-block">
-                      <p class="conversations-label">将发送的问题</p>
-                      <p class="conversations-question">{{ preview.question }}</p>
-                    </div>
-                    <div class="conversations-send-block">
-                      <p class="conversations-label">将附带的历史</p>
-                      <ul v-if="preview.context.length" class="conversations-context">
-                        <li v-for="(item, index) in preview.context" :key="index">
-                          <p><strong>问：</strong>{{ item.question }}</p>
-                          <p><strong>答：</strong>{{ item.answer }}</p>
-                        </li>
-                      </ul>
-                      <p v-else class="conversations-hint">本次不附带历史。</p>
-                    </div>
-                  </details>
-
-                  <div v-if="mode === 'library'" class="conversations-send-block">
-                    <p class="conversations-label">候选普通来源（默认全部选中）</p>
-                    <ul v-if="previewSources.length" class="conversations-source-list">
-                      <li v-for="source in previewSources" :key="source.id">
-                        <label class="conversations-source">
-                          <input
-                            v-model="selectedIds"
-                            type="checkbox"
-                            :value="source.id"
-                            :disabled="busy"
-                          />
-                          <span class="conversations-source__body">
-                            <span class="conversations-source__title">
-                              {{ source.title || '未命名条目' }}
-                              <span class="conversations-source__meta">v{{ source.version }} · 记录于 {{ recordedDay(source) }}</span>
-                            </span>
-                            <span class="conversations-source__excerpt">{{ source.excerpt || '（空片段）' }}</span>
-                            <span class="conversations-source__range">第 {{ source.start + 1 }}–{{ source.end }} 个字符</span>
-                          </span>
-                        </label>
-                      </li>
-                    </ul>
-                    <p v-else class="conversations-warning">没有找到可供引用的普通来源。</p>
-                  </div>
-                  <p v-else class="conversations-hint">
-                    普通对话不读取资料库，也不会发送任何原文片段。
-                  </p>
-
-                  <p v-if="sendBlocker" class="conversations-warning" role="alert">{{ sendBlocker }}</p>
-                </div>
-
-                <footer class="conversations-confirm__footer">
-                  <p class="conversations-hint">
-                    确认后才会把上面的问题、所选历史和勾选来源发送给所示服务商。
-                  </p>
-                  <button
-                    type="button"
-                    class="button button--primary"
-                    :disabled="!canSend"
-                    :aria-busy="generating"
-                    @click="sendTurn"
-                  >
-                    {{ generating ? '正在生成…' : '确认并发送' }}
-                  </button>
-                </footer>
-              </section>
-
-              <div v-if="generating" class="conversations-progress" role="status">
-                <p>{{ progressText || '正在生成…' }}</p>
-                <p v-if="mode === 'plain' && stream" class="conversations-hint">
-                  正在每 200 毫秒读取本机生成进度。
-                </p>
-              </div>
-            </template>
-
-            <template v-else>
             <header v-if="currentThread" class="conversations-current">
               <h3>{{ activeThreadSummary?.title || '当前对话' }}</h3>
               <p class="conversations-hint">
@@ -1319,7 +1115,7 @@ onBeforeUnmount(() => {
               </div>
 
               <template v-else>
-                <form class="conversations-ask" @submit.prevent="requestPreview">
+                <form class="conversations-ask" @submit.prevent="sendQuestion">
                   <label class="conversations-field" for="conversations-question">
                     <span>问题</span>
                     <textarea
@@ -1338,7 +1134,7 @@ onBeforeUnmount(() => {
                     ></textarea>
                   </label>
                   <p id="conversations-question-hint" class="conversations-hint" :class="{ 'visually-hidden': !showQuestionGuide }">
-                    {{ questionLength }}/{{ QUESTION_LIMIT }} · 发送前会确认来源、模型与费用。
+                    {{ questionLength }}/{{ QUESTION_LIMIT }} · 发送时会自动检查来源、模型与费用。
                   </p>
                   <p v-if="questionError" id="conversations-question-error" class="conversations-error-text" role="alert">
                     {{ questionError }}
@@ -1346,7 +1142,7 @@ onBeforeUnmount(() => {
 
                   <div class="conversations-actions">
                     <button type="submit" class="button button--primary" :disabled="busy">
-                      {{ previewLoading ? '正在准备确认…' : '发送' }}
+                      {{ sending ? '正在发送…' : '发送' }}
                     </button>
                     <button type="button" class="button" :disabled="busy" @click="openSources">
                       <NavIcon name="search" />
@@ -1356,14 +1152,9 @@ onBeforeUnmount(() => {
                   </div>
                 </form>
 
-                <div v-if="previewError" class="conversations-error" role="alert">
-                  <p>{{ previewError }}</p>
-                  <button type="button" class="button" :disabled="busy" @click="requestPreview">重试预览</button>
-                </div>
-
-                <div v-if="generateError" class="conversations-error" role="alert">
-                  <p>{{ generateError }}</p>
-                  <button type="button" class="button" :disabled="busy" @click="requestPreview">重新生成预览</button>
+                <div v-if="sendError" class="conversations-error" role="alert">
+                  <p>{{ sendError }}</p>
+                  <button type="button" class="button" :disabled="busy" @click="sendQuestion">重试</button>
                   <button
                     v-if="fallbackProfile"
                     type="button"
@@ -1374,9 +1165,12 @@ onBeforeUnmount(() => {
                     改用备用模型 · {{ fallbackProfile.name }}
                   </button>
                 </div>
+
+                <div v-if="sending" class="conversations-progress" role="status">
+                  <p>{{ progressText || '正在发送…' }}</p>
+                </div>
               </template>
             </section>
-            </template>
           </template>
         </section>
       </div>
@@ -1410,8 +1204,8 @@ onBeforeUnmount(() => {
         </p>
         <p class="conversations-hint">
           {{ mode === 'library'
-            ? '关键词只用于在本机查找候选来源；联网摘录会进入下一次发送预览。'
-            : '普通对话不读取资料库，只可添加联网参考；联网摘录会进入下一次发送预览。' }}
+            ? '关键词只用于在本机查找候选来源；联网摘录会随下一次发送一起请求。'
+            : '普通对话不读取资料库，只可添加联网参考；联网摘录会随下一次发送一起请求。' }}
         </p>
       </div>
     </dialog>
@@ -1865,179 +1659,11 @@ onBeforeUnmount(() => {
   font-weight: 600;
   white-space: nowrap;
 }
-.conversations-facts {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(7.2rem, 1fr));
-  gap: 6px;
-  margin: 8px 0 10px;
-}
-.conversations-facts > div {
-  min-width: 0;
-  padding: 6px 8px;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  background: var(--sidebar);
-}
-.conversations-facts dt { color: var(--muted); font-size: 12px; }
-.conversations-facts dd {
-  margin: 2px 0 0;
-  font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
-}
-.conversations-facts--compact {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  margin: 0;
-}
-.conversations-facts--compact > div { padding: 5px 7px; }
-.conversations-send-block { margin-top: 9px; }
-.conversations-context {
-  display: grid;
-  gap: 5px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.conversations-context li {
-  padding: 7px 9px;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  background: var(--chrome);
-  font-size: 12px;
-  line-height: 1.55;
-}
-.conversations-context p {
-  margin: 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.conversations-context p + p { margin-top: 4px; }
-.conversations-source-list {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--surface);
-}
-.conversations-source-list li + li { border-top: 1px solid var(--line); }
-.conversations-source-list li {
-  animation: source-in 190ms cubic-bezier(.2, .8, .2, 1) both;
-}
-.conversations-source-list li:nth-child(2) { animation-delay: 35ms; }
-.conversations-source-list li:nth-child(3) { animation-delay: 70ms; }
-.conversations-source-list li:nth-child(4) { animation-delay: 105ms; }
 .conversations-citation {
   transition: color 150ms ease, background-color 170ms ease, border-color 170ms ease, transform 150ms ease;
 }
 .conversations-citation:hover { transform: translate3d(0, -1px, 0); }
 .conversations-citation:active { transform: translate3d(0, 1px, 0); }
-@keyframes source-in {
-  from { opacity: 0; transform: translate3d(0, 5px, 0); }
-  to { opacity: 1; transform: translate3d(0, 0, 0); }
-}
-.conversations-source {
-  display: flex;
-  gap: 8px;
-  align-items: flex-start;
-  padding: 8px 10px;
-  cursor: pointer;
-}
-.conversations-source input { flex: none; margin-top: 3px; }
-.conversations-source__body { display: grid; gap: 2px; min-width: 0; }
-.conversations-source__title { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
-.conversations-source__meta { color: var(--muted); font-weight: 400; font-size: 12px; }
-.conversations-source__excerpt {
-  max-height: 7.5rem;
-  padding: 5px 7px;
-  overflow: auto;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  background: var(--chrome);
-  font-size: 12px;
-  line-height: 1.55;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.conversations-source__range { color: var(--muted); font-size: 12px; }
-.conversations-confirm {
-  display: flex;
-  flex: 1;
-  min-height: 0;
-  flex-direction: column;
-  overflow: hidden;
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  background: var(--paper);
-  outline: none;
-}
-.conversations-confirm:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-.conversations-confirm__header {
-  display: flex;
-  flex: none;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px 12px;
-  padding: 12px 14px 10px;
-  border-bottom: 1px solid var(--line);
-}
-.conversations-confirm__header h3 { margin: 0 0 2px; }
-.conversations-confirm__header .conversations-hint { margin: 0; }
-.conversations-confirm__meta--off { color: var(--warning); }
-.conversations-confirm__body {
-  display: grid;
-  min-height: 0;
-  align-content: start;
-  gap: 8px;
-  overflow: auto;
-  padding: 12px 14px;
-  scrollbar-gutter: stable;
-}
-.conversations-confirm__body .conversations-hint { margin: 0; }
-.conversations-confirm__footer {
-  position: sticky;
-  z-index: 1;
-  bottom: 0;
-  display: flex;
-  flex: none;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px 12px;
-  padding: 10px 14px;
-  border-top: 1px solid var(--line);
-  background: var(--paper);
-}
-.conversations-confirm__footer .conversations-hint { flex: 1 1 12rem; margin: 0; }
-.conversations-outgoing {
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--sidebar);
-  font-size: 12px;
-}
-.conversations-outgoing > summary {
-  display: flex;
-  min-height: 34px;
-  align-items: center;
-  padding: 4px 10px;
-  color: var(--muted);
-  cursor: pointer;
-  list-style: none;
-}
-.conversations-outgoing > summary::-webkit-details-marker { display: none; }
-.conversations-outgoing > summary::after {
-  margin-left: auto;
-  content: "›";
-  color: var(--faint);
-  font-size: 18px;
-  transform: rotate(90deg);
-  transition: transform 160ms ease;
-}
-.conversations-outgoing[open] > summary::after { transform: rotate(-90deg); }
-.conversations-outgoing > div { padding: 0 10px 10px; }
 
 .conversations-sources-dialog {
   width: min(34rem, calc(100vw - 2rem));
@@ -2151,7 +1777,6 @@ onBeforeUnmount(() => {
     padding: 12px 0 14px;
     overflow: visible;
   }
-  .conversations-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .conversations-compose { padding: 12px; }
 }
 </style>

@@ -48,7 +48,7 @@ onBeforeUnmount(() => {
 <template>
   <section class="assistant-settings" aria-labelledby="assistant-settings-title">
     <p class="assistant-settings__intro">
-      「问问知迹」对话面板只保留提问和发送。以下默认值在这里统一设置；联网参考和检索关键词仍属于单次提问的来源，
+      「问问知迹」对话面板只保留提问、发送和添加来源。以下默认值在这里统一设置；联网参考和检索关键词仍属于单次提问的来源，
       在对话面板的「添加来源」中按需选择。
     </p>
 
@@ -58,14 +58,14 @@ onBeforeUnmount(() => {
         <input v-model="preferences.redact" type="checkbox" />
         <span>
           <strong>发送前脱敏</strong>
-          <small>默认开启。替换邮箱、手机号、身份证号和常见密钥；发送预览仍会显示实际脱敏后的内容。</small>
+          <small>默认开启。发送前替换邮箱、手机号、身份证号和常见密钥。</small>
         </span>
       </label>
       <label class="assistant-setting">
         <input v-model="preferences.includeHistory" type="checkbox" />
         <span>
           <strong>附带最近历史</strong>
-          <small>多轮对话默认带入最近的问答，发送预览中会列出实际附带的历史。</small>
+          <small>多轮对话默认带入最近的问答。</small>
         </span>
       </label>
       <label class="assistant-setting">
@@ -76,7 +76,7 @@ onBeforeUnmount(() => {
         </span>
       </label>
       <p v-if="!preferences.redact" class="assistant-settings__warning" role="note">
-        已关闭发送前脱敏：发送预览会把将原样发送的内容展示给你确认。
+        已关闭发送前脱敏：问题和引用内容会原样发送给模型服务商，请谨慎开启对话。
       </p>
     </div>
 
