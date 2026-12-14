@@ -1,0 +1,81 @@
+/*
+ * 应用内鼠标指针：纸白、墨色与朱砂三色绘制。
+ * 浅色和深色各一套，状态由根节点统一分发，组件不再直接使用系统 cursor。
+ */
+:root {
+  --cursor-default: url("/cursors/ink-arrow.svg") 3 2, default;
+  --cursor-pointer: url("/cursors/ink-arrow-active.svg") 3 2, pointer;
+  --cursor-text: url("/cursors/ink-ibeam.svg") 8 12, text;
+  --cursor-progress: url("/cursors/ink-wait.svg") 12 12, progress;
+}
+
+:root[data-mode="dark"] {
+  --cursor-default: url("/cursors/ink-arrow-dark.svg") 3 2, default;
+  --cursor-pointer: url("/cursors/ink-arrow-active-dark.svg") 3 2, pointer;
+  --cursor-text: url("/cursors/ink-ibeam-dark.svg") 8 12, text;
+  --cursor-progress: url("/cursors/ink-wait-dark.svg") 12 12, progress;
+}
+
+html,
+body {
+  cursor: var(--cursor-default);
+}
+
+/* 各组件原有的 cursor 声明仍保留作语义提示，实际显示统一由这里接管。 */
+:where(
+  a[href],
+  button,
+  label,
+  select,
+  summary,
+  [role="button"],
+  [role="link"],
+  [role="menuitem"],
+  [role="option"],
+  [role="tab"],
+  [role="switch"],
+  [role="checkbox"],
+  [role="radio"],
+  input[type="checkbox"],
+  input[type="radio"],
+  input[type="range"],
+  input[type="file"],
+  input[type="color"],
+  input[type="button"],
+  input[type="submit"],
+  input[type="reset"]
+) {
+  cursor: var(--cursor-pointer) !important;
+}
+
+:where(
+  textarea,
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]):not([type="button"]):not([type="submit"]):not([type="reset"]),
+  [contenteditable="true"],
+  [contenteditable="plaintext-only"],
+  .ProseMirror,
+  .cm-content,
+  .markdown-preview,
+  p,
+  pre,
+  blockquote,
+  dd,
+  dt
+) {
+  cursor: var(--cursor-text) !important;
+}
+
+:where(
+  button:disabled,
+  input:disabled,
+  select:disabled,
+  textarea:disabled,
+  [aria-disabled="true"]
+) {
+  cursor: var(--cursor-default) !important;
+}
+
+.switching-overlay,
+.switching-overlay * {
+  cursor: var(--cursor-progress) !important;
+}
