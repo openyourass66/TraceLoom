@@ -194,6 +194,31 @@
   -ms-overflow-style: none;
 }
 *::-webkit-scrollbar { width: 0; height: 0; }
+
+/* 长文档阅读与编辑区保留可见的纵向滚动条，其他区域继续隐藏滚动条。 */
+.document-scroll,
+.material-viewer__stage {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--faint) 78%, var(--line-strong)) transparent;
+}
+.material-viewer__stage { scrollbar-gutter: stable; }
+.document-scroll::-webkit-scrollbar,
+.material-viewer__stage::-webkit-scrollbar { width: 10px; height: 10px; }
+.document-scroll::-webkit-scrollbar-track,
+.material-viewer__stage::-webkit-scrollbar-track { background: transparent; }
+.document-scroll::-webkit-scrollbar-thumb,
+.material-viewer__stage::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--faint) 78%, var(--line-strong));
+  background-clip: content-box;
+}
+.document-scroll::-webkit-scrollbar-thumb:hover,
+.material-viewer__stage::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+  background-clip: content-box;
+}
+
 html, body, #app { background: var(--bg); }
 html, body { transition: background-color 260ms ease, color 180ms ease; }
 body { color: var(--text); }
