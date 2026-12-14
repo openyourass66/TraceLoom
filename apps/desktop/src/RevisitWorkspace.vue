@@ -39,7 +39,7 @@ const emit = defineEmits<{
 
 const dialog = ref<HTMLDialogElement | null>(null)
 const activeTab = ref<RevisitTab>(props.initialTab ?? 'time')
-const timeKind = ref<'all' | 'journal' | 'memory'>('all')
+const timeKind = ref<'all' | 'journal' | 'note' | 'memory'>('all')
 const timeline = ref<TimelineItem[]>([])
 const timelineBusy = ref(false)
 const timelineError = ref('')
@@ -263,6 +263,7 @@ onMounted(() => {
           <div class="revisit-filters" role="group" aria-label="时间线类型">
             <button type="button" :aria-pressed="timeKind === 'all'" @click="timeKind = 'all'">全部</button>
             <button type="button" :aria-pressed="timeKind === 'journal'" @click="timeKind = 'journal'">日记</button>
+            <button type="button" :aria-pressed="timeKind === 'note'" @click="timeKind = 'note'">知识库</button>
             <button type="button" :aria-pressed="timeKind === 'memory'" @click="timeKind = 'memory'">记忆</button>
           </div>
           <p v-if="timelineBusy" class="revisit-status" role="status">正在读取时间线…</p>
