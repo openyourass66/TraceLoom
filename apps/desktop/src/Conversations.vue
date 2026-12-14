@@ -20,6 +20,7 @@ import {
   type ChatTurn,
 } from './chat'
 import {
+  getEntry,
   getModelSettings,
   queueMemory,
   workspaceErrorText,
@@ -49,6 +50,7 @@ const emit = defineEmits<{
 
 const QUESTION_LIMIT = 500
 const KEYWORD_LIMIT = 128
+const SOURCE_BLOCK_MESSAGE = '没有找到可供引用的普通来源，请调整问题或检索关键词后重试。'
 const MEMORY_FRAGMENT_LIMIT = 2_000
 const TITLE_LIMIT = 300
 
@@ -449,13 +451,30 @@ function previewBlocker(current: ChatPreview, currentMode: ChatMode): string {
   if (!current.configured) return '未检测到可用模型配置，无法发送。请检查模型设置或 CC Switch。'
   const sources = current.sources.filter((source) => !source.private)
   if (currentMode === 'library' && !sources.length) {
-    return '没有找到可供引用的普通来源，请调整问题或检索关键词后重试。'
+    return SOURCE_BLOCK_MESSAGE
   }
   if (!current.preview_id) return '尚未形成可发送的请求，请稍后重试。'
   if (current.usage.available < current.estimated_points) {
     return '可用额度不足，请在设置 → 模型与预算中核对限额后重试。'
   }
   return ''
+}
+
+async function currentContentBlockMessage(currentScope: AssistantScope): Promise<string> {
+  if (currentScope !== 'current' || !props.currentContentId) return SOURCE_BLOCK_MESSAGE
+  try {
+    const entry = await getEntry(props.currentContentId)
+    if (!entry.body.trim()) {
+      const label = props.currentContentKind === 'journal' ? '当前日记' : '当前内容'
+      return `${label}还没有正文，无法作为引用来源。请先补充并保存正文，或切换到「仅对话」后重试。`
+    }
+    if (entry.private) {
+      return '当前内容是私人内容，资料库对话只使用普通来源。请切换到「仅对话」或调整隐私等级后重试。'
+    }
+  } catch {
+    // Keep the generic retrieval message when the current entry cannot be read.
+  }
+  return SOURCE_BLOCK_MESSAGE
 }
 
 async function sendQuestion(): Promise<void> {
@@ -506,7 +525,14 @@ async function sendQuestion(): Promise<void> {
       if (preview.preview_id) void chatCancel(preview.preview_id).catch(() => undefined)
       return
     }
-    const blocker = previewBlocker(preview, currentMode)
+    let blocker = previewBlocker(preview, currentMode)
+    if (blocker === SOURCE_BLOCK_MESSAGE) {
+      blocker = await currentContentBlockMessage(currentScope)
+      if (ticket !== sendRequest) {
+        if (preview.preview_id) void chatCancel(preview.preview_id).catch(() => undefined)
+        return
+      }
+    }
     if (blocker || !preview.preview_id) {
       if (preview.preview_id) void chatCancel(preview.preview_id).catch(() => undefined)
       sendError.value = blocker || '尚未形成可发送的请求，请稍后重试。'
