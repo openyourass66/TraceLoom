@@ -15,7 +15,7 @@ const TASK_LABELS: Record<string, string> = {
   question: '资料库问答',
   chat: '普通对话',
   library_chat: '资料库对话',
-  memory_candidate: '记忆候选',
+  memory_candidate: '待确认记忆',
   organization: '自动整理',
 }
 

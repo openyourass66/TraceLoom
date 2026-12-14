@@ -15,7 +15,7 @@ const workflows: Record<string, string> = {
   question: '问答',
   chat: '普通对话',
   library_chat: '资料库对话',
-  memory_candidate: '记忆候选',
+  memory_candidate: '待确认记忆',
   organization: '自动整理',
 }
 const time = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium' })

@@ -24,6 +24,8 @@ const trigger = ref<HTMLButtonElement | null>(null)
 const menu = ref<HTMLElement | null>(null)
 const open = ref(false)
 
+defineExpose({ focusTrigger: () => trigger.value?.focus() })
+
 function enabledItems(): HTMLButtonElement[] {
   const element = menu.value
   if (!element) {

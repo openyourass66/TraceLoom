@@ -59,7 +59,7 @@ function choose(action: 'files' | 'folder' | 'watch' | 'web' | 'clipboard' | 'ch
           <NavIcon name="folder" /><span><strong>导入文件夹</strong><small>复制一份到资料库</small></span>
         </button>
         <button type="button" :disabled="disabled" @click="choose('watch')">
-          <NavIcon name="timeline" /><span><strong>监控目录</strong><small>保留原位置并持续浏览</small></span>
+          <NavIcon name="timeline" /><span><strong>监控文件夹</strong><small>新增文件持续复制进资料库</small></span>
         </button>
         <button type="button" :disabled="disabled" @click="choose('web')">
           <NavIcon name="search" /><span><strong>导入网页</strong><small>保存正文、网址和原始页面</small></span>

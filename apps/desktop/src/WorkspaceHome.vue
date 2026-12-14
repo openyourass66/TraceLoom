@@ -12,6 +12,8 @@ import NavIcon from './NavIcon.vue'
 const props = defineProps<{
   entries: EntrySummary[]
   archived?: { journal: number; note: number }
+  resumeEntry?: EntrySummary | null
+  draftToday?: boolean
   ready: boolean
   loading: boolean
   error: string
@@ -21,6 +23,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   openEntry: [EntrySummary]
   newJournal: []
+  primaryJournal: []
   newNote: []
   review: []
   retry: []
@@ -61,8 +64,8 @@ const pendingCount = computed(() => pending.value.length + (pendingOrganization.
 const pendingHeadline = computed(() => {
   const first = pending.value[0]
   if (!first) return ''
-  if (!first.source) return '有一条记忆候选需要重新核对来源'
-  return first.private ? '有一条私密记忆候选' : first.title
+  if (!first.source) return '有一条待确认记忆需要重新核对来源'
+  return first.private ? '有一条私密待确认记忆' : first.title
 })
 const recentKnowledge = computed(() => props.entries.filter(entry => entry.kind === 'note').slice(0, 4))
 const materialLabels = {
@@ -100,6 +103,12 @@ function kindLabel(entry: EntrySummary): string {
   if (entry.kind === 'journal') return '日记'
   if (entry.kind === 'memory') return '记忆'
   return '知识资料'
+}
+
+function displayTitle(entry: EntrySummary): string {
+  if (entry.title?.trim()) return entry.title
+  if (entry.kind !== 'journal') return '未命名资料'
+  return `${shortDate(entry.event_date || entry.updated_at)} · 无题`
 }
 
 async function refreshReviews(): Promise<void> {
@@ -149,8 +158,8 @@ onBeforeUnmount(() => {
           <h1 id="home-title">{{ greeting }}，把今天留在这里。</h1>
           <p>写下此刻，收好读过的资料。知迹会在需要的时候，把相关的日子和线索重新带到你面前。</p>
           <div class="home-actions">
-            <button type="button" class="home-action home-action--primary" @click="emit('newJournal')">
-              <NavIcon name="journal" />写日记
+            <button type="button" class="home-action home-action--primary" @click="emit('primaryJournal')">
+              <NavIcon name="journal" />{{ draftToday ? '继续写日记' : '写日记' }}
             </button>
             <button type="button" class="home-action" @click="emit('newNote')">
               <NavIcon name="pen" />新建笔记
@@ -170,6 +179,20 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </section>
+
+      <button
+        v-if="resumeEntry"
+        type="button"
+        class="home-resume"
+        @click="emit('openEntry', resumeEntry)"
+      >
+        <span class="home-resume__kicker kicker">Continue</span>
+        <span class="home-resume__copy">
+          <strong>{{ displayTitle(resumeEntry) }}</strong>
+          <small>{{ kindLabel(resumeEntry) }} · {{ shortDate(resumeEntry.updated_at) }}</small>
+        </span>
+        <span class="home-resume__action">继续上次记录<NavIcon name="chevron-right" /></span>
+      </button>
 
       <p v-if="error" class="home-notice" role="alert">
         {{ error }} <button type="button" @click="emit('retry')">重试</button>
@@ -253,7 +276,7 @@ onBeforeUnmount(() => {
           <p v-if="reviewError" role="alert">待确认内容读取失败。<button type="button" @click="refreshReviews">重试</button></p>
           <template v-else-if="pending.length">
             <strong>{{ pendingHeadline }}</strong>
-            <p>记忆候选会保留原文和来源，只有确认后才会成为正式记忆。</p>
+            <p>待确认记忆会保留原文和来源，只有确认后才会成为正式记忆。</p>
             <button type="button" class="home-action" @click="emit('review')">查看并确认</button>
           </template>
           <template v-else-if="pendingOrganization">
@@ -263,7 +286,7 @@ onBeforeUnmount(() => {
           </template>
           <template v-else>
             <strong>{{ loaded ? '现在没有待确认的内容' : '正在读取…' }}</strong>
-            <p>新的记忆候选和整理建议会连同原文、来源和隐私限制出现在这里。</p>
+            <p>新的待确认记忆和整理建议会连同原文、来源和隐私限制出现在这里。</p>
           </template>
         </section>
 

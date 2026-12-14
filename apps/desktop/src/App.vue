@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import DesktopTopBar from './DesktopTopBar.vue'
+import WorkspaceMenu from './WorkspaceMenu.vue'
 import KnowledgeCollections from './KnowledgeCollections.vue'
 import KnowledgeAddMenu from './KnowledgeAddMenu.vue'
 import MaterialViewer from './MaterialViewer.vue'
@@ -259,6 +260,14 @@ const currentFolderPath = computed(() => {
   const folderId = knowledgeOrganization.value.assignments[id]
   return folderId ? folderPaths.value.get(folderId) ?? '' : ''
 })
+// 首页“继续上次记录”取最近编辑的活动条目；“写日记”在有当日草稿时改为继续写。
+const resumeEntry = computed(() => recentEntries.value[0] ?? null)
+const journalDraftToday = computed(() => {
+  const current = draft.value
+  if (!current || current.kind !== 'journal') return false
+  if (!current.id) return true
+  return (current.eventDate || localToday()) === localToday()
+})
 const memoryTypeFilter = ref<MemoryType | ''>('')
 const kindFilter = ref<EntryKind | 'all'>('all')
 const activeEntries = ref<EntrySummary[]>([])
@@ -391,7 +400,7 @@ const listHidden = computed(() => navigationCollapsed.value || (homeOpen.value &
 const documentScroll = ref<HTMLElement | null>(null)
 const editorMode = ref<'source' | 'rich' | 'preview'>('source')
 const propertiesOpen = ref(false)
-const propertiesButton = ref<HTMLButtonElement | null>(null)
+const versionMenu = ref<InstanceType<typeof WorkspaceMenu> | null>(null)
 const dateInput = ref<HTMLInputElement | null>(null)
 const trashTitle = ref<HTMLElement | null>(null)
 const importDialogOpen = ref(false)
@@ -1861,6 +1870,16 @@ async function requestNewEntry(kind: EntryKind, journalDate?: string): Promise<v
   startNewDraft(kind, journalDate)
 }
 
+// 首页主按钮：已有当日草稿时回到这份草稿，不再新建一份空白日记。
+async function resumeJournal(): Promise<void> {
+  if (journalDraftToday.value && draft.value) {
+    homeOpen.value = false
+    kindFilter.value = 'journal'
+    return
+  }
+  await requestNewEntry('journal')
+}
+
 async function openCalendarJournal(entry: EntrySummary): Promise<void> {
   journalCalendarOpen.value = false
   await nextTick()
@@ -2083,7 +2102,9 @@ function openProperties(_focusDate = false): void {
 
 function closeProperties(): void {
   propertiesOpen.value = false
-  propertiesButton.value?.focus()
+  // 属性已收进“版本”菜单，关闭后回到菜单入口；无菜单时回到标题。
+  if (versionMenu.value) versionMenu.value.focusTrigger()
+  else titleInput.value?.focus()
 }
 
 function toggleProperties(): void {
@@ -2536,6 +2557,54 @@ function openMemoryCandidateWorkspace(): void {
   timelineOpen.value = false
   summaryTarget.value = null
   memoryCandidateTarget.value = { entryId: current.id, version: current.version, privacyLevel: current.privacyLevel }
+}
+
+// 正文工具栏收敛为三组：常驻动作、整理菜单和版本菜单，避免一排按钮形成工具面板感。
+const contentCommands = computed<ReadonlyArray<{ id: string; label: string; disabled?: boolean }>>(() => {
+  const current = draft.value
+  if (!current) return []
+  const items: { id: string; label: string; disabled?: boolean }[] = []
+  if (current.kind === 'journal') {
+    items.push({ id: 'copy', label: '收进知识库', disabled: workflowUnavailableReason('收进知识库') !== '' })
+  }
+  if (current.id) items.push({ id: 'relations', label: '关系' })
+  if (current.kind !== 'memory') {
+    items.push({ id: 'summary', label: '摘要', disabled: summaryUnavailableReason.value !== '' })
+    items.push({
+      id: 'memory-candidate',
+      label: '待确认记忆',
+      disabled: memoryCandidateUnavailableReason.value !== '',
+    })
+  }
+  if (current.id && current.kind === 'memory') items.push({ id: 'evolution', label: '演变' })
+  return items
+})
+
+const versionCommands = [
+  { id: 'history', label: '历史版本' },
+  { id: 'properties', label: '属性与标签' },
+] as const
+
+function runContentCommand(id: string): void {
+  const current = draft.value
+  if (!current) return
+  if (id === 'copy') {
+    journalCopyOpen.value = true
+    return
+  }
+  if (!current.id) return
+  if (id === 'relations') showEntryRelationships(current.id)
+  else if (id === 'summary') openSummaryWorkspace()
+  else if (id === 'memory-candidate') openMemoryCandidateWorkspace()
+  else if (id === 'evolution') evolutionId.value = current.id
+}
+
+function runVersionCommand(id: string): void {
+  if (id === 'properties') {
+    toggleProperties()
+    return
+  }
+  if (id === 'history' && draft.value) showEntryHistory(draft.value)
 }
 
 function summaryDraftTitle(result: SummaryResult): string {
@@ -3771,6 +3840,8 @@ onBeforeUnmount(() => {
           v-if="homeOpen"
           :entries="recentEntries"
           :archived="{ journal: entryStats.archivedJournal, note: entryStats.archivedNote }"
+          :resume-entry="resumeEntry"
+          :draft-today="journalDraftToday"
           :ready="isReady"
           :loading="listLoading"
           :error="listError"
@@ -3784,6 +3855,7 @@ onBeforeUnmount(() => {
           @organize="openOrganization"
           @auto-organize="openAutomaticOrganization"
           @new-journal="requestNewEntry('journal')"
+          @primary-journal="resumeJournal"
           @new-note="requestNewEntry('note')"
           @retry="refreshLists"
         >
@@ -3927,6 +3999,9 @@ onBeforeUnmount(() => {
                   aria-label="标题"
                   @keydown.enter="focusBodyFromTitle"
                 />
+                <p v-if="saveStateText && isDirty" class="document-save-state document-save-state--changed" role="status">
+                  {{ saveStateText }}
+                </p>
                 <div class="document-toolbar" aria-label="条目命令">
                   <div class="document-modes" role="group" aria-label="正文显示方式">
                     <template v-if="isMaterialEntry">
@@ -3952,52 +4027,21 @@ onBeforeUnmount(() => {
                     >
                       <NavIcon name="assistant" />问问知迹
                     </button>
-                    <button
-                      v-if="draft.kind === 'journal'"
-                      type="button"
-                      class="command-button"
-                      :disabled="workflowUnavailableReason('收进知识库') !== ''"
-                      :title="workflowUnavailableReason('收进知识库') || '创建独立知识副本并保留来源'"
-                      @click="journalCopyOpen = true"
-                    >
-                      收进知识库
-                    </button>
-                    <button v-if="draft.id" type="button" class="command-button" :disabled="!isReady || saving" @click="showEntryRelationships(draft.id)">关系</button>
-                    <button
-                      v-if="draft.kind !== 'memory'"
-                      type="button"
-                      class="command-button"
-                      :disabled="summaryUnavailableReason !== ''"
-                      :title="summaryUnavailableReason || '在当前已保存版本上使用摘要，可切换本地演练'"
-                      :aria-label="summaryUnavailableReason ? `摘要不可用：${summaryUnavailableReason}` : '摘要'"
-                      @click="openSummaryWorkspace"
-                    >
-                      摘要
-                    </button>
-                    <button
-                      v-if="draft.kind !== 'memory'"
-                      type="button"
-                      class="command-button"
-                      :disabled="memoryCandidateUnavailableReason !== ''"
-                      :title="memoryCandidateUnavailableReason || '从当前已保存的原文中选段生成记忆候选'"
-                      :aria-label="memoryCandidateUnavailableReason ? `记忆候选不可用：${memoryCandidateUnavailableReason}` : '记忆候选'"
-                      @click="openMemoryCandidateWorkspace"
-                    >
-                      记忆候选
-                    </button>
-                    <button v-if="draft.id && draft.kind === 'memory'" type="button" class="command-button" :disabled="!isReady || saving || memoryBusy" @click="evolutionId = draft.id">演变</button>
-                    <button v-if="draft.id" type="button" class="command-button" :disabled="!isReady || saving || memoryBusy" @click="showEntryHistory(draft)"><NavIcon name="timeline" />历史</button>
-                    <button
-                      ref="propertiesButton"
-                      type="button"
-                      class="command-button"
-                      aria-label="属性"
-                      aria-controls="entry-properties"
-                      :aria-expanded="propertiesOpen"
-                      @click="toggleProperties"
-                    >
-                      <span class="symbol" aria-hidden="true">&#xE946;</span>属性
-                    </button>
+                    <WorkspaceMenu
+                      v-if="contentCommands.length"
+                      class="document-actions__menu"
+                      label="整理"
+                      :items="contentCommands"
+                      @select="runContentCommand"
+                    />
+                    <WorkspaceMenu
+                      v-if="draft.id"
+                      ref="versionMenu"
+                      class="document-actions__menu"
+                      label="版本"
+                      :items="versionCommands"
+                      @select="runVersionCommand"
+                    />
                     <button
                       type="submit"
                       form="entry-form"

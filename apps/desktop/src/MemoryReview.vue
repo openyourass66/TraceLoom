@@ -212,7 +212,7 @@ onMounted(() => {
         </aside>
         <p v-if="notice" role="status">{{ notice }}</p>
         <p v-if="error" role="alert">{{ error }} <button v-if="!items.length" class="button" :disabled="busy" @click="load">重试</button></p>
-        <p v-if="!items.length && !error">{{ busy ? '正在读取…' : '暂无待审核记忆。可从笔记或日记的「记忆候选」加入选段。' }}</p>
+        <p v-if="!items.length && !error">{{ busy ? '正在读取…' : '暂无待审核记忆。可从笔记或日记的「整理 › 待确认记忆」加入选段。' }}</p>
         <fieldset v-if="current" :disabled="busy">
           <h3>审核详情</h3>
           <template v-if="current.source">

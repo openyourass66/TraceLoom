@@ -20,7 +20,7 @@ const error = ref('')
 const requests = [
   { task: 'summary', title: '摘要' },
   { task: 'question', title: '问答与对话' },
-  { task: 'memory_candidate', title: '记忆候选' },
+  { task: 'memory_candidate', title: '待确认记忆' },
   { task: 'organization', title: '自动整理' },
 ] as const
 const form = ref({ name: '', provider: 'GPT' as ModelProvider, model: '', endpoint: '', key: '',
