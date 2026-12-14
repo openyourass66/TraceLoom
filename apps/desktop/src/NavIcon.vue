@@ -21,6 +21,7 @@ defineProps<{ name: string }>()
     <g v-if="name === 'settings'"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"></path><circle cx="12" cy="12" r="3"></circle></g>
     <g v-if="name === 'panel'"><rect width="18" height="18" x="3" y="3" rx="2"></rect><path d="M9 3v18"></path></g>
     <g v-if="name === 'search'"><path d="m21 21-4.34-4.34"></path><circle cx="11" cy="11" r="8"></circle></g>
+    <g v-if="name === 'eye'"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"></path><circle cx="12" cy="12" r="3"></circle></g>
     <g v-if="name === 'chevron-down'"><path d="m6 9 6 6 6-6"></path></g>
     <g v-if="name === 'moon'"><path d="M20.9 13.2A9 9 0 1 1 10.8 3.1 7 7 0 0 0 20.9 13.2z"></path></g>
     <g v-if="name === 'sun'"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2"></path><path d="M12 20v2"></path><path d="m4.93 4.93 1.42 1.42"></path><path d="m17.66 17.66 1.41 1.41"></path><path d="M2 12h2"></path><path d="M20 12h2"></path><path d="m6.34 17.66-1.41 1.41"></path><path d="m19.07 4.93-1.41 1.41"></path></g>

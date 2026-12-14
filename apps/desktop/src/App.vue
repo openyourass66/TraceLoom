@@ -29,6 +29,7 @@ import BackupSchedule from './BackupSchedule.vue'
 import BackupPassword from './BackupPassword.vue'
 import EntryAttachments from './EntryAttachments.vue'
 import EntryHistory from './EntryHistory.vue'
+import FileContextMenu from './FileContextMenu.vue'
 import JournalCalendar from './JournalCalendar.vue'
 import JournalToKnowledge from './JournalToKnowledge.vue'
 import MarkdownEditor from './MarkdownEditor.vue'
@@ -48,6 +49,7 @@ import { useEntrySearch } from './useEntrySearch'
 import {
   backupWorkspace,
   bulkEntries,
+  changeOrganization,
   assignKnowledgeFolder,
   createEntry,
   createKnowledgeFolder,
@@ -181,6 +183,22 @@ interface Feedback {
 }
 
 type DisplayEntry = EntrySummary & Partial<Pick<EntrySearchResult, 'snippet' | 'recall_reason'>>
+
+interface EntryContextMenuState {
+  entry: DisplayEntry
+  x: number
+  y: number
+  returnFocus: HTMLElement | null
+}
+
+interface EntryContextMenuItem {
+  id: 'open' | 'favorite' | 'unfavorite' | 'archive' | 'unarchive' | 'trash'
+  label: string
+  icon: string
+  disabled?: boolean
+  danger?: boolean
+  separatorBefore?: boolean
+}
 
 const statusMessages: Record<BackendStatus, string> = {
   starting: '正在启动本地服务…',
@@ -384,6 +402,21 @@ const libraryWriteBusy = computed(() =>
   saving.value || memoryBusy.value || attachmentBusy.value || organizationBusy.value || trashing.value || Boolean(restoringId.value) ||
   Boolean(restoringImportId.value) || rebuildingSearch.value,
 )
+const entryMenu = ref<EntryContextMenuState | null>(null)
+const entryMenuItems = computed<EntryContextMenuItem[]>(() => {
+  const current = entryMenu.value
+  if (!current) return []
+  const state = organization.value.entries[current.entry.id]
+  const favorite = Boolean(state?.favorite)
+  const archived = Boolean(state?.archived)
+  const busy = !isReady.value || organizationBusy.value || libraryWriteBusy.value || fileTransferBusy.value || libraryActionBusy.value
+  return [
+    { id: 'open', label: '打开', icon: 'eye', disabled: busy },
+    { id: favorite ? 'unfavorite' : 'favorite', label: favorite ? '取消收藏' : '收藏', icon: 'star', disabled: busy },
+    { id: archived ? 'unarchive' : 'archive', label: archived ? '取消归档' : '归档', icon: 'archive', disabled: busy },
+    { id: 'trash', label: '移至废纸篓…', icon: 'trash', danger: true, separatorBefore: true, disabled: busy },
+  ]
+})
 
 const feedback = ref<Feedback | null>(null)
 const titleInput = ref<HTMLTextAreaElement | null>(null)
@@ -1999,6 +2032,162 @@ async function selectTrashedEntry(entry: EntrySummary): Promise<void> {
   }
 }
 
+// 右键菜单只属于知识库中的资料行。其他区域由窗口级监听吞掉系统菜单。
+function entryMenuAvailable(entry: DisplayEntry): boolean {
+  return view.value === 'active'
+    && activePage.value === 'knowledge'
+    && !homeOpen.value
+    && entry.kind === 'note'
+}
+
+function entryMenuBlocked(): boolean {
+  return !isReady.value
+    || libraryActionBusy.value
+    || libraryWriteBusy.value
+    || fileTransferBusy.value
+    || Boolean(document.querySelector('dialog:modal'))
+}
+
+function openEntryContextMenu(event: MouseEvent, entry: DisplayEntry): void {
+  if (!entryMenuAvailable(entry)) return
+  event.preventDefault()
+  event.stopPropagation()
+  if (entryMenuBlocked()) return
+  const row = event.currentTarget
+  entryMenu.value = {
+    entry,
+    x: event.clientX,
+    y: event.clientY,
+    returnFocus: row instanceof HTMLElement
+      ? row.querySelector<HTMLElement>('.entry-open')
+      : null,
+  }
+}
+
+// Shift+F10 和菜单键提供与右键等价的文件操作入口。
+function handleEntryMenuKeydown(event: KeyboardEvent, entry: DisplayEntry): void {
+  const contextKey = event.key === 'ContextMenu' || event.key === 'Apps'
+  if (!contextKey && !(event.shiftKey && event.key === 'F10')) return
+  if (!entryMenuAvailable(entry)) return
+  event.preventDefault()
+  event.stopPropagation()
+  if (entryMenuBlocked()) return
+  const trigger = event.currentTarget
+  const rect = trigger instanceof HTMLElement ? trigger.getBoundingClientRect() : null
+  entryMenu.value = {
+    entry,
+    x: rect ? rect.right - 28 : window.innerWidth / 2,
+    y: rect ? rect.bottom - 4 : window.innerHeight / 2,
+    returnFocus: trigger instanceof HTMLElement ? trigger : null,
+  }
+}
+
+function closeEntryContextMenu(restoreFocus = false): void {
+  const target = entryMenu.value?.returnFocus ?? null
+  entryMenu.value = null
+  if (!restoreFocus) return
+  void nextTick(() => {
+    if (target?.isConnected) target.focus({ preventScroll: true })
+  })
+}
+
+function handleWindowContextMenu(event: MouseEvent): void {
+  event.preventDefault()
+  closeEntryContextMenu(false)
+}
+
+async function changeEntryOrganization(
+  entry: DisplayEntry,
+  action: 'favorite' | 'unfavorite' | 'archive' | 'unarchive',
+): Promise<void> {
+  if (
+    !isReady.value
+    || organizationBusy.value
+    || libraryWriteBusy.value
+    || fileTransferBusy.value
+    || libraryActionBusy.value
+  ) return
+  organizationBusy.value = true
+  feedback.value = null
+  const title = entryDisplayTitle(entry)
+  try {
+    const next = await changeOrganization(action, [entry.id])
+    await applyOrganization(next)
+    const message = action === 'favorite'
+      ? `已收藏「${title}」。`
+      : action === 'unfavorite'
+        ? `已取消收藏「${title}」。`
+        : action === 'archive'
+          ? `已归档「${title}」。`
+          : `已取消归档「${title}」。`
+    setFeedback(message, 'success')
+  } catch {
+    setFeedback('整理失败，文件可能已在别处变化。请刷新资料库后重试。', 'error')
+  } finally {
+    organizationBusy.value = false
+  }
+}
+
+async function trashEntryFromMenu(entry: DisplayEntry): Promise<void> {
+  if (
+    view.value !== 'active'
+    || !isReady.value
+    || libraryActionBusy.value
+    || libraryWriteBusy.value
+    || fileTransferBusy.value
+  ) return
+  if (draft.value?.id === entry.id) {
+    await trashCurrent()
+    return
+  }
+  const label = `「${entryDisplayTitle(entry)}」`
+  if (!(await askConfirmation(
+    '移至废纸篓',
+    `将${label}移至废纸篓？\n\n之后可在废纸篓中恢复。`,
+    '移至废纸篓',
+  ))) return
+  if (trashing.value) return
+  trashing.value = true
+  feedback.value = null
+  try {
+    await trashEntry(entry.id, entry.version)
+    if (selectedId.value === entry.id) {
+      cancelEntryLoad()
+      trashedEntry.value = null
+      selectedId.value = null
+      editorError.value = ''
+    }
+    await refreshLists()
+    setFeedback(`已将${label}移至废纸篓。`, 'success')
+  } catch (error) {
+    if (isWorkspaceError(error, 'VERSION_CONFLICT')) {
+      await refreshLists()
+      setFeedback('移至废纸篓失败：文件已在别处更新，列表已刷新。', 'error')
+    } else {
+      setFeedback(`移至废纸篓失败：${describeError(error)}`, 'error')
+    }
+  } finally {
+    trashing.value = false
+  }
+}
+
+function runEntryMenuAction(action: string): void {
+  const target = entryMenu.value?.entry
+  if (!target) return
+  closeEntryContextMenu(true)
+  if (action === 'open') {
+    void selectEntry(target)
+  } else if (action === 'favorite' || action === 'unfavorite' || action === 'archive' || action === 'unarchive') {
+    void changeEntryOrganization(target, action)
+  } else if (action === 'trash') {
+    void trashEntryFromMenu(target)
+  }
+}
+
+watch([view, activePage, homeOpen], () => {
+  if (entryMenu.value) closeEntryContextMenu(false)
+})
+
 function closeNavigation(): void {
   navigationOpen.value = false
   if (homeOpen.value) railButton.value?.focus()
@@ -2950,6 +3139,7 @@ function handleWindowKeydown(event: KeyboardEvent): void {
   if (event.defaultPrevented || event.isComposing || document.querySelector('dialog:modal')) {
     return
   }
+  if (entryMenu.value) return
   if (libraryActionBusy.value || backupBusy.value) {
     return
   }
@@ -3620,6 +3810,7 @@ watch(editorDocumentKey, () => {
 
 onMounted(() => {
   window.addEventListener('keydown', handleWindowKeydown)
+  window.addEventListener('contextmenu', handleWindowContextMenu, true)
   document.addEventListener('visibilitychange', flushDraftWhenHidden)
   compactQuery.addEventListener('change', updateCompactMode)
   void pollStatus()
@@ -3629,6 +3820,7 @@ onBeforeUnmount(() => {
   flushDraftRecovery()
   disposed = true
   window.removeEventListener('keydown', handleWindowKeydown)
+  window.removeEventListener('contextmenu', handleWindowContextMenu, true)
   document.removeEventListener('visibilitychange', flushDraftWhenHidden)
   compactQuery.removeEventListener('change', updateCompactMode)
   if (timer !== undefined) {
@@ -3898,14 +4090,22 @@ onBeforeUnmount(() => {
               </div>
             </header>
             <ul class="entry-list">
-            <li v-for="entry in group.entries" :key="entry.id" class="entry-row">
+            <li
+              v-for="entry in group.entries"
+              :key="entry.id"
+              class="entry-row"
+              @contextmenu="openEntryContextMenu($event, entry)"
+            >
               <button
                 type="button"
                 class="entry-open"
                 :aria-current="selectedId === entry.id ? 'true' : undefined"
+                :aria-haspopup="entryMenuAvailable(entry) ? 'menu' : undefined"
+                :aria-keyshortcuts="entryMenuAvailable(entry) ? 'Shift+F10' : undefined"
                 :disabled="!isReady"
                 :title="entry.title"
                 @click="view === 'active' ? selectEntry(entry) : selectTrashedEntry(entry)"
+                @keydown="handleEntryMenuKeydown($event, entry)"
               >
                 <span class="entry-glyph" :class="entry.kind">
                   <img
@@ -4615,6 +4815,19 @@ onBeforeUnmount(() => {
     <BackupSchedule v-if="backupScheduleOpen" @close="backupScheduleOpen = false" />
     <BackupPassword v-if="backupPasswordMode" :mode="backupPasswordMode"
       @confirm="confirmBackupPassword" @close="backupPasswordMode = null" />
+
+    <FileContextMenu
+      v-if="entryMenu"
+      :key="`${entryMenu.entry.id}-${entryMenu.x}-${entryMenu.y}`"
+      :x="entryMenu.x"
+      :y="entryMenu.y"
+      :label="'文件操作：' + entryDisplayTitle(entryMenu.entry)"
+      :title="entryDisplayTitle(entryMenu.entry)"
+      :meta="entryTypeLabel(entryMenu.entry)"
+      :items="entryMenuItems"
+      @select="runEntryMenuAction"
+      @close="closeEntryContextMenu"
+    />
 
     <SummaryWorkspace
       v-if="summaryTarget"
