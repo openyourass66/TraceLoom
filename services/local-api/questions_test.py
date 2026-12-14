@@ -26,6 +26,7 @@ from entries import (
     write_transaction,
 )
 from memories import MemoryWrite, create_memory_router
+from question_search import find_question_sources
 from questions import create_questions_router
 from summary import SummaryBudgetRequest, SummaryStatusRequest, create_summary_router
 from summary_deepseek import (
@@ -115,6 +116,12 @@ def verify_workflow(root: Path):
         nature="fact", sources=[{"entry_id": secret["id"], "version": secret["version"]}],
     ))
     assert private_memory["private"]
+
+    rain = note("雨声笔记", "雨声让人安静。")
+    short_question = find_question_sources(workspace, "我记录过哪些关于雨的事情？")
+    assert [item["entry_id"] for item in short_question] == [rain["id"]], short_question
+    assert short_question[0]["excerpt"] == "雨声让人安静。"
+    print("PASS single-character questions fall back to literal retrieval", flush=True)
 
     scenario = "normal"
     fingerprint = "fixture-preflight"

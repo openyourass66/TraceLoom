@@ -32,13 +32,22 @@ const autoLabels: Record<string, string> = {
 
 const modelName = (task: string): string => {
   const id = settings.value?.assignments?.[task as keyof ModelSettings['assignments']]
-  if (!id) return '未配置'
+  // Without an explicit assignment the backend falls back to the CC Switch
+  // configuration, so "not configured here" does not mean "unavailable".
+  if (!id) return '跟随 CC Switch 兼容配置'
   const profile = settings.value?.profiles.find(item => item.id === id)
-  return profile ? `${profile.name} · ${profile.model}` : '未配置'
+  return profile ? `${profile.name} · ${profile.model}` : '跟随 CC Switch 兼容配置'
 }
 
-const money = (value: number | null | undefined): string =>
-  `$${((value ?? 0) / 1_000_000).toFixed(2)}`
+const money = (value: number | null | undefined): string => {
+  const amount = (value ?? 0) / 1_000_000
+  if (amount === 0) return '$0.00'
+  // A single short call costs fractions of a cent; keep it visible.
+  if (amount < 0.01) {
+    return `$${amount.toFixed(6).replace(/0+$/, '').replace(/\.$/, '')}`
+  }
+  return `$${amount.toFixed(2)}`
+}
 
 const monthly = computed(() => {
   if (!usage.value) return null

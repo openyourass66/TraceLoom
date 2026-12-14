@@ -45,6 +45,16 @@ _TOKEN_PATTERN = re.compile(
 )
 _CJK_TOKEN_PATTERN = re.compile(f"^[{_CJK_RANGES}]+$")
 _KEYWORD_SEPARATOR_PATTERN = re.compile(r"[\s\u3000,，、；;：:！!？?。]+")
+# Function characters and numerals carry no retrieval value on their own; a
+# single-character round only runs after longer terms found nothing.
+_CJK_STOPWORDS = set(
+    "的了是在有和与及或吗呢吧啊呀么什怎哪这那个些关于把被给让就都也还又"
+    "很更最不没要会能可以所因为所以但是而且如果虽然然后因此一二三四五六七八九"
+    "十我你他她它们上下里外出来去去到过做着地得之其为此"
+    # Meta vocabulary: asking about records should not match the words that
+    # describe the asking rather than its topic.
+    "记录事情内容资料笔记想法东西问题回答告诉看说找查"
+)
 
 
 def _dedupe(terms: list[str]) -> list[str]:
@@ -104,6 +114,20 @@ def _keyword_terms(keywords: str) -> list[str]:
         if cleaned:
             terms.append(cleaned)
     return _dedupe(terms)[:MAX_TERMS]
+
+
+def _single_terms(question: str) -> list[str]:
+    """Return up to four content characters for a last-resort retrieval round."""
+
+    terms: list[str] = []
+    for match in _TOKEN_PATTERN.finditer(_normalize(question)):
+        token = match.group(0)
+        if _CJK_TOKEN_PATTERN.fullmatch(token) is None:
+            continue
+        for char in token:
+            if char not in _CJK_STOPWORDS:
+                terms.append(char)
+    return _dedupe(terms)[:4]
 
 
 def _candidate_statement(
@@ -264,12 +288,14 @@ def find_question_sources(
     """
 
     keyword_terms = _keyword_terms(keywords) if keywords else []
+    single_terms: list[str] = []
     if keyword_terms:
         primary = keyword_terms
         fallback: list[str] = []
         require_all = True
     else:
         primary, fallback = _question_terms(question or "")
+        single_terms = _single_terms(question or "")
         require_all = False
     if not primary and not entry_id:
         return []
@@ -304,6 +330,14 @@ def find_question_sources(
                     kind=kind,
                 )
                 terms = fallback
+            if not rows and single_terms:
+                rows = _select_candidates(
+                    connection,
+                    single_terms,
+                    include_private=include_private,
+                    kind=kind,
+                )
+                terms = single_terms
         if not rows:
             return []
         entry_ids = [str(row["entry_id"]) for row in rows]
