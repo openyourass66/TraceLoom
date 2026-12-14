@@ -996,6 +996,30 @@ kbd {
 .collection-folder-delete { grid-column: 1 / -1; color: var(--danger) !important; }
 .entry-list-group { display: grid; gap: 5px; }
 .entry-list-group + .entry-list-group { margin-top: 10px; }
+.entry-list-group__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 4px 12px 0;
+}
+.entry-list-group__head .entry-list-group__title { margin: 0; }
+.entry-list-group__actions { display: flex; gap: 4px; }
+.entry-list-group__actions button {
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 9px;
+}
+.entry-list-group__actions button:hover:not(:disabled) {
+  border-color: var(--line);
+  background: var(--hover);
+  color: var(--text);
+}
+.entry-list-group__actions button:disabled { opacity: .5; }
+.entry-list-group__danger:hover:not(:disabled) { color: var(--warm); }
 .entry-list-group__title {
   margin: 4px 12px 0;
   color: var(--faint);

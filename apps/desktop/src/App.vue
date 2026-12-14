@@ -47,6 +47,7 @@ import type { NamedEndpoint } from './relationships'
 import { useEntrySearch } from './useEntrySearch'
 import {
   backupWorkspace,
+  bulkEntries,
   assignKnowledgeFolder,
   createEntry,
   createKnowledgeFolder,
@@ -2782,6 +2783,62 @@ function restoreSelectedTrash(): void {
   void handleRestoreEntry(current)
 }
 
+// 回收站按模块分组批量处理：整组恢复或永久删除，删除前明确列出数量。
+const trashGroupBusy = ref('')
+
+async function restoreTrashGroup(group: { id: string; label: string; entries: DisplayEntry[] }): Promise<void> {
+  if (trashGroupBusy.value || !group.entries.length || !isReady.value) return
+  const ids = group.entries.map(entry => entry.id)
+  if (!(await askConfirmation(
+    `恢复${group.label}`,
+    `把回收站中的 ${ids.length} 条${group.label}内容恢复到原位置？`,
+    '全部恢复',
+  ))) return
+  trashGroupBusy.value = group.id
+  try {
+    const result = await bulkEntries('restore', ids)
+    trashedEntry.value = null
+    selectedId.value = null
+    await refreshLists()
+    setFeedback(`已恢复 ${result.ids.length} 条${group.label}内容。`, 'success')
+  } catch (error) {
+    await refreshLists()
+    setFeedback(`批量恢复失败：${describeError(error)}`, 'error')
+  } finally {
+    trashGroupBusy.value = ''
+  }
+}
+
+async function purgeTrashGroup(group: { id: string; label: string; entries: DisplayEntry[] }): Promise<void> {
+  if (trashGroupBusy.value || !group.entries.length || !isReady.value) return
+  const ids = group.entries.map(entry => entry.id)
+  if (!(await askConfirmation(
+    `永久删除${group.label}`,
+    `永久删除回收站中的 ${ids.length} 条${group.label}内容？\n\n`
+      + '删除后无法恢复；资料库中的原件、附件和检索记录会同时清除，'
+      + '被其他记忆或知识副本引用的条目会被拒绝删除。',
+    '永久删除',
+  ))) return
+  trashGroupBusy.value = group.id
+  try {
+    const result = await bulkEntries('purge', ids)
+    trashedEntry.value = null
+    selectedId.value = null
+    await refreshLists()
+    const files = result.purged_files ? `，清理 ${result.purged_files} 个原件文件` : ''
+    setFeedback(`已永久删除 ${result.ids.length} 条${group.label}内容${files}。`, 'success')
+  } catch (error) {
+    await refreshLists()
+    if (isWorkspaceError(error, 'ENTRY_HAS_DEPENDENTS')) {
+      setFeedback('有内容仍被记忆或知识副本引用，已保留；请先处理相关副本再删除。', 'error')
+    } else {
+      setFeedback(`永久删除失败：${describeError(error)}`, 'error')
+    }
+  } finally {
+    trashGroupBusy.value = ''
+  }
+}
+
 function retryActiveEntry(): void {
   const id = selectedId.value
   if (id) {
@@ -3773,7 +3830,22 @@ onBeforeUnmount(() => {
           </p>
 
           <section v-for="group in entryListGroups" :key="group.id" class="entry-list-group">
-            <h2 v-if="view === 'trash'" class="entry-list-group__title">{{ group.label }}</h2>
+            <header v-if="view === 'trash'" class="entry-list-group__head">
+              <h2 class="entry-list-group__title">{{ group.label }} · {{ group.entries.length }}</h2>
+              <div class="entry-list-group__actions">
+                <button
+                  type="button"
+                  :disabled="Boolean(trashGroupBusy) || !isReady"
+                  @click="restoreTrashGroup(group)"
+                >全部恢复</button>
+                <button
+                  type="button"
+                  class="entry-list-group__danger"
+                  :disabled="Boolean(trashGroupBusy) || !isReady"
+                  @click="purgeTrashGroup(group)"
+                >永久删除</button>
+              </div>
+            </header>
             <ul class="entry-list">
             <li v-for="entry in group.entries" :key="entry.id" class="entry-row">
               <button
@@ -3797,6 +3869,7 @@ onBeforeUnmount(() => {
                   <span class="entry-title">{{ entryDisplayTitle(entry) }}</span>
                   <span class="entry-detail">
                     <span>{{ entry.material ? materialTypeLabels[entry.material.type] : entry.memory_type ? memoryTypeLabels[entry.memory_type] + '记忆' : entryKindLabels[entry.kind] }}</span>
+                    <span v-if="view === 'trash' && entry.deleted_at">删除于 {{ formatLocalDate(entry.deleted_at) }}</span>
                     <span v-if="entry.material?.storage === 'linked'">{{ entry.material.state === 'missing' ? '原件失效' : '外部文件' }}</span>
                     <span v-if="searchText && entry.recall_reason && (searchRelated || searchSemantic)" class="entry-recall">{{ entry.recall_reason === 'source' && entry.kind === 'memory' ? '原文命中' : recallReasonLabels[entry.recall_reason] }}</span>
                     <span>{{ entry.event_date || formatLocalDate(entry.created_at) }}</span>

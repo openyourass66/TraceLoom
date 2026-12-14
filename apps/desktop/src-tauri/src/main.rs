@@ -202,6 +202,19 @@ async fn workspace_restore(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+async fn workspace_bulk_entries(
+    app: AppHandle,
+    action: String,
+    ids: Vec<String>,
+) -> Result<Value, String> {
+    run_blocking(move || {
+        app.state::<Library>()
+            .with_sidecar(|sidecar| sidecar.bulk_entries(&action, &ids))
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
 async fn workspace_memory(
     app: AppHandle,
     action: String,
@@ -827,6 +840,7 @@ fn main() {
             workspace_update,
             workspace_trash,
             workspace_restore,
+            workspace_bulk_entries,
             workspace_memory,
             workspace_import,
             workspace_extension,

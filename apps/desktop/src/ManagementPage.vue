@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import NavIcon from './NavIcon.vue'
+import SettingsOverview from './SettingsOverview.vue'
 const props = defineProps<{
   page: 'settings' | 'import'
   commands: ReadonlyArray<{ id: string; label: string; disabled?: boolean }>
@@ -57,6 +58,7 @@ const actions = computed(() => props.commands.filter(item => section.value.actio
       </nav>
       <section>
         <h2>{{ section.title }}</h2>
+        <SettingsOverview v-if="page === 'settings'" />
         <article v-for="item in actions" :key="item.id">
           <h3>{{ item.label.replace('…','') }}</h3>
           <p>{{ details[item.id] }}</p>

@@ -1032,6 +1032,18 @@ export function restoreEntry(
   })
 }
 
+export type BulkEntryAction = 'trash' | 'restore' | 'purge'
+
+export interface BulkEntryResult {
+  action: BulkEntryAction
+  ids: string[]
+  purged_files: number
+}
+
+export function bulkEntries(action: BulkEntryAction, ids: string[]): Promise<BulkEntryResult> {
+  return invoke<BulkEntryResult>('workspace_bulk_entries', { action, ids })
+}
+
 export type ImportMode = 'files' | 'folder' | 'retry'
 
 export interface ImportProgress {

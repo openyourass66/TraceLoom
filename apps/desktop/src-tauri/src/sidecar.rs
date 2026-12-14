@@ -193,6 +193,19 @@ impl Sidecar {
         self.change_entry_state(id, expected_version, "restore")
     }
 
+    pub fn bulk_entries(&self, action: &str, ids: &[String]) -> Result<Value, String> {
+        if !matches!(action, "trash" | "restore" | "purge")
+            || ids.is_empty()
+            || ids.len() > 100
+            || !ids.iter().all(|id| is_entry_id(id))
+        {
+            return Err(VALIDATION_FAILED.to_string());
+        }
+        let body = json!({ "action": action, "ids": ids });
+        self.session()?
+            .request_long(Method::POST, "/entries/bulk", Some(&body))
+    }
+
     fn change_entry_state(
         &self,
         id: &str,
