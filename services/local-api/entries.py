@@ -390,9 +390,41 @@ def _initialize_database(workspace: Workspace) -> None:
                 from auto_organizer import migrate_automatic_module_consent
 
                 migrate_automatic_module_consent(connection)
+            if connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='knowledge_folder_entries'"
+            ).fetchone():
+                # Imports written before the inbox placement fix can lack a folder
+                # row; repair them on open so folder counts match the entry list.
+                from knowledge_organization import repair_missing_placements
+
+                repair_missing_placements(connection)
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise WorkspaceError("E_DB_UNREADABLE")
             connection.execute(f"PRAGMA user_version = {DATA_VERSION}")
+    elif _needs_placement_repair(workspace):
+        # Libraries already at the current version never enter the migration
+        # branch, so repair unplaced knowledge entries here as well.
+        with write_transaction(workspace) as connection:
+            from knowledge_organization import repair_missing_placements
+
+            repair_missing_placements(connection)
+
+
+def _needs_placement_repair(workspace: Workspace) -> bool:
+    try:
+        with read_connection(workspace) as connection:
+            if connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='knowledge_folder_entries'"
+            ).fetchone() is None:
+                return False
+            return connection.execute(
+                "SELECT 1 FROM entries e WHERE e.kind = 'note' AND NOT EXISTS ("
+                "SELECT 1 FROM knowledge_folder_entries a WHERE a.entry_id = e.id) LIMIT 1"
+            ).fetchone() is not None
+    except sqlite3.Error:
+        return False
 
 
 def _migrate_memory_schema(connection: sqlite3.Connection) -> None:

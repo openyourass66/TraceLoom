@@ -114,6 +114,20 @@ def verify(command: list[str], root: Path) -> None:
         call(port, "DELETE", f"/knowledge/folders/{parent['id']}", expect=409)
         print("PASS nested folders enforce one placement and refuse non-empty deletion", flush=True)
 
+        imported = call(
+            port, "POST", "/imports", {"paths": [str(attachment)]}, expect=(200, 201)
+        )[0]
+        assert imported["status"] == "imported"
+        placement = call(port, "GET", "/knowledge/folders")
+        assert placement["assignments"][imported["id"]] == INBOX_ID
+        inbox = next(folder for folder in placement["folders"] if folder["id"] == INBOX_ID)
+        assert inbox["direct_count"] == 1
+        call(port, "POST", "/organization", {"action": "archive", "ids": [imported["id"]]})
+        hidden = call(port, "GET", "/knowledge/folders")
+        hidden_inbox = next(folder for folder in hidden["folders"] if folder["id"] == INBOX_ID)
+        assert hidden_inbox["direct_count"] == 0
+        print("PASS imported materials enter the inbox and archived rows leave folder counts", flush=True)
+
         journal = call(
             port,
             "POST",
@@ -237,6 +251,22 @@ def verify(command: list[str], root: Path) -> None:
         assert copy["knowledge_copy"]["status"] == "unavailable"
         assert copy["body"] == "第二版日记正文。"
     print("PASS knowledge folders and journal snapshots persist across restart", flush=True)
+
+    # A library already at the current version still repairs unplaced knowledge
+    # entries when it is opened again.
+    with closing(sqlite3.connect(data / "zhiji.sqlite3")) as connection:
+        connection.execute(
+            "DELETE FROM knowledge_folder_entries WHERE entry_id = ?", (imported["id"],)
+        )
+        connection.commit()
+    open_workspace(data)
+    with closing(sqlite3.connect(data / "zhiji.sqlite3")) as connection:
+        placed = connection.execute(
+            "SELECT folder_id FROM knowledge_folder_entries WHERE entry_id = ?",
+            (imported["id"],),
+        ).fetchone()
+    assert placed == (INBOX_ID,), placed
+    print("PASS reopening a current library repairs unplaced knowledge entries", flush=True)
 
 
 if __name__ == "__main__":

@@ -164,6 +164,24 @@ def assign_entry_if_missing(connection: sqlite3.Connection, entry_id: str) -> No
         )
 
 
+def repair_missing_placements(connection: sqlite3.Connection) -> None:
+    """Place every knowledge entry that has no folder row into the system inbox."""
+
+    pending = connection.execute(
+        "SELECT 1 FROM entries e WHERE e.kind = 'note' AND NOT EXISTS ("
+        "SELECT 1 FROM knowledge_folder_entries a WHERE a.entry_id = e.id) LIMIT 1"
+    ).fetchone()
+    if pending is None:
+        return
+    _ensure_inbox(connection)
+    connection.execute(
+        "INSERT INTO knowledge_folder_entries (entry_id, folder_id, updated_at) "
+        "SELECT e.id, ?, ? FROM entries e WHERE e.kind = 'note' AND NOT EXISTS ("
+        "SELECT 1 FROM knowledge_folder_entries a WHERE a.entry_id = e.id)",
+        (INBOX_ID, utc_now()),
+    )
+
+
 def _folder(connection: sqlite3.Connection, folder_id: str) -> sqlite3.Row:
     row = connection.execute(
         "SELECT * FROM knowledge_folders WHERE id = ?", (folder_id,)
@@ -177,7 +195,11 @@ def knowledge_folder_snapshot(connection: sqlite3.Connection) -> dict[str, Any]:
     _ensure_inbox(connection)
     rows = connection.execute(
         "SELECT f.*, "
-        "(SELECT COUNT(*) FROM knowledge_folder_entries a WHERE a.folder_id = f.id) "
+        "(SELECT COUNT(*) FROM knowledge_folder_entries a "
+        "JOIN entries e ON e.id = a.entry_id "
+        "LEFT JOIN entry_organization o ON o.entry_id = a.entry_id "
+        "WHERE a.folder_id = f.id AND e.deleted_at IS NULL "
+        "AND COALESCE(o.archived, 0) = 0) "
         "AS direct_count "
         "FROM knowledge_folders f ORDER BY f.name COLLATE NOCASE, f.id"
     ).fetchall()
