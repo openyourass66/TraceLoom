@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { useWorkspacePage } from './workspacePage'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   disableAutomaticOrganization, enableAutomaticOrganization, getAutomaticOrganization, getModelSettings,
@@ -9,7 +8,6 @@ import {
 
 const props = defineProps<{ module: 'knowledge' | 'journal' }>()
 const emit = defineEmits<{ close: []; openSource: [source: { entry_id: string; version: number }] }>()
-const showPage = useWorkspacePage('auto')
 const dialog = ref<HTMLDialogElement | null>(null)
 const state = ref<AutomaticOrganization | null>(null)
 const profiles = ref<ModelProfile[]>([])
@@ -112,7 +110,8 @@ function seek(offset: number): void {
 }
 
 onMounted(() => {
-  showPage(dialog.value)
+  // 自动整理属于模块内的短任务，用紧凑弹窗呈现，关闭后回到当前内容。
+  dialog.value?.showModal()
   void perform(async () => {
     const settings = await getModelSettings()
     profiles.value = settings.profiles
@@ -132,14 +131,18 @@ onBeforeUnmount(() => clearInterval(timer))
     <dialog ref="dialog" class="confirmation-dialog auto-dialog" aria-labelledby="automatic-title"
       @cancel="busy && $event.preventDefault()" @close="emit('close')">
       <header class="dialog__header">
-        <h2 id="automatic-title">{{ module === 'journal' ? '日记自动处理' : '知识库自动整理' }}</h2>
+        <div class="auto-heading">
+          <h2 id="automatic-title">{{ module === 'journal' ? '日记自动处理' : '知识库自动整理' }}</h2>
+          <p v-if="state" class="auto-status" role="status">
+            状态 · {{ statusLabels[state.state] }}<template v-if="selected"> · {{ selected.name }}</template>
+          </p>
+        </div>
         <button type="button" class="button" :disabled="busy" @click="dialog?.close()">关闭</button>
       </header>
       <div class="dialog__body auto-body">
         <p v-if="error" role="alert">{{ error }}</p>
         <template v-if="state">
           <section class="auto-scope" aria-label="自动整理授权">
-            <p role="status">状态 · {{ statusLabels[state.state] }}</p>
             <p role="note">
               自动整理始终开启脱敏。发送前会替换识别到的邮箱、大陆手机号、18 位身份证号和常见的 sk- 密钥、Bearer 令牌，并跳过命中规则的分类。
             </p>
@@ -227,7 +230,10 @@ onBeforeUnmount(() => clearInterval(timer))
 </template>
 
 <style scoped>
-.auto-dialog { width: min(47rem, calc(100% - 2rem)); }
+.auto-dialog { width: min(40rem, calc(100% - 2rem)); }
+.auto-heading { display: grid; gap: .15rem; }
+.auto-heading h2 { margin: 0; }
+.auto-status { margin: 0; color: var(--muted); font-size: 11px; }
 .auto-body { max-height: 73vh; overflow: auto; }
 .auto-scope { display: grid; gap: .45rem; }
 .auto-scope p, .auto-result p { margin: .25rem 0; overflow-wrap: anywhere; }
