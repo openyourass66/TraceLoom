@@ -35,7 +35,6 @@ const emit = defineEmits<{
   organize: []
   autoOrganize: []
   trash: []
-  entities: []
   ask: []
   tag: [value: string]
   source: [value: string]
@@ -285,7 +284,6 @@ const tags = computed(() => {
 
     <footer class="knowledge-collections__footer">
       <button type="button" :disabled="!ready || busy" @click="emit('newNote')"><NavIcon name="pen" />新建笔记</button>
-      <button type="button" @click="emit('entities')"><NavIcon name="graph" />人物与关系</button>
       <button type="button" @click="emit('ask')"><NavIcon name="search" />在资料中提问</button>
       <button type="button" @click="emit('trash')"><NavIcon name="trash" />回收站 <small>{{ trashCount }}</small></button>
     </footer>

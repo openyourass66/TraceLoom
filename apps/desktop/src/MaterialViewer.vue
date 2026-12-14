@@ -8,6 +8,7 @@ const props = defineProps<{
   material: MaterialDetails
   title: string
   extractedText?: string
+  folderPath?: string
   readOnly?: boolean
 }>()
 
@@ -59,6 +60,7 @@ const kindLabel = computed(() => ({
     <header class="material-viewer__header">
       <div>
         <p class="kicker">{{ kindLabel }} · {{ material.storage === 'linked' ? '外部资料' : '资料库原件' }}</p>
+        <p v-if="folderPath" class="material-viewer__path">{{ folderPath }}</p>
       </div>
       <div class="material-viewer__actions">
         <button
@@ -130,7 +132,7 @@ const kindLabel = computed(() => ({
         <div v-else class="material-viewer__empty">
           <NavIcon name="note" />
           <strong>这份资料没有可提取的文字</strong>
-          <p>原件已保存在知迹中，文件信息可用于分类、整理和搜索。</p>
+          <p>原件已保存在知迹中，文件信息可用于打标签、整理和搜索。</p>
         </div>
       </div>
     </div>
@@ -142,6 +144,7 @@ const kindLabel = computed(() => ({
 .material-viewer__header { display: flex; align-items: end; justify-content: space-between; gap: 16px; }
 .material-viewer__actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 6px; }
 .material-viewer__meta { display: flex; flex-wrap: wrap; gap: 5px 12px; color: var(--muted); font-size: 11px; }
+.material-viewer__path { margin: 2px 0 0; color: var(--faint); font-size: 11px; }
 .material-viewer__warning { color: var(--warm); font-weight: 650; }
 .material-viewer__stage {
   position: relative;
@@ -166,6 +169,17 @@ const kindLabel = computed(() => ({
 .material-viewer__empty p { margin: 0; line-height: 1.7; }
 .material-viewer__empty :deep(svg) { width: 32px; height: 32px; color: var(--accent); }
 .material-document { width: min(780px, 92%); margin: auto; padding: 28px 0; }
+.material-viewer__stage--text,
+.material-viewer__stage--word,
+.material-viewer__stage--spreadsheet,
+.material-viewer__stage--file {
+  min-height: 0;
+  place-items: start center;
+}
+.material-viewer__stage--text .material-document,
+.material-viewer__stage--word .material-document,
+.material-viewer__stage--spreadsheet .material-document,
+.material-viewer__stage--file .material-document { margin: 0 auto; }
 .material-document pre {
   margin: 0;
   white-space: pre-wrap;

@@ -62,7 +62,7 @@ function entryDate(entry: Entry | undefined): string {
 
 function entryMeta(entry: Entry | undefined): string {
   if (!entry) return ''
-  const type = entry.memory?.memory_type ? memoryTypeLabels[entry.memory.memory_type] : '未分类'
+  const type = entry.memory?.memory_type ? memoryTypeLabels[entry.memory.memory_type] : '未标注类型'
   const nature = entry.memory ? memoryNatureLabels[entry.memory.nature] : ''
   const privacy = privacyLabels[entry.privacy_level ?? (entry.private ? 'local_only' : 'normal')]
   return [type, nature, privacy].filter(Boolean).join(' · ')
@@ -263,7 +263,7 @@ onMounted(() => {
             </div>
             <h3>{{ item.title }}</h3>
             <small>
-              {{ item.memory_type ? memoryTypeLabels[item.memory_type] : '未分类' }} ·
+              {{ item.memory_type ? memoryTypeLabels[item.memory_type] : '未标注类型' }} ·
               {{ memoryNatureLabels[item.nature] }} · {{ privacyLabels[item.privacy_level] }}{{ item.locked ? ' · 已锁定' : '' }}
             </small>
             <p>{{ detail?.id === item.id ? detail.body : item.excerpt + (item.truncated ? '…' : '') }}</p>

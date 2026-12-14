@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 import AppearanceMenu from './AppearanceMenu.vue'
 import GlobalSearch from './GlobalSearch.vue'
 import NavIcon from './NavIcon.vue'
@@ -17,6 +18,8 @@ interface MenuItem {
 interface NavCount {
   journal: number
   knowledge: number
+  archivedJournal?: number
+  archivedNote?: number
 }
 
 defineProps<{
@@ -37,6 +40,17 @@ const emit = defineEmits<{
   quick: [id: string]
   settings: []
 }>()
+
+const search = ref<InstanceType<typeof GlobalSearch> | null>(null)
+
+defineExpose({
+  clearSearch: (blur = false) => search.value?.clearSearch(blur),
+})
+
+// 顶栏只显示活动内容数，归档数在悬浮说明里单独交代，避免出现两个口径。
+function navTitle(active: number, archived: number): string {
+  return archived > 0 ? `活动 ${active}，归档 ${archived}` : `活动 ${active}`
+}
 </script>
 
 <template>
@@ -59,6 +73,8 @@ const emit = defineEmits<{
       <button
         type="button"
         :aria-current="active === 'journal' ? 'page' : undefined"
+        :title="navTitle(counts.journal, counts.archivedJournal ?? 0)"
+        :aria-label="`日记，${navTitle(counts.journal, counts.archivedJournal ?? 0)}`"
         :disabled="disabled"
         @click="emit('journal')"
       >
@@ -69,6 +85,8 @@ const emit = defineEmits<{
       <button
         type="button"
         :aria-current="active === 'knowledge' ? 'page' : undefined"
+        :title="navTitle(counts.knowledge, counts.archivedNote ?? 0)"
+        :aria-label="`知识库，${navTitle(counts.knowledge, counts.archivedNote ?? 0)}`"
         :disabled="disabled"
         @click="emit('knowledge')"
       >
@@ -79,6 +97,7 @@ const emit = defineEmits<{
     </nav>
 
     <GlobalSearch
+      ref="search"
       :ready="!searchDisabled"
       :disabled="disabled || searchDisabled"
       @open="emit('openSearch', $event)"

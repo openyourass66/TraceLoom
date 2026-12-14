@@ -66,28 +66,40 @@ function closeSearch(blur = false) {
   if (blur) input.value?.blur()
 }
 
+// 搜索状态只属于顶栏：切换模块、打开结果和退出搜索都要真正清空查询，
+// 避免列表已经不受查询控制、输入框却还留着旧关键词。
+function clearSearch(blur = false) {
+  text.value = ''
+  selectedIndex.value = -1
+  closeSearch(blur)
+}
+
 function selectEntry(entry: EntrySearchResult) {
   emit('open', entry)
-  closeSearch(true)
+  clearSearch(true)
 }
 
 function searchAll() {
   if (!query.value) return
-  emit('search', query.value)
-  closeSearch(true)
+  const value = query.value
+  clearSearch(true)
+  emit('search', value)
 }
 
 function ask() {
   if (!query.value) return
-  emit('ask', query.value)
-  closeSearch(true)
+  const value = query.value
+  clearSearch(true)
+  emit('ask', value)
 }
 
 function handleKeydown(event: KeyboardEvent) {
   if (event.isComposing || event.keyCode === 229) return
   if (event.key === 'Escape') {
     event.preventDefault()
-    closeSearch(true)
+    // 第一次退出结果浮层，第二次清空查询。
+    if (open.value) closeSearch(true)
+    else clearSearch(true)
     return
   }
   if (event.ctrlKey && event.key === 'Enter') {
@@ -152,6 +164,8 @@ watch(query, () => {
 watch(results, () => {
   if (selectedIndex.value >= results.value.length) selectedIndex.value = results.value.length - 1
 })
+
+defineExpose({ clearSearch })
 
 onMounted(() => {
   document.addEventListener('pointerdown', handleDocumentPointer)

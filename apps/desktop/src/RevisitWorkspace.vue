@@ -298,9 +298,9 @@ onMounted(() => {
           <p v-if="!memories.length" class="revisit-empty">还没有正式记忆。可以从日记或资料中生成候选，也可以新建一条记忆。</p>
           <div v-else class="revisit-memory-grid">
             <button v-for="memory in memories.slice(0, 30)" :key="memory.id" type="button" @click="openEntry(memory.id)">
-              <span class="revisit-memory-type">{{ memory.memory_type ? memoryTypeLabels[memory.memory_type] : '未分类' }}</span>
+              <span class="revisit-memory-type">{{ memory.memory_type ? memoryTypeLabels[memory.memory_type] : '未标注类型' }}</span>
               <strong>{{ memory.title || '未命名记忆' }}</strong>
-              <small>{{ memory.event_date || shortDate(memory.updated_at) }} · {{ memory.category || '无分类' }}</small>
+              <small>{{ memory.event_date || shortDate(memory.updated_at) }}<template v-if="memory.private"> · 私密</template></small>
               <span class="revisit-memory-tags"><i v-for="tag in memory.tags.slice(0, 3)" :key="tag"># {{ tag }}</i></span>
             </button>
           </div>

@@ -1176,7 +1176,7 @@ kbd {
 .home-action--primary:hover { background: var(--accent-hover); color: var(--on-accent); }
 .home-metrics {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   align-items: end;
   gap: 14px 22px;
   padding: 12px 0 3px 18px;
@@ -1187,6 +1187,7 @@ kbd {
 .home-metric:nth-child(2) { animation-delay: 135ms; }
 .home-metric:nth-child(3) { animation-delay: 170ms; }
 .home-metric:nth-child(4) { animation-delay: 205ms; }
+.home-metric:nth-child(5) { animation-delay: 240ms; }
 .home-metric { display: grid; min-width: 68px; gap: 1px; padding: 0; border: 0; background: transparent; text-align: left; }
 .home-metric strong { color: var(--accent); font: 500 25px/1.1 var(--serif); font-variant-numeric: tabular-nums; }
 .home-metric span { color: var(--muted); font-size: 9px; letter-spacing: .05em; }

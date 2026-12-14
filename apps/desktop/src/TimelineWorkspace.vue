@@ -3,7 +3,7 @@ import NavIcon from './NavIcon.vue'
 import { useWorkspacePage } from './workspacePage'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  entityKinds, itemKinds, listEntities, relationshipError, type Endpoint, type Entity, type NamedEndpoint,
+  entityKinds, listEntities, relationshipError, type Endpoint, type Entity, type NamedEndpoint,
 } from './relationships'
 import {
   memoryTypeLabels, type MemoryType, timelineEntries, type EntryKind, type TimelineItem, type TimelineQuery,
@@ -32,7 +32,6 @@ const advanced = ref(false)
 const kind = ref<EntryKind | 'all'>('all')
 const eventKeyword = ref('')
 const interestTag = ref('')
-const categoryName = ref('')
 const dateFrom = ref('')
 const dateTo = ref('')
 const shortcutYear = ref('')
@@ -50,13 +49,15 @@ const busy = ref(false)
 const pageError = ref('')
 const rangeError = ref('')
 
-const entryKinds: EntryKind[] = ['note', 'journal', 'memory']
+// 时间线横跨三个模块，标签按用户视角命名：知识资料属于知识库。
+const timelineKindLabels: Record<EntryKind, string> = { journal: '日记', note: '知识库', memory: '记忆' }
+const entryKinds: EntryKind[] = ['journal', 'note', 'memory']
 const hasAppliedFilters = computed(() => Boolean(
   applied.value &&
   (
     applied.value.memory_type || applied.value.kind || applied.value.entity_id ||
     applied.value.date_from || applied.value.date_to || applied.value.q ||
-    applied.value.tag || applied.value.category
+    applied.value.tag
   ),
 ))
 const entityUnavailable = computed(() => !entityLoading.value && !entities.value.length && Boolean(entityError.value))
@@ -109,7 +110,6 @@ function currentQuery(): TimelineFilters {
     date_to: dateTo.value || null,
     q: eventKeyword.value.trim() || null,
     tag: interestTag.value.trim() || null,
-    category: categoryName.value.trim() || null,
   }
 }
 
@@ -230,7 +230,6 @@ function resetFilters(): void {
   memoryType.value = ''
   eventKeyword.value = ''
   interestTag.value = ''
-  categoryName.value = ''
   dateFrom.value = ''
   dateTo.value = ''
   shortcutYear.value = ''
@@ -287,7 +286,7 @@ onBeforeUnmount(() => {
           <div class="timeline-tabs">
             <button type="button" class="button" :aria-pressed="kind === 'all'" @click="resetFilters">全部</button>
             <button v-for="value in entryKinds" :key="value" class="button" type="button" :aria-pressed="kind === value"
-              @click="kind = value; memoryType = ''; applyFilters()">{{ itemKinds[value] }}</button>
+              @click="kind = value; memoryType = ''; applyFilters()">{{ timelineKindLabels[value] }}</button>
             <button type="button" class="command-button" :aria-expanded="advanced" @click="advanced = !advanced">
               <NavIcon name="search" />{{ advanced ? '收起筛选' : '更多筛选' }}
             </button>
@@ -337,7 +336,7 @@ onBeforeUnmount(() => {
               <select v-model="kind">
                 <option value="all">全部类型</option>
                 <option v-for="value in entryKinds" :key="value" :value="value">
-                  {{ itemKinds[value] }}
+                  {{ timelineKindLabels[value] }}
                 </option>
               </select>
             </label>
@@ -366,16 +365,6 @@ onBeforeUnmount(() => {
                 maxlength="64"
                 autocomplete="off"
                 placeholder="精确标签"
-              />
-            </label>
-            <label class="timeline-field">
-              <span>分类</span>
-              <input
-                v-model="categoryName"
-                type="text"
-                maxlength="100"
-                autocomplete="off"
-                placeholder="主或附加分类"
               />
             </label>
             <label class="timeline-field">
@@ -446,7 +435,7 @@ onBeforeUnmount(() => {
                   <span class="timeline-title">{{ item.title || '未命名条目' }}</span>
                   <span class="timeline-meta">
                     <span>{{ dateSourceLabel(item) }}</span>
-                    <span>{{ item.memory_type ? memoryTypeLabels[item.memory_type] + '记忆' : itemKinds[item.kind] }}</span>
+                    <span>{{ item.memory_type ? memoryTypeLabels[item.memory_type] + '记忆' : timelineKindLabels[item.kind] }}</span>
                     <span v-if="item.private">私密</span>
                   </span>
                 </span>

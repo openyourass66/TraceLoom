@@ -11,6 +11,7 @@ import NavIcon from './NavIcon.vue'
 
 const props = defineProps<{
   entries: EntrySummary[]
+  archived?: { journal: number; note: number }
   ready: boolean
   loading: boolean
   error: string
@@ -55,6 +56,7 @@ const counts = computed(() => {
   for (const entry of props.entries) result[entry.kind]++
   return result
 })
+const archivedCount = computed(() => (props.archived?.journal ?? 0) + (props.archived?.note ?? 0))
 const pendingCount = computed(() => pending.value.length + (pendingOrganization.value ?? 0))
 const pendingHeadline = computed(() => {
   const first = pending.value[0]
@@ -70,7 +72,7 @@ const materialLabels = {
 
 function libraryLabel(entry: EntrySummary): string {
   if (entry.material) return materialLabels[entry.material.type]
-  return entry.category || '笔记'
+  return '笔记'
 }
 const recentJournals = computed(() => props.entries.filter(entry => entry.kind === 'journal').slice(0, 4))
 
@@ -97,7 +99,7 @@ function dayNumber(value: string): string {
 function kindLabel(entry: EntrySummary): string {
   if (entry.kind === 'journal') return '日记'
   if (entry.kind === 'memory') return '记忆'
-  return entry.category || '笔记'
+  return '知识资料'
 }
 
 async function refreshReviews(): Promise<void> {
@@ -162,6 +164,7 @@ onBeforeUnmount(() => {
           <div class="home-metric"><strong>{{ counts.journal }}</strong><span>生活日记</span></div>
           <div class="home-metric"><strong>{{ counts.note }}</strong><span>知识资料</span></div>
           <div class="home-metric"><strong>{{ counts.memory }}</strong><span>长期记忆</span></div>
+          <div class="home-metric"><strong>{{ archivedCount }}</strong><span>已归档</span></div>
           <button type="button" class="home-metric home-metric--action" @click="emit('review')">
             <strong>{{ loaded ? pendingCount : '—' }}</strong><span>待确认</span>
           </button>
@@ -190,7 +193,7 @@ onBeforeUnmount(() => {
                 </span>
                 <span class="home-recent-row__copy">
                   <strong>{{ entry.title || '未命名条目' }}</strong>
-                  <small>{{ entry.category || entry.tags.slice(0, 3).map(tag => `#${tag}`).join(' ') || '还没有分类和标签' }}</small>
+                  <small>{{ entry.tags.slice(0, 3).map(tag => `#${tag}`).join(' ') || '还没有标签' }}</small>
                 </span>
                 <span class="home-recent-row__kind">{{ kindLabel(entry) }} · {{ shortDate(entry.updated_at) }}</span>
               </button>
@@ -229,7 +232,7 @@ onBeforeUnmount(() => {
                 </span>
                 <span class="home-source-list__copy">
                   <strong>{{ entry.title || '未命名资料' }}</strong>
-                  <small>{{ libraryLabel(entry) }} · {{ entry.category || '收集箱' }} · {{ entry.tags.slice(0, 3).map(tag => `#${tag}`).join(' ') || shortDate(entry.updated_at) }}</small>
+                  <small>{{ libraryLabel(entry) }} · {{ entry.tags.slice(0, 3).map(tag => `#${tag}`).join(' ') || shortDate(entry.updated_at) }}</small>
                 </span>
                 <NavIcon name="chevron-right" />
               </button>

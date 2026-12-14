@@ -102,6 +102,7 @@ import {
   type ImportStatus,
   type KnowledgeSource,
   type KnowledgeOrganization,
+  type KnowledgeFolder,
   type KnowledgeCopyDetails,
   type KnowledgeCopyLink,
   type MaterialDetails,
@@ -237,6 +238,27 @@ const knowledgeOrganization = ref<KnowledgeOrganization>({
   assignments: {},
   inbox_id: '00000000-0000-4000-8000-000000000001',
 })
+// 资料文件夹的完整路径，供资料查看器顶部显示当前位置。
+const folderPaths = computed(() => {
+  const byId = new Map(knowledgeOrganization.value.folders.map(folder => [folder.id, folder]))
+  const paths = new Map<string, string>()
+  for (const folder of knowledgeOrganization.value.folders) {
+    const names: string[] = []
+    let cursor: KnowledgeFolder | undefined = folder
+    for (let depth = 0; cursor && depth < 32; depth += 1) {
+      names.unshift(cursor.name)
+      cursor = cursor.parent_id ? byId.get(cursor.parent_id) : undefined
+    }
+    paths.set(folder.id, names.join(' / '))
+  }
+  return paths
+})
+const currentFolderPath = computed(() => {
+  const id = draft.value?.id
+  if (!id || draft.value?.kind !== 'note') return ''
+  const folderId = knowledgeOrganization.value.assignments[id]
+  return folderId ? folderPaths.value.get(folderId) ?? '' : ''
+})
 const memoryTypeFilter = ref<MemoryType | ''>('')
 const kindFilter = ref<EntryKind | 'all'>('all')
 const activeEntries = ref<EntrySummary[]>([])
@@ -357,6 +379,7 @@ const homeList = ref(false)
 const browsingFilters = ref(false)
 const home = ref<InstanceType<typeof WorkspaceHome> | null>(null)
 watch(reviewOpen, open => { if (!open) void home.value?.refreshReviews() })
+const topBar = ref<InstanceType<typeof DesktopTopBar> | null>(null)
 const management = ref<'settings' | 'import' | null>(null)
 const reports = ref<InstanceType<typeof ReviewReports> | null>(null)
 const standaloneReport = ref(false)
@@ -401,6 +424,24 @@ let documentSequence = 0
 
 const recentEntries = computed(() => activeEntries.value.filter((entry) => !organization.value.entries[entry.id]?.archived))
 const knowledgeEntries = computed(() => activeEntries.value.filter(entry => entry.kind === 'note'))
+// 全应用只保留一套数量口径：活动内容不含归档，归档单独计数。
+// 顶栏、首页统计和模块列表都从这里取值。
+const entryStats = computed(() => {
+  const stats = { journal: 0, note: 0, archivedJournal: 0, archivedNote: 0 }
+  for (const entry of activeEntries.value) {
+    if (entry.kind !== 'journal' && entry.kind !== 'note') continue
+    const archived = Boolean(organization.value.entries[entry.id]?.archived)
+    if (entry.kind === 'journal') {
+      if (archived) stats.archivedJournal += 1
+      else stats.journal += 1
+    } else if (archived) {
+      stats.archivedNote += 1
+    } else {
+      stats.note += 1
+    }
+  }
+  return stats
+})
 const activeFolderScope = computed(() => {
   if (!activeFolder.value) return null
   const ids = new Set([activeFolder.value])
@@ -753,6 +794,14 @@ function formatLocalDate(value: string): string {
   return `${year}-${month}-${day}`
 }
 
+// 无标题日记按日期区分，避免列表里出现多条完全相同的“未命名条目”。
+function entryDisplayTitle(entry: EntrySummary): string {
+  if (entry.title?.trim()) return entry.title
+  if (entry.kind !== 'journal') return '未命名资料'
+  const date = formatLocalDate(entry.event_date || entry.updated_at)
+  return date ? `${date} · 无题` : '无题日记'
+}
+
 const privacyRank: Record<PrivacyLevel, number> = {
   normal: 0,
   private: 1,
@@ -1057,6 +1106,7 @@ function toggleRail() {
 async function navigate(id: string) {
   if (railOpen.value) toggleRail()
   if (workspacePage.value?.id === id || !(await leaveWorkspacePage())) return
+  topBar.value?.clearSearch()
   if (assistantOpen.value) closeAssistant()
   if (id === 'memory-library') id = 'memory'
   if (id === 'knowledge') id = 'note'
@@ -1830,6 +1880,7 @@ async function switchView(next: ViewMode): Promise<void> {
   if (!(await confirmDiscardIfNeeded(next === 'trash' ? '打开废纸篓' : '返回活动条目'))) {
     return
   }
+  topBar.value?.clearSearch()
   view.value = next
   clearEditor()
   if (!compact.value) {
@@ -3419,8 +3470,14 @@ onBeforeUnmount(() => {
 <template>
   <div class="app-shell" :class="{ 'App--home': activePage === 'home', 'App--journal': activePage === 'journal', 'App--knowledge': activePage === 'knowledge' }">
     <DesktopTopBar
+      ref="topBar"
       :active="activePage"
-      :counts="{ journal: activeEntries.filter(entry => entry.kind === 'journal').length, knowledge: activeEntries.filter(entry => entry.kind === 'note').length }"
+      :counts="{
+        journal: entryStats.journal,
+        knowledge: entryStats.note,
+        archivedJournal: entryStats.archivedJournal,
+        archivedNote: entryStats.archivedNote,
+      }"
       :quick-items="quickEntryCommands"
       :disabled="preparingRecovery || libraryActionBusy || backupBusy || encryptLibraryBusy || importDialogOpen"
       :search-disabled="!isReady"
@@ -3480,7 +3537,6 @@ onBeforeUnmount(() => {
         @organize="openOrganization"
         @auto-organize="openAutomaticOrganization"
         @trash="switchView('trash')"
-        @entities="navigate('entities')"
         @ask="openAssistant('knowledge')"
         @tag="filterKnowledgeByTag"
         @source="activeKnowledgeSource = $event"
@@ -3668,7 +3724,7 @@ onBeforeUnmount(() => {
                   <NavIcon v-else :name="entry.kind" />
                 </span>
                 <span class="entry-text">
-                  <span class="entry-title">{{ entry.title || '未命名条目' }}</span>
+                  <span class="entry-title">{{ entryDisplayTitle(entry) }}</span>
                   <span class="entry-detail">
                     <span>{{ entry.material ? materialTypeLabels[entry.material.type] : entry.memory_type ? memoryTypeLabels[entry.memory_type] + '记忆' : entryKindLabels[entry.kind] }}</span>
                     <span v-if="entry.material?.storage === 'linked'">{{ entry.material.state === 'missing' ? '原件失效' : '外部文件' }}</span>
@@ -3714,6 +3770,7 @@ onBeforeUnmount(() => {
           ref="home"
           v-if="homeOpen"
           :entries="recentEntries"
+          :archived="{ journal: entryStats.archivedJournal, note: entryStats.archivedNote }"
           :ready="isReady"
           :loading="listLoading"
           :error="listError"
@@ -3815,7 +3872,7 @@ onBeforeUnmount(() => {
                 <div class="property-field">
                   <label for="memory-type">记忆类型</label>
                   <select id="memory-type" v-model="draft.memoryType">
-                    <option value="" disabled>{{ draft.id ? '未分类' : '选择记忆类型' }}</option>
+                    <option value="" disabled>{{ draft.id ? '未标注类型' : '选择记忆类型' }}</option>
                     <option v-for="(label, value) in memoryTypeLabels" :key="value" :value="value">{{ label }}</option>
                   </select>
                 </div>
@@ -3844,7 +3901,7 @@ onBeforeUnmount(() => {
                 </svg>
                 <div class="document-meta">
                   <span>{{ entryKindLabels[draft.kind] }}</span>
-                  <span v-if="draft.kind === 'memory'">{{ draft.memoryType ? memoryTypeLabels[draft.memoryType] : '未分类' }}</span>
+                  <span v-if="draft.kind === 'memory'">{{ draft.memoryType ? memoryTypeLabels[draft.memoryType] : '未标注类型' }}</span>
                   <span v-if="draft.kind === 'memory' && draft.nature">{{ memoryNatureLabels[draft.nature] }}</span>
                   <span v-if="draft.kind === 'memory' && draft.locked">已锁定</span>
                   <button v-if="draft.eventDate" type="button" class="document-date" aria-label="更改事件日期" @click="openProperties(true)">
@@ -4008,6 +4065,7 @@ onBeforeUnmount(() => {
                   :material="currentMaterial"
                   :title="draft.title"
                   :extracted-text="materialText"
+                  :folder-path="currentFolderPath"
                   @import-material="importMaterialCopy"
                 />
                 <MarkdownEditor
@@ -4031,7 +4089,7 @@ onBeforeUnmount(() => {
                   </header>
                   <p>{{ currentOrganizationResult.result.summary }}</p>
                   <div class="entry-organization-suggestion__meta">
-                    <span v-if="currentOrganizationResult.result.category">建议分类 · {{ currentOrganizationResult.result.category }}</span>
+                    <span v-if="currentOrganizationResult.result.category">建议资料文件夹 · {{ currentOrganizationResult.result.category }}</span>
                     <span v-for="tag in currentOrganizationResult.result.tags.slice(0, 6)" :key="tag"># {{ tag }}</span>
                   </div>
                   <p v-if="currentOrganizationResult.current_version !== currentOrganizationResult.source_version" class="entry-organization-suggestion__warning">
@@ -4135,11 +4193,11 @@ onBeforeUnmount(() => {
                   <li v-for="entry in journalRelatedEntries" :key="entry.id">
                     <button type="button" @click="selectEntry(entry)">
                       <NavIcon :name="entry.kind" />
-                      <span><strong>{{ entry.title || '未命名条目' }}</strong><small>{{ entry.category || entryKindLabels[entry.kind] }} · {{ formatLocalDate(entry.updated_at) }}</small></span>
+                      <span><strong>{{ entryDisplayTitle(entry) }}</strong><small>{{ entryKindLabels[entry.kind] }} · {{ formatLocalDate(entry.updated_at) }}</small></span>
                     </button>
                   </li>
                 </ul>
-                <p v-else>还没有共同分类或标签的相关记录。</p>
+                <p v-else>还没有共同标签的相关记录。</p>
               </section>
 
               <svg class="journal-context__ornament" viewBox="0 0 220 82" aria-hidden="true">

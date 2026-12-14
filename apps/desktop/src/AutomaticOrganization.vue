@@ -31,7 +31,7 @@ const resultLabels = { running: '整理中', ready: '已生成', failed: '整理
 function describe(cause: unknown): string {
   if (isWorkspaceError(cause, 'ORGANIZATION_RESULT_CHANGED')) return '该结果已更新，请刷新后重试。'
   if (isWorkspaceError(cause, 'MODEL_SETTINGS_CHANGED')) return '模型配置已更新，请刷新后重新确认。'
-  if (isWorkspaceError(cause, 'ORGANIZATION_CATEGORY_INVALID')) return '请选择资料库中已有的分类。'
+  if (isWorkspaceError(cause, 'ORGANIZATION_CATEGORY_INVALID')) return '请选择资料库中已有的资料文件夹。'
   if (isWorkspaceError(cause, 'ORGANIZATION_SOURCE_CHANGED')) return '原文已超出本次授权范围。'
   if (isWorkspaceError(cause, 'SUMMARY_BUDGET_EXCEEDED')) return '当前剩余预算不足。'
   return '无法完成操作，请重试。'
