@@ -995,6 +995,13 @@ kbd {
 }
 .collection-folder-delete { grid-column: 1 / -1; color: var(--danger) !important; }
 .entry-list-group { display: grid; gap: 5px; }
+.entry-annotation {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .entry-list-group + .entry-list-group { margin-top: 10px; }
 .entry-list-group__head {
   display: flex;

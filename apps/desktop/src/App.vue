@@ -131,6 +131,7 @@ interface Draft {
   kind: EntryKind
   title: string
   body: string
+  annotation: string
   eventDate: string
   category: string
   tagsText: string
@@ -154,6 +155,7 @@ interface DraftSnapshot {
   kind: EntryKind
   title: string
   body: string
+  annotation: string
   eventDate: string
   category: string
   tagsText: string
@@ -842,6 +844,7 @@ function emptyDraft(kind: EntryKind): Draft {
     kind,
     title: '',
     body: '',
+    annotation: '',
     eventDate: kind === 'journal' ? localToday() : '',
     category: '',
     tagsText: '',
@@ -873,6 +876,7 @@ function draftFromEntry(entry: Entry): Draft {
     kind: entry.kind,
     title: entry.title,
     body: entry.body,
+    annotation: entry.annotation ?? '',
     eventDate: entry.event_date ?? '',
     category: entry.category ?? '',
     tagsText: entry.tags.join('，'),
@@ -898,6 +902,7 @@ function snapshotDraft(current: Draft): DraftSnapshot {
     kind: current.kind,
     title: current.title,
     body: current.body,
+    annotation: current.annotation,
     eventDate: current.eventDate,
     category: current.category,
     tagsText: current.tagsText,
@@ -914,6 +919,7 @@ function snapshotsEqual(left: DraftSnapshot, right: DraftSnapshot): boolean {
     left.kind === right.kind &&
     left.title === right.title &&
     left.body === right.body &&
+    left.annotation === right.annotation &&
     left.eventDate === right.eventDate &&
     left.category === right.category &&
     left.tagsText === right.tagsText &&
@@ -953,6 +959,7 @@ function writeData(current: Draft): EntryWriteData {
     kind: current.kind,
     title: current.title.trim(),
     body: current.body,
+    annotation: current.annotation.trim(),
     event_date: current.eventDate || null,
     category: current.category.trim() || null,
     tags: parseTags(current.tagsText),
@@ -3869,6 +3876,7 @@ onBeforeUnmount(() => {
                   <span class="entry-title">{{ entryDisplayTitle(entry) }}</span>
                   <span class="entry-detail">
                     <span>{{ entry.material ? materialTypeLabels[entry.material.type] : entry.memory_type ? memoryTypeLabels[entry.memory_type] + '记忆' : entryKindLabels[entry.kind] }}</span>
+                    <span v-if="entry.annotation" class="entry-annotation">{{ entry.annotation }}</span>
                     <span v-if="view === 'trash' && entry.deleted_at">删除于 {{ formatLocalDate(entry.deleted_at) }}</span>
                     <span v-if="entry.material?.storage === 'linked'">{{ entry.material.state === 'missing' ? '原件失效' : '外部文件' }}</span>
                     <span v-if="searchText && entry.recall_reason && (searchRelated || searchSemantic)" class="entry-recall">{{ entry.recall_reason === 'source' && entry.kind === 'memory' ? '原文命中' : recallReasonLabels[entry.recall_reason] }}</span>
@@ -3990,6 +3998,18 @@ onBeforeUnmount(() => {
               <div class="property-field">
                 <label for="entry-tags">标签</label>
                 <input id="entry-tags" v-model="draft.tagsText" type="text" autocomplete="off" placeholder="用逗号分隔" />
+              </div>
+              <div v-if="draft.kind === 'note'" class="property-field">
+                <label for="entry-annotation">我的说明</label>
+                <textarea
+                  id="entry-annotation"
+                  v-model="draft.annotation"
+                  rows="4"
+                  maxlength="20000"
+                  placeholder="这份资料的用途、判断或提醒"
+                  :disabled="!isReady || saving"
+                ></textarea>
+                <p class="property-note">独立保存，不覆盖原件和提取正文；本地搜索可以命中，默认不随 AI 请求发送。</p>
               </div>
               <label v-if="draft.kind === 'memory'" class="private-field" for="entry-private">
                 <input id="entry-private" v-model="draft.private" type="checkbox" :disabled="draft.kind === 'memory' && baseline?.private" />

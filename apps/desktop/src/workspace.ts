@@ -256,6 +256,7 @@ export interface EntrySummary {
   id: string
   kind: EntryKind
   title: string
+  annotation?: string
   event_date: string | null
   category: string | null
   tags: string[]
@@ -579,6 +580,7 @@ export interface EntryWriteData {
   kind: EntryKind
   title: string
   body: string
+  annotation?: string
   event_date: string | null
   category: string | null
   tags: string[]
