@@ -23,6 +23,7 @@ from markdown_projection import (
     create_markdown_schema,
     discard_markdown_pending,
     queue_markdown_repair,
+    sync_markdown,
 )
 from privacy import (
     PrivacyLevel,
@@ -702,6 +703,19 @@ class VersionRequest(BaseModel):
     expected_version: int = Field(ge=1)
 
 
+class BulkEntryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["trash", "restore", "purge"]
+    ids: list[uuid.UUID] = Field(min_length=1, max_length=100)
+
+
+class BulkEntryResponse(BaseModel):
+    action: str
+    ids: list[str]
+    purged_files: int
+
+
 class EntryRevisionRestore(VersionRequest):
     version: int = Field(ge=1)
 
@@ -783,6 +797,60 @@ def _save_current_revision(connection: sqlite3.Connection, entry_id: str) -> Non
         "SELECT e.id, e.version FROM entries e JOIN entry_private_mode p ON p.entry_id = e.id WHERE e.id = ?",
         (entry_id,),
     )
+
+
+DEPENDENT_REFERENCES = (
+    ("chat_note_sources", "source_id"),
+    ("chat_note_source_snapshots", "source_id"),
+    ("knowledge_copy_sources", "source_entry_id"),
+)
+
+
+def _entry_dependents(connection: sqlite3.Connection, entry_id: str) -> int:
+    """Count rows that reference this entry as a source but cannot cascade."""
+
+    clauses = [
+        f"(SELECT COUNT(*) FROM {table} WHERE {column} = ?)"
+        for table, column in DEPENDENT_REFERENCES
+    ]
+    row = connection.execute(
+        "SELECT " + " + ".join(clauses), [entry_id] * len(clauses)
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def _entry_original_paths(connection: sqlite3.Connection, entry_id: str) -> list[str]:
+    rows = connection.execute(
+        "SELECT relative_path FROM entry_originals WHERE entry_id = ? "
+        "UNION SELECT relative_path FROM entry_attachments WHERE entry_id = ?",
+        (entry_id, entry_id),
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def _original_path_in_use(connection: sqlite3.Connection, relative_path: str) -> bool:
+    return connection.execute(
+        "SELECT 1 FROM entry_originals WHERE relative_path = ? "
+        "UNION SELECT 1 FROM entry_attachments WHERE relative_path = ? LIMIT 1",
+        (relative_path, relative_path),
+    ).fetchone() is not None
+
+
+def _remove_original_file(workspace: Workspace, relative_path: str) -> bool:
+    """Delete one stored original, refusing paths outside the library."""
+
+    try:
+        root = workspace.data_dir.resolve()
+        target = (workspace.data_dir / relative_path).resolve()
+    except (OSError, ValueError):
+        return False
+    if root not in target.parents:
+        return False
+    try:
+        target.unlink()
+    except OSError:
+        return False
+    return True
 
 
 def _find_revision(connection: sqlite3.Connection, entry_id: str, version: int) -> sqlite3.Row:
@@ -1197,5 +1265,55 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
                 f"SELECT {ENTRY_COLUMNS} FROM entries WHERE id = ?", (entry_id,)
             ).fetchone()
         return row_to_entry(row)
+
+    @router.post("/entries/bulk")
+    def bulk_entries(payload: BulkEntryRequest) -> BulkEntryResponse:
+        """Apply trash, restore or permanent delete to several entries at once."""
+
+        ids = list(dict.fromkeys(str(value) for value in payload.ids))
+        purged_paths: list[str] = []
+        with write_transaction(workspace) as connection:
+            for entry_id in ids:
+                _, deleted_at, kind = _load_state(connection, entry_id)
+                if payload.action == "trash":
+                    if deleted_at is not None:
+                        raise HTTPException(409, "ENTRY_STATE_CONFLICT")
+                    if kind != "memory":
+                        _save_current_revision(connection, entry_id)
+                    now = utc_now()
+                    connection.execute(
+                        "UPDATE entries SET deleted_at = ?, updated_at = ?, "
+                        "version = version + 1 WHERE id = ?",
+                        (now, now, entry_id),
+                    )
+                elif payload.action == "restore":
+                    if deleted_at is None:
+                        raise HTTPException(409, "ENTRY_STATE_CONFLICT")
+                    now = utc_now()
+                    connection.execute(
+                        "UPDATE entries SET deleted_at = NULL, updated_at = ?, "
+                        "version = version + 1 WHERE id = ?",
+                        (now, entry_id),
+                    )
+                else:
+                    if deleted_at is None:
+                        raise HTTPException(409, "ENTRY_STATE_CONFLICT")
+                    if _entry_dependents(connection, entry_id):
+                        raise HTTPException(409, "ENTRY_HAS_DEPENDENTS")
+                    purged_paths.extend(_entry_original_paths(connection, entry_id))
+                    connection.execute("DELETE FROM entries WHERE id = ?", (entry_id,))
+                if payload.action != "purge":
+                    sync_search_entry(connection, entry_id)
+            surviving = [
+                path for path in purged_paths
+                if not _original_path_in_use(connection, path)
+            ]
+        purged_files = 0
+        for relative_path in surviving:
+            if _remove_original_file(workspace, relative_path):
+                purged_files += 1
+        return BulkEntryResponse(
+            action=payload.action, ids=ids, purged_files=purged_files
+        )
 
     return router
