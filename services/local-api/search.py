@@ -112,7 +112,10 @@ def _normalize_tags(raw_tags: Any) -> str:
 
 def _projection(row: sqlite3.Row) -> tuple[str, str, str, str, int]:
     title = _normalize(row["title"])
+    annotation = row["annotation"] if "annotation" in row.keys() else ""
     body = _normalize(row["body"])
+    if annotation:
+        body = f"{body}\n{_normalize(annotation)}"
     return row["id"], title, body, _normalize_tags(row["tags"]), int("\0" in title or "\0" in body)
 
 
@@ -138,7 +141,7 @@ def sync_search_entry(connection: sqlite3.Connection, entry_id: str) -> None:
     """
 
     row = connection.execute(
-        "SELECT id, title, body, tags, deleted_at FROM entries WHERE id = ?",
+        "SELECT id, title, body, tags, deleted_at, annotation FROM entries WHERE id = ?",
         (entry_id,),
     ).fetchone()
     if row is None or row["deleted_at"] is not None:
@@ -174,7 +177,7 @@ def rebuild_search_index(connection: sqlite3.Connection) -> int:
     create_search_schema(connection)
 
     rows = connection.execute(
-        "SELECT id, title, body, tags FROM entries WHERE deleted_at IS NULL"
+        "SELECT id, title, body, tags, annotation FROM entries WHERE deleted_at IS NULL"
     )
     return connection.executemany(INSERT_PROJECTION, map(_projection, rows)).rowcount
 

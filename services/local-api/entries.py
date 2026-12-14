@@ -36,13 +36,14 @@ from privacy import (
 from search import rebuild_search_index, sync_search_entry
 from vault import Vault
 
-DATA_VERSION = 20
+DATA_VERSION = 21
 DATABASE_FILENAME = "zhiji.sqlite3"
 ORIGINALS_DIRNAME = "originals"
 STAGING_DIRNAME = "staging"
 BACKUPS_DIRNAME = "backups"
 TITLE_MAX_LENGTH = 300
 BODY_MAX_LENGTH = 5_000_000
+ANNOTATION_MAX_LENGTH = 20_000
 CATEGORY_MAX_LENGTH = 100
 TAG_MAX_LENGTH = 64
 MAX_TAGS = 50
@@ -50,7 +51,7 @@ MAX_TAGS = 50
 EVENT_DATE_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 ENTRY_SUMMARY_COLUMNS = (
     "id, kind, title, event_date, category, tags, is_private, "
-    "version, created_at, updated_at, deleted_at"
+    "version, created_at, updated_at, deleted_at, annotation"
 )
 ENTRY_COLUMNS = f"{ENTRY_SUMMARY_COLUMNS}, body"
 
@@ -69,6 +70,7 @@ SCHEMA_V1: tuple[str, ...] = (
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         deleted_at TEXT,
+        annotation TEXT NOT NULL DEFAULT '',
         CHECK (kind <> 'journal' OR event_date IS NOT NULL)
     )
     """,
@@ -327,6 +329,18 @@ def _initialize_database(workspace: Workspace) -> None:
             if version == 0:
                 for statement in SCHEMA_V1:
                     connection.execute(statement)
+            elif version < 21:
+                # Added before any migration that copies the whole column list.
+                # Some libraries already carry the column with an older user_version
+                # (for example after a downgraded or partially migrated copy).
+                columns = {
+                    row[1]
+                    for row in connection.execute("PRAGMA table_info(entries)")
+                }
+                if "annotation" not in columns:
+                    connection.execute(
+                        "ALTER TABLE entries ADD COLUMN annotation TEXT NOT NULL DEFAULT ''"
+                    )
             if version < 2:
                 rebuild_search_index(connection)
             if version < 3:
@@ -604,6 +618,7 @@ class EntryCreate(BaseModel):
     kind: Literal["note", "journal"]
     title: str = Field(default="", max_length=TITLE_MAX_LENGTH)
     body: str = Field(default="", max_length=BODY_MAX_LENGTH)
+    annotation: str = Field(default="", max_length=ANNOTATION_MAX_LENGTH)
     event_date: str | None = None
     category: str | None = None
     tags: list[str] = Field(default_factory=list)
@@ -619,6 +634,11 @@ class EntryCreate(BaseModel):
         if len(cleaned) > TITLE_MAX_LENGTH:
             raise ValueError("title is too long")
         return cleaned
+
+    @field_validator("annotation")
+    @classmethod
+    def _clean_annotation(cls, value: str) -> str:
+        return value.strip()
 
     @field_validator("event_date")
     @classmethod
@@ -738,6 +758,8 @@ def row_to_entry(row: sqlite3.Row) -> dict[str, Any]:
         "updated_at": row["updated_at"],
         "deleted_at": row["deleted_at"],
     }
+    if "annotation" in row.keys():
+        entry["annotation"] = row["annotation"]
     if row["kind"] == "memory" and "memory_type" in row.keys():
         entry["memory_type"] = row["memory_type"]
     if "body" in row.keys():
@@ -937,9 +959,10 @@ def _replace_entry(
     _save_current_revision(connection, entry_id)
     connection.execute(
         "UPDATE entries SET kind = ?, title = ?, body = ?, event_date = ?, "
-        "category = ?, tags = ?, is_private = ?, version = version + 1, updated_at = ? "
+        "category = ?, tags = ?, is_private = ?, annotation = ?, "
+        "version = version + 1, updated_at = ? "
         "WHERE id = ?",
-        (*_payload_values(payload), now, entry_id),
+        (*_payload_values(payload), payload.annotation, now, entry_id),
     )
     set_entry_privacy(connection, entry_id, level)
     sync_search_entry(connection, entry_id)
@@ -1088,9 +1111,9 @@ def insert_entry(
     connection.execute(
         "INSERT INTO entries "
         "(id, kind, title, body, event_date, category, tags, is_private, "
-        "version, created_at, updated_at, deleted_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL)",
-        (entry_id, *_payload_values(payload), now, now),
+        "version, created_at, updated_at, deleted_at, annotation) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL, ?)",
+        (entry_id, *_payload_values(payload), now, now, payload.annotation),
     )
     source_ids = tuple(dict.fromkeys((
         *chat_sources,
