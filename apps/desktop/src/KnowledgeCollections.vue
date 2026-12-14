@@ -1,12 +1,21 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import NavIcon from './NavIcon.vue'
-import type { EntrySummary, KnowledgeSource, Organization, OrganizationView } from './workspace'
+import type {
+  EntrySummary,
+  KnowledgeFolder,
+  KnowledgeSource,
+  Organization,
+  OrganizationView,
+} from './workspace'
 
 const props = defineProps<{
   entries: EntrySummary[]
   organization: Organization
-  activeCategory: string
+  folders: KnowledgeFolder[]
+  assignments: Record<string, string>
+  inboxId: string
+  activeFolder: string
   organizationView: OrganizationView
   ready: boolean
   busy: boolean
@@ -18,6 +27,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   category: [value: string]
+  folder: [value: string]
+  createFolder: [name: string, parentId: string | null]
   organization: [value: OrganizationView]
   addMaterial: []
   newNote: []
@@ -29,26 +40,77 @@ const emit = defineEmits<{
   tag: [value: string]
   source: [value: string]
   sources: []
+  renameFolder: [id: string, name: string]
+  moveFolder: [id: string, parentId: string | null]
+  deleteFolder: [id: string, name: string]
 }>()
 
 const categorySearch = ref('')
+const newFolderOpen = ref(false)
+const newFolderName = ref('')
+const folderSettingsOpen = ref(false)
+const folderName = ref('')
+const folderParentId = ref('')
 
 const stateFor = (entry: EntrySummary) => props.organization.entries[entry.id]
 const activeEntries = computed(() => props.entries.filter(entry => !stateFor(entry)?.archived))
-const count = (predicate: (entry: EntrySummary) => boolean) => activeEntries.value.filter(predicate).length
 
-const categoryRows = computed(() => {
+const folderRows = computed(() => {
   const query = categorySearch.value.trim().toLocaleLowerCase('zh-CN')
-  return props.organization.categories
-    .filter(name => !query || name.toLocaleLowerCase('zh-CN').includes(query))
-    .map(name => ({
-      name,
-      count: count(entry =>
-        entry.category === name || Boolean(stateFor(entry)?.categories.includes(name)),
-      ),
-    }))
-    .sort((left, right) => right.count - left.count || left.name.localeCompare(right.name, 'zh-CN'))
+  if (!query) return props.folders
+  const visible = new Set(
+    props.folders
+      .filter(folder => folder.name.toLocaleLowerCase('zh-CN').includes(query))
+      .map(folder => folder.id),
+  )
+  for (const folder of props.folders) {
+    if (!visible.has(folder.id)) continue
+    let parent = folder.parent_id
+    while (parent) {
+      visible.add(parent)
+      parent = props.folders.find(candidate => candidate.id === parent)?.parent_id ?? null
+    }
+  }
+  return props.folders.filter(folder => visible.has(folder.id))
 })
+
+const inbox = computed(() => props.folders.find(folder => folder.system_key === 'inbox'))
+const activeFolderRecord = computed(() =>
+  props.folders.find(folder => folder.id === props.activeFolder) ?? null,
+)
+const newFolderParent = computed(() => {
+  if (!props.activeFolder || props.activeFolder === props.inboxId) return null
+  return props.folders.find(folder => folder.id === props.activeFolder)?.id ?? null
+})
+
+watch(() => props.activeFolder, () => {
+  folderName.value = activeFolderRecord.value?.name ?? ''
+  folderParentId.value = activeFolderRecord.value?.parent_id ?? ''
+  folderSettingsOpen.value = false
+})
+
+function renameActiveFolder(): void {
+  if (!activeFolderRecord.value || !folderName.value.trim()) return
+  emit('renameFolder', activeFolderRecord.value.id, folderName.value.trim())
+}
+
+function moveActiveFolder(): void {
+  if (!activeFolderRecord.value) return
+  emit('moveFolder', activeFolderRecord.value.id, folderParentId.value || null)
+}
+
+function deleteActiveFolder(): void {
+  if (!activeFolderRecord.value || activeFolderRecord.value.system_key) return
+  emit('deleteFolder', activeFolderRecord.value.id, activeFolderRecord.value.name)
+}
+
+function submitFolder(): void {
+  const name = newFolderName.value.trim()
+  if (!name) return
+  emit('createFolder', name, newFolderParent.value)
+  newFolderName.value = ''
+  newFolderOpen.value = false
+}
 
 const tags = computed(() => {
   const counts = new Map<string, number>()
@@ -63,7 +125,7 @@ const tags = computed(() => {
 </script>
 
 <template>
-  <aside class="knowledge-collections" aria-label="知识库分类">
+  <aside class="knowledge-collections" aria-label="知识库资料文件夹">
     <header class="knowledge-collections__header">
       <div>
         <p class="kicker">Library</p>
@@ -76,14 +138,14 @@ const tags = computed(() => {
 
     <label class="collection-filter">
       <NavIcon name="search" />
-      <input v-model="categorySearch" type="search" aria-label="筛选分类" placeholder="筛选分类" />
+      <input v-model="categorySearch" type="search" aria-label="筛选资料文件夹" placeholder="筛选资料文件夹" />
     </label>
 
-    <nav class="collection-block" aria-label="知识库分类">
+    <nav class="collection-block" aria-label="知识库视图">
       <button
         type="button"
-        :aria-pressed="organizationView === 'active' && !activeCategory"
-        @click="emit('organization', 'active'); emit('category', ''); emit('source', '')"
+        :aria-pressed="organizationView === 'active' && !activeFolder"
+        @click="emit('organization', 'active'); emit('folder', ''); emit('source', '')"
       >
         <NavIcon name="note" />
         <span>全部资料</span>
@@ -91,12 +153,12 @@ const tags = computed(() => {
       </button>
       <button
         type="button"
-        :aria-pressed="activeCategory === '收集箱'"
-        @click="emit('organization', 'active'); emit('category', '收集箱'); emit('source', '')"
+        :aria-pressed="activeFolder === inboxId"
+        @click="emit('organization', 'active'); emit('folder', inboxId); emit('source', '')"
       >
         <NavIcon name="inbox" />
         <span>收集箱</span>
-        <small>{{ count(entry => !entry.category) }}</small>
+        <small>{{ inbox?.total_count ?? 0 }}</small>
       </button>
       <button
         type="button"
@@ -106,12 +168,12 @@ const tags = computed(() => {
         <span>待整理</span>
         <small>{{ pendingOrganization ?? '—' }}</small>
       </button>
-      <button type="button" :aria-pressed="organizationView === 'favorite'" @click="emit('organization', 'favorite'); emit('category', ''); emit('source', '')">
+      <button type="button" :aria-pressed="organizationView === 'favorite'" @click="emit('organization', 'favorite'); emit('folder', ''); emit('source', '')">
         <NavIcon name="star" />
         <span>收藏</span>
         <small>{{ activeEntries.filter(entry => stateFor(entry)?.favorite).length }}</small>
       </button>
-      <button type="button" :aria-pressed="organizationView === 'archived'" @click="emit('organization', 'archived'); emit('category', ''); emit('source', '')">
+      <button type="button" :aria-pressed="organizationView === 'archived'" @click="emit('organization', 'archived'); emit('folder', ''); emit('source', '')">
         <NavIcon name="archive" />
         <span>归档</span>
         <small>{{ props.entries.filter(entry => stateFor(entry)?.archived).length }}</small>
@@ -120,23 +182,66 @@ const tags = computed(() => {
 
     <section class="collection-block">
       <header>
-        <h2>分类</h2>
-        <button type="button" aria-label="整理分类" :disabled="!ready || busy" @click="emit('organize')">
-          <NavIcon name="settings" />
+        <h2>资料文件夹</h2>
+        <button type="button" aria-label="新建资料文件夹" :disabled="!ready || busy" @click="newFolderOpen = !newFolderOpen">
+          <NavIcon name="folder" />
         </button>
       </header>
+      <form v-if="newFolderOpen" class="collection-new-folder" @submit.prevent="submitFolder">
+        <input
+          v-model="newFolderName"
+          type="text"
+          maxlength="100"
+          :placeholder="newFolderParent ? '在所选文件夹中新建' : '新建根级文件夹'"
+          aria-label="资料文件夹名称"
+          autofocus
+        />
+        <button type="submit" class="command-button" :disabled="busy || !newFolderName.trim()">创建</button>
+      </form>
       <button
-        v-for="category in categoryRows"
-        :key="category.name"
+        v-for="folder in folderRows"
+        :key="folder.id"
         type="button"
-        :aria-pressed="activeCategory === category.name"
-        @click="emit('organization', 'active'); emit('category', category.name); emit('source', '')"
+        :aria-pressed="activeFolder === folder.id"
+        :style="{ paddingInlineStart: `${10 + folder.depth * 14}px` }"
+        @click="emit('organization', 'active'); emit('folder', folder.id); emit('source', '')"
       >
-        <NavIcon name="folder" />
-        <span>{{ category.name }}</span>
-        <small>{{ category.count }}</small>
+        <NavIcon :name="folder.system_key === 'inbox' ? 'inbox' : 'folder'" />
+        <span>{{ folder.name }}</span>
+        <small>{{ folder.total_count }}</small>
       </button>
-      <p v-if="!categoryRows.length" class="collection-empty">没有匹配的分类</p>
+      <p v-if="!folderRows.length" class="collection-empty">没有匹配的资料文件夹</p>
+      <button
+        v-if="activeFolderRecord && !activeFolderRecord.system_key"
+        type="button"
+        class="collection-folder-manage"
+        :aria-expanded="folderSettingsOpen"
+        @click="folderSettingsOpen = !folderSettingsOpen"
+      >
+        <NavIcon name="settings" />
+        <span>管理当前文件夹</span>
+      </button>
+      <div v-if="folderSettingsOpen && activeFolderRecord && !activeFolderRecord.system_key" class="collection-folder-settings">
+        <label>
+          <span>名称</span>
+          <input v-model="folderName" type="text" maxlength="100" />
+        </label>
+        <button type="button" class="command-button" :disabled="busy || !folderName.trim()" @click="renameActiveFolder">重命名</button>
+        <label>
+          <span>父文件夹</span>
+          <select v-model="folderParentId" :disabled="busy">
+            <option value="">根级</option>
+            <option
+              v-for="folder in folders"
+              :key="folder.id"
+              :value="folder.id"
+              :disabled="folder.id === activeFolderRecord.id"
+            >{{ '　'.repeat(folder.depth) }}{{ folder.name }}</option>
+          </select>
+        </label>
+        <button type="button" class="command-button" :disabled="busy" @click="moveActiveFolder">移动</button>
+        <button type="button" class="command-button collection-folder-delete" :disabled="busy" @click="deleteActiveFolder">删除空文件夹…</button>
+      </div>
     </section>
 
     <section v-if="tags.length" class="collection-block collection-tags">

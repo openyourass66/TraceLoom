@@ -268,6 +268,60 @@ impl Sidecar {
         let session = self.session()?;
         match action {
             "sources" => session.request(Method::GET, "/knowledge/sources", None),
+            "folders" => session.request(Method::GET, "/knowledge/folders", None),
+            "create_folder" => {
+                let data = data
+                    .filter(|value| value.is_object())
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                session.request(Method::POST, "/knowledge/folders", Some(data))
+            }
+            "update_folder" => {
+                let id = source_id
+                    .filter(|value| is_entry_id(value))
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                let data = data
+                    .filter(|value| value.is_object())
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                session.request(Method::PATCH, &format!("/knowledge/folders/{id}"), Some(data))
+            }
+            "delete_folder" => {
+                let id = source_id
+                    .filter(|value| is_entry_id(value))
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                session.request(Method::DELETE, &format!("/knowledge/folders/{id}"), None)
+            }
+            "assign_folder" => {
+                let id = source_id
+                    .filter(|value| is_entry_id(value))
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                let data = data
+                    .filter(|value| value.is_object())
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                session.request(
+                    Method::POST,
+                    &format!("/knowledge/folders/{id}/assign"),
+                    Some(data),
+                )
+            }
+            "copy_journal" => {
+                let data = data
+                    .filter(|value| value.is_object())
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                session.request(Method::POST, "/knowledge/copies", Some(data))
+            }
+            "refresh_copy" => {
+                let id = source_id
+                    .filter(|value| is_entry_id(value))
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                let data = data
+                    .filter(|value| value.is_object())
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                session.request(
+                    Method::POST,
+                    &format!("/knowledge/copies/{id}/refresh"),
+                    Some(data),
+                )
+            }
             "start" => {
                 let data = data
                     .filter(|value| value.is_object())
@@ -522,9 +576,16 @@ impl Sidecar {
                     .and_then(|value| value.get("offset"))
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
+                let module = data
+                    .and_then(|value| value.get("module"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("knowledge");
+                if !matches!(module, "knowledge" | "journal") {
+                    return Err(VALIDATION_FAILED.to_string());
+                }
                 (
                     Method::GET,
-                    format!("/automatic-organization?offset={offset}"),
+                    format!("/automatic-organization?offset={offset}&module={module}"),
                     None,
                 )
             }
@@ -533,11 +594,20 @@ impl Sidecar {
                 "/automatic-organization/enable".to_string(),
                 data,
             ),
-            "disable" if data.is_none() => (
-                Method::POST,
-                "/automatic-organization/disable".to_string(),
-                None,
-            ),
+            "disable" => {
+                let module = data
+                    .and_then(|value| value.get("module"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("knowledge");
+                if !matches!(module, "knowledge" | "journal") {
+                    return Err(VALIDATION_FAILED.to_string());
+                }
+                (
+                    Method::POST,
+                    format!("/automatic-organization/disable?module={module}"),
+                    None,
+                )
+            }
             "result" if data.is_some() => (
                 Method::POST,
                 "/automatic-organization/result".to_string(),

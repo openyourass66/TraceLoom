@@ -35,7 +35,7 @@ from privacy import (
 from search import rebuild_search_index, sync_search_entry
 from vault import Vault
 
-DATA_VERSION = 19
+DATA_VERSION = 20
 DATABASE_FILENAME = "zhiji.sqlite3"
 ORIGINALS_DIRNAME = "originals"
 STAGING_DIRNAME = "staging"
@@ -383,6 +383,13 @@ def _initialize_database(workspace: Workspace) -> None:
                 from knowledge import create_knowledge_schema
 
                 create_knowledge_schema(connection)
+            if version < 20:
+                from knowledge_organization import migrate_knowledge_organization
+
+                migrate_knowledge_organization(connection)
+                from auto_organizer import migrate_automatic_module_consent
+
+                migrate_automatic_module_consent(connection)
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise WorkspaceError("E_DB_UNREADABLE")
             connection.execute(f"PRAGMA user_version = {DATA_VERSION}")
@@ -531,6 +538,14 @@ def _verify_schema(workspace: Workspace, version: int) -> None:
         required.add("chat_note_source_snapshots")
     if version >= 19:
         required.update({"knowledge_sources", "linked_materials"})
+    if version >= 20:
+        required.update(
+            {
+                "knowledge_folders",
+                "knowledge_folder_entries",
+                "knowledge_copy_sources",
+            }
+        )
     if not required <= names:
         raise WorkspaceError("E_DB_UNREADABLE")
 
@@ -554,7 +569,7 @@ class EntryCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["note", "journal"]
-    title: str = Field(min_length=1)
+    title: str = Field(default="", max_length=TITLE_MAX_LENGTH)
     body: str = Field(default="", max_length=BODY_MAX_LENGTH)
     event_date: str | None = None
     category: str | None = None
@@ -564,9 +579,9 @@ class EntryCreate(BaseModel):
 
     @field_validator("title")
     @classmethod
-    def _clean_title(cls, value: str) -> str:
+    def _clean_title(cls, value: str, info: Any) -> str:
         cleaned = value.strip()
-        if not cleaned:
+        if not cleaned and info.data.get("kind") != "journal":
             raise ValueError("title must not be empty")
         if len(cleaned) > TITLE_MAX_LENGTH:
             raise ValueError("title is too long")
@@ -623,6 +638,17 @@ class EntryCreate(BaseModel):
     def _journal_requires_date(self) -> "EntryCreate":
         if self.kind == "journal" and self.event_date is None:
             raise ValueError("journal entries require event_date")
+        return self
+
+    @model_validator(mode="after")
+    def _knowledge_category_as_tag(self) -> "EntryCreate":
+        # Knowledge categories were replaced by folders plus tags.  Keep
+        # compatibility with older internal callers by retaining a supplied
+        # category name as a knowledge tag.
+        if self.kind == "note" and self.category:
+            if self.category not in self.tags:
+                self.tags.append(self.category)
+            self.category = None
         return self
 
     @model_validator(mode="after")
@@ -931,10 +957,20 @@ def _entry_with_privacy(connection: sqlite3.Connection, row: sqlite3.Row) -> dic
         entry["privacy_floor"] = entry["privacy_level"]
     if entry["kind"] == "note":
         from knowledge import material_details
+        from knowledge_organization import knowledge_copy_details
 
         material = material_details(connection, str(row["id"]))
         if material is not None:
             entry["material"] = material
+        copied_from = knowledge_copy_details(connection, str(row["id"]))
+        if copied_from is not None:
+            entry["knowledge_copy"] = copied_from
+    elif entry["kind"] == "journal":
+        from knowledge_organization import knowledge_copies_from
+
+        copies = knowledge_copies_from(connection, str(row["id"]))
+        if copies:
+            entry["knowledge_copies"] = copies
     return entry
 
 
@@ -990,6 +1026,10 @@ def insert_entry(
         )
     sync_search_entry(connection, entry_id)
     set_entry_privacy(connection, entry_id, level)
+    if payload.kind == "note":
+        from knowledge_organization import assign_entry_if_missing
+
+        assign_entry_if_missing(connection, entry_id)
     return _entry_with_privacy(connection, _regular_entry(connection, entry_id))
 
 

@@ -45,6 +45,7 @@ class OrganizationChange(BaseModel):
     action: Literal["create_category", "add_category", "remove_category", "favorite", "unfavorite", "archive", "unarchive"]
     ids: list[UUID] = Field(default_factory=list, max_length=100)
     category: str | None = Field(default=None, max_length=CATEGORY_MAX_LENGTH)
+    scope: Literal["knowledge", "journal"] | None = None
 
     @field_validator("category")
     @classmethod
@@ -125,6 +126,10 @@ def create_organization_router(workspace: Workspace) -> APIRouter:
             if not ids:
                 raise HTTPException(status_code=422, detail="ENTRY_SELECTION_REQUIRED")
             rows = [_regular_entry(connection, entry_id) for entry_id in ids]
+            if payload.scope == "knowledge" and any(row["kind"] != "note" for row in rows):
+                raise HTTPException(status_code=422, detail="ORGANIZATION_SCOPE_INVALID")
+            if payload.scope == "journal" and any(row["kind"] != "journal" for row in rows):
+                raise HTTPException(status_code=422, detail="ORGANIZATION_SCOPE_INVALID")
             if any(row["deleted_at"] is not None for row in rows):
                 raise HTTPException(status_code=409, detail="ENTRY_STATE_CONFLICT")
             if payload.action in ("add_category", "remove_category"):

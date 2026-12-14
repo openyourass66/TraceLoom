@@ -25,6 +25,7 @@ from attachments import create_attachment_router
 from auto_organizer import AutoOrganizer, create_auto_organizer_router
 from folder_watch import FolderWatch
 from knowledge import KnowledgeSources
+from knowledge_organization import create_knowledge_organization_router
 from desktop_extensions import create_extensions_router
 from chat_import import create_chat_import_router
 from open_access import OpenAccess, PUBLIC_PATHS
@@ -195,6 +196,7 @@ def create_app(
     app.include_router(create_workspace_files_router(workspace))
     app.include_router(folder_watch.router())
     app.include_router(knowledge_sources.router())
+    app.include_router(create_knowledge_organization_router(workspace))
     app.include_router(access.router())
     app.include_router(create_chat_import_router(workspace))
     app.include_router(create_extensions_router(workspace))

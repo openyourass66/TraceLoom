@@ -1,29 +1,45 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { changeOrganization, type EntrySummary, type Organization, type OrganizationAction } from './workspace'
+import {
+  assignKnowledgeFolder,
+  changeOrganization,
+  type EntrySummary,
+  type KnowledgeFolder,
+  type KnowledgeOrganization,
+  type Organization,
+  type OrganizationAction,
+} from './workspace'
 import { useWorkspacePage } from './workspacePage'
 
-const props = defineProps<{ entries: EntrySummary[]; organization: Organization; initialId: string | null }>()
-const emit = defineEmits<{ close: []; changed: [Organization]; busy: [boolean] }>()
+const props = defineProps<{
+  entries: EntrySummary[]
+  organization: Organization
+  folders: KnowledgeFolder[]
+  inboxId: string
+  initialId: string | null
+}>()
+const emit = defineEmits<{
+  close: []
+  changed: [Organization]
+  foldersChanged: [KnowledgeOrganization]
+  busy: [boolean]
+}>()
 const showPage = useWorkspacePage('organize')
 const dialog = ref<HTMLDialogElement | null>(null)
 const initial = props.entries.find((item) => item.id === props.initialId && item.kind !== 'memory')
 const selected = ref(initial ? [initial.id] : [])
 const query = ref('')
 const limit = ref(60)
-const action = ref<Exclude<OrganizationAction, 'create_category'>>('add_category')
-const category = ref('')
-const newName = ref('')
+const action = ref<'favorite' | 'unfavorite' | 'archive' | 'unarchive'>('favorite')
+const folderId = ref(props.inboxId)
 const busy = ref(false)
 const error = ref('')
 const message = ref('')
 
 const actions = [
-  { id: 'add_category', label: '添加分类' }, { id: 'remove_category', label: '移除分类' },
   { id: 'favorite', label: '收藏' }, { id: 'unfavorite', label: '取消收藏' },
   { id: 'archive', label: '归档' }, { id: 'unarchive', label: '取消归档' },
 ] as const
-const requiresCategory = computed(() => action.value === 'add_category' || action.value === 'remove_category')
 const matching = computed(() => {
   const term = query.value.trim().normalize('NFKC').toLocaleLowerCase()
   return props.entries.filter((item) => item.kind !== 'memory' && item.title.normalize('NFKC').toLocaleLowerCase().includes(term))
@@ -48,18 +64,27 @@ async function apply(change: OrganizationAction, ids: string[], name?: string): 
   }
 }
 
-async function createCategory(): Promise<void> {
-  const name = newName.value.trim()
-  if (name && await apply('create_category', [], name)) {
-    newName.value = ''
-    category.value = name
-    message.value = `分类「${name}」可用。`
+async function applyToSelection(): Promise<void> {
+  if (await apply(action.value, selected.value)) {
+    message.value = `已更新 ${selected.value.length} 条记录。`
   }
 }
 
-async function applyToSelection(): Promise<void> {
-  if (await apply(action.value, selected.value, requiresCategory.value ? category.value : undefined)) {
-    message.value = `已更新 ${selected.value.length} 条记录。`
+async function moveSelection(): Promise<void> {
+  if (!selected.value.length || !folderId.value || busy.value) return
+  busy.value = true
+  error.value = ''
+  message.value = ''
+  emit('busy', true)
+  try {
+    const next = await assignKnowledgeFolder(folderId.value, selected.value)
+    emit('foldersChanged', next)
+    message.value = `已将 ${selected.value.length} 条资料移入所选文件夹。`
+  } catch {
+    error.value = '资料文件夹移动失败，请刷新后重试。'
+  } finally {
+    emit('busy', false)
+    busy.value = false
   }
 }
 
@@ -78,7 +103,7 @@ onMounted(() => showPage(dialog.value))
       <header class="dialog__header organization-header">
         <div class="organization-heading">
           <h2 id="organization-title">批量整理</h2>
-          <p class="organization-subtitle">搜索并勾选资料，统一调整分类、收藏或归档状态。</p>
+          <p class="organization-subtitle">搜索并勾选资料，统一移动资料文件夹或调整收藏、归档状态。</p>
         </div>
         <button type="button" class="button" :disabled="busy" @click="dialog?.close()">关闭</button>
       </header>
@@ -122,7 +147,6 @@ onMounted(() => showPage(dialog.value))
                   <span class="organization-entry__body">
                     <span class="organization-entry__title">{{ entry.title }}</span>
                     <span class="organization-entry__meta">
-                      <small v-if="organization.entries[entry.id]?.categories.length">{{ organization.entries[entry.id].categories.join('、') }}</small>
                       <small v-if="organization.entries[entry.id]?.favorite">收藏</small>
                       <small v-if="organization.entries[entry.id]?.archived">已归档</small>
                     </span>
@@ -136,19 +160,23 @@ onMounted(() => showPage(dialog.value))
         </section>
 
         <aside class="organization-panel" aria-label="批量操作" :aria-busy="busy">
-          <section class="organization-panel-section">
-            <h3>新建分类</h3>
-            <form class="organization-create" @submit.prevent="createCategory">
-              <label class="organization-field" for="new-library-category">
-                <span>分类名称</span>
-                <input id="new-library-category" v-model="newName" type="text" maxlength="100" placeholder="输入新分类名称" />
-              </label>
-              <button type="submit" class="button" :disabled="busy || !newName.trim()">创建分类</button>
-            </form>
+          <section class="organization-panel-section organization-batch">
+            <h3>移动资料文件夹</h3>
+            <label class="organization-field">
+              <span>目标文件夹</span>
+              <select v-model="folderId" :disabled="busy">
+                <option v-for="folder in folders" :key="folder.id" :value="folder.id">
+                  {{ '　'.repeat(folder.depth) }}{{ folder.name }}
+                </option>
+              </select>
+            </label>
+            <button type="button" class="button button--primary organization-apply" :disabled="busy || !selected.length || !folderId" @click="moveSelection">
+              移动 {{ selected.length }} 条资料
+            </button>
           </section>
 
           <form class="organization-panel-section organization-batch" @submit.prevent="applyToSelection">
-            <h3>批量操作</h3>
+            <h3>收藏与归档状态</h3>
             <div class="organization-selection">
               <span>{{ selected.length }} / 100 条已选</span>
               <button v-if="selected.length" type="button" class="command-button" :disabled="busy" @click="selected = []">清除选择</button>
@@ -159,14 +187,7 @@ onMounted(() => showPage(dialog.value))
                 <option v-for="option in actions" :key="option.id" :value="option.id">{{ option.label }}</option>
               </select>
             </label>
-            <label v-if="requiresCategory" class="organization-field">
-              <span>目标分类</span>
-              <select v-model="category" aria-label="目标分类" :disabled="busy">
-                <option value="">选择分类</option>
-                <option v-for="name in organization.categories" :key="name" :value="name">{{ name }}</option>
-              </select>
-            </label>
-            <button type="submit" class="button button--primary organization-apply" :disabled="busy || !selected.length || (requiresCategory && !category)">应用</button>
+            <button type="submit" class="button button--primary organization-apply" :disabled="busy || !selected.length">应用状态</button>
           </form>
 
           <div v-if="error || message" class="organization-feedback" aria-live="polite">

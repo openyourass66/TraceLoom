@@ -30,7 +30,7 @@ Label = Annotated[str, Field(min_length=1, max_length=64)]
 def create_organizer_schema(connection: sqlite3.Connection) -> None:
     connection.execute("""
         CREATE TABLE automatic_consent (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
+            module TEXT PRIMARY KEY CHECK (module IN ('knowledge', 'journal')),
             profile_id TEXT NOT NULL,
             fingerprint TEXT NOT NULL,
             since TEXT NOT NULL,
@@ -60,6 +60,34 @@ def create_organizer_schema(connection: sqlite3.Connection) -> None:
     """)
 
 
+def migrate_automatic_module_consent(connection: sqlite3.Connection) -> None:
+    """Upgrade the former one-module consent row into independent scopes."""
+
+    columns = {
+        str(row["name"])
+        for row in connection.execute("PRAGMA table_info(automatic_consent)")
+    }
+    if "module" in columns:
+        return
+    old = connection.execute("SELECT * FROM automatic_consent WHERE id = 1").fetchone()
+    connection.execute("ALTER TABLE automatic_consent RENAME TO automatic_consent_v19")
+    connection.execute("""
+        CREATE TABLE automatic_consent (
+            module TEXT PRIMARY KEY CHECK (module IN ('knowledge', 'journal')),
+            profile_id TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            since TEXT NOT NULL,
+            categories TEXT NOT NULL
+        )
+    """)
+    if old is not None:
+        connection.execute(
+            "INSERT INTO automatic_consent VALUES ('knowledge', ?, ?, ?, ?)",
+            (old["profile_id"], old["fingerprint"], old["since"], old["categories"]),
+        )
+    connection.execute("DROP TABLE automatic_consent_v19")
+
+
 class OrganizationContent(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -71,6 +99,7 @@ class OrganizationContent(BaseModel):
 
 class EnableOrganization(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    module: Literal["knowledge", "journal"] = "knowledge"
     profile_id: uuid.UUID
     revision: str = Field(pattern=r"^[0-9a-f]{32}$")
     categories: list[str] = Field(max_length=MAX_CATEGORIES)
@@ -84,12 +113,23 @@ class EditOrganization(BaseModel):
     content: OrganizationContent | None = None
 
 
-def _consent(connection: sqlite3.Connection) -> sqlite3.Row | None:
-    return connection.execute("SELECT * FROM automatic_consent WHERE id = 1").fetchone()
+def _consent(
+    connection: sqlite3.Connection, module: str = "knowledge"
+) -> sqlite3.Row | None:
+    return connection.execute(
+        "SELECT * FROM automatic_consent WHERE module = ?", (module,)
+    ).fetchone()
 
 
-def _catalog(connection: sqlite3.Connection) -> list[str]:
-    return [row[0] for row in connection.execute("SELECT name FROM categories ORDER BY name")]
+def _catalog(connection: sqlite3.Connection, module: str) -> list[str]:
+    if module == "knowledge":
+        return [
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM knowledge_folders ORDER BY name COLLATE NOCASE"
+            )
+        ]
+    return []
 
 
 class AutoOrganizer:
@@ -131,7 +171,7 @@ class AutoOrganizer:
 
     def enable(self, payload: EnableOrganization) -> None:
         with write_transaction(self.workspace) as connection:
-            known = set(_catalog(connection))
+            known = set(_catalog(connection, payload.module))
             if not set(payload.categories) <= known:
                 raise HTTPException(422, "ORGANIZATION_CATEGORY_INVALID")
             try:
@@ -143,16 +183,25 @@ class AutoOrganizer:
             # The consent starts from the enabling action and always binds the
             # exact model configuration and classification names displayed.
             connection.execute(
-                "INSERT INTO automatic_consent VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+                "INSERT INTO automatic_consent VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(module) DO UPDATE SET "
                 "profile_id = excluded.profile_id, fingerprint = excluded.fingerprint, "
                 "since = excluded.since, categories = excluded.categories",
-                (str(payload.profile_id), profile.fingerprint, utc_now(), json.dumps(list(dict.fromkeys(payload.categories)))),
+                (
+                    payload.module,
+                    str(payload.profile_id),
+                    profile.fingerprint,
+                    utc_now(),
+                    json.dumps(list(dict.fromkeys(payload.categories))),
+                ),
             )
         self.wake.set()
 
-    def disable(self) -> None:
+    def disable(self, module: str = "knowledge") -> None:
         with write_transaction(self.workspace) as connection:
-            connection.execute("DELETE FROM automatic_consent")
+            connection.execute(
+                "DELETE FROM automatic_consent WHERE module = ?", (module,)
+            )
 
     def _profile(self, consent: sqlite3.Row) -> DeepSeekProfile:
         try:
@@ -165,17 +214,26 @@ class AutoOrganizer:
 
     def run_once(self) -> None:
         with read_connection(self.workspace) as connection:
-            consent = _consent(connection)
-            if consent is None or self.stop.is_set():
+            consents = connection.execute(
+                "SELECT * FROM automatic_consent ORDER BY module"
+            ).fetchall()
+        for consent in consents:
+            if self.stop.is_set():
                 return
+            self._run_consent(consent)
+
+    def _run_consent(self, consent: sqlite3.Row) -> None:
+        module = str(consent["module"])
+        kind = "note" if module == "knowledge" else "journal"
+        with read_connection(self.workspace) as connection:
             source = connection.execute(
-                "SELECT id, version, title, substr(body, 1, ?) AS excerpt FROM entries e "
-                "WHERE kind IN ('note', 'journal') AND deleted_at IS NULL AND is_private = 0 "
+                "SELECT id, kind, version, title, substr(body, 1, ?) AS excerpt FROM entries e "
+                "WHERE kind = ? AND deleted_at IS NULL AND is_private = 0 "
                 "AND updated_at >= ? AND trim(substr(body, 1, ?), char(9)||char(10)||char(13)||' ') <> '' "
                 "AND NOT EXISTS (SELECT 1 FROM automatic_results r WHERE r.entry_id = e.id "
                 "AND (r.source_version = e.version OR r.locked = 1)) "
                 "ORDER BY updated_at, id LIMIT 1",
-                (EXCERPT_LIMIT, consent["since"], EXCERPT_LIMIT),
+                (EXCERPT_LIMIT, kind, consent["since"], EXCERPT_LIMIT),
             ).fetchone()
         if source is None:
             return
@@ -226,7 +284,7 @@ class AutoOrganizer:
             with write_transaction(self.workspace) as connection:
                 self._check_current(connection, consent, source)
                 self._profile(consent)
-                if parsed.category is not None and parsed.category not in _catalog(connection):
+                if parsed.category is not None and parsed.category not in _catalog(connection, module):
                     parsed.category = None
                 connection.execute(
                     "UPDATE automatic_results SET status = 'ready', result = ?, updated_at = ? WHERE id = ?",
@@ -244,13 +302,16 @@ class AutoOrganizer:
                 self._finish(connection, request_id, "failed", "ORGANIZATION_INVALID_RESPONSE")
 
     def _check_current(self, connection, consent, source) -> None:
-        current = _consent(connection)
+        module = str(consent["module"])
+        current = _consent(connection, module)
         if self.stop.is_set() or current is None or tuple(current) != tuple(consent):
             raise HTTPException(409, "ORGANIZATION_REVOKED")
+        kind = "note" if module == "knowledge" else "journal"
         active = connection.execute(
-            "SELECT 1 FROM entries WHERE id = ? AND version = ? AND deleted_at IS NULL AND is_private = 0 "
+            "SELECT 1 FROM entries WHERE id = ? AND kind = ? AND version = ? "
+            "AND deleted_at IS NULL AND is_private = 0 "
             "AND NOT EXISTS (SELECT 1 FROM automatic_results WHERE entry_id = entries.id AND locked = 1)",
-            (source["id"], source["version"]),
+            (source["id"], kind, source["version"]),
         ).fetchone()
         if active is None:
             raise HTTPException(409, "ORGANIZATION_SOURCE_CHANGED")
@@ -262,15 +323,19 @@ class AutoOrganizer:
             (status, detail, utc_now(), request_id),
         )
 
-    def list(self, offset: int) -> dict[str, Any]:
+    def list(self, offset: int, module: str = "knowledge") -> dict[str, Any]:
+        if module not in ("knowledge", "journal"):
+            raise HTTPException(422, "ORGANIZATION_SCOPE_INVALID")
+        kind = "note" if module == "knowledge" else "journal"
         with read_connection(self.workspace) as connection:
-            consent = _consent(connection)
-            categories = _catalog(connection)
+            consent = _consent(connection, module)
+            categories = _catalog(connection, module)
             rows = connection.execute(
                 "SELECT r.*, e.title, e.version AS current_version, e.deleted_at AS source_deleted, "
                 "e.updated_at AS source_updated_at "
                 "FROM automatic_results r JOIN entries e ON e.id = r.entry_id "
-                "ORDER BY r.updated_at DESC, r.id LIMIT 51 OFFSET ?", (offset,),
+                "WHERE e.kind = ? ORDER BY r.updated_at DESC, r.id LIMIT 51 OFFSET ?",
+                (kind, offset),
             ).fetchall()
         state = "disabled"
         if consent is not None:
@@ -282,6 +347,7 @@ class AutoOrganizer:
             except SummaryUsageUnavailable:
                 state = "budget"
         return {
+            "module": module,
             "state": state, "profile_id": consent["profile_id"] if consent else None,
             "allowed_categories": json.loads(consent["categories"]) if consent else [],
             "categories": categories, "records": [
@@ -316,7 +382,15 @@ class AutoOrganizer:
                 connection.execute("UPDATE automatic_results SET status = 'withdrawn', result = NULL, updated_at = ? WHERE id = ?",
                                    (utc_now(), row["id"]))
             elif payload.content is not None:
-                if payload.content.category is not None and payload.content.category not in _catalog(connection):
+                source_kind = connection.execute(
+                    "SELECT kind FROM entries WHERE id = ?", (row["entry_id"],)
+                ).fetchone()
+                module = (
+                    "knowledge"
+                    if source_kind is not None and source_kind["kind"] == "note"
+                    else "journal"
+                )
+                if payload.content.category is not None and payload.content.category not in _catalog(connection, module):
                     raise HTTPException(422, "ORGANIZATION_CATEGORY_INVALID")
                 connection.execute("UPDATE automatic_results SET result = ?, updated_at = ? WHERE id = ?",
                                    (payload.content.model_dump_json(), utc_now(), row["id"]))
@@ -346,8 +420,11 @@ def create_auto_organizer_router(organizer: AutoOrganizer) -> APIRouter:
     router = APIRouter(prefix="/automatic-organization")
 
     @router.get("")
-    def get_state(offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0):
-        return organizer.list(offset)
+    def get_state(
+        offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
+        module: Literal["knowledge", "journal"] = "knowledge",
+    ):
+        return organizer.list(offset, module)
 
     @router.post("/enable")
     def enable(payload: EnableOrganization):
@@ -355,8 +432,8 @@ def create_auto_organizer_router(organizer: AutoOrganizer) -> APIRouter:
         return {"ok": True}
 
     @router.post("/disable")
-    def disable():
-        organizer.disable()
+    def disable(module: Literal["knowledge", "journal"] = "knowledge"):
+        organizer.disable(module)
         return {"ok": True}
 
     @router.post("/result")

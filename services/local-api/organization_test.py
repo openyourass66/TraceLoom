@@ -30,11 +30,12 @@ def verify(command: list[str], root: Path) -> None:
             "title": "分类资料二", "kind": "journal", "event_date": "2026-12-10",
         }, expect=201)
         identifiers = [first["id"], second["id"]]
-        assert query(category="旧库主分类") == {first["id"]}
+        assert first["category"] is None and "旧库主分类" in first["tags"]
+        assert query(category="旧库主分类") == set()
         assert "自定义" in change("create_category", name=" 自定义 ")["categories"]
         change("add_category", identifiers + [first["id"]], "自定义")
         organization = change("add_category", identifiers, "生活与经历")
-        assert organization["entries"][first["id"]]["categories"] == ["旧库主分类", "生活与经历", "自定义"]
+        assert organization["entries"][first["id"]]["categories"] == ["生活与经历", "自定义"]
         assert query(q="分类资料", category="自定义") == set(identifiers)
         assert query(q="类", tag="中文", category="自定义") == {first["id"]}
         assert query(category="生活与经历", date_from="2026-12-10") == {second["id"]}
@@ -45,10 +46,8 @@ def verify(command: list[str], root: Path) -> None:
         assert query(organization="archived", category="自定义") == {second["id"]}
         assert query(organization="active", category="自定义") == {first["id"]}
         assert query(q="分类资料") == set(identifiers)
-        change("remove_category", [first["id"]], "旧库主分类")
         updated = call(port, "GET", f"/entries/{first['id']}")
-        assert updated["category"] is None and updated["version"] == first["version"] + 1
-        assert query(category="旧库主分类") == set()
+        assert updated["category"] is None and "旧库主分类" in updated["tags"]
 
         trashed = call(port, "POST", f"/entries/{first['id']}/trash", {"expected_version": updated["version"]})
         change("unarchive", identifiers, expect=409)
@@ -65,7 +64,7 @@ def verify(command: list[str], root: Path) -> None:
         state = call(port, "GET", "/organization")
         assert state["entries"][second["id"]]["archived"]
         assert state["entries"][first["id"]]["favorite"]
-    print("PASS default and custom categories, atomic bulk changes, archive/favorite search and persistent export")
+    print("PASS legacy category compatibility, bulk changes, archive/favorite search and persistent export")
 
 
 if __name__ == "__main__":

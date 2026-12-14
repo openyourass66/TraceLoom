@@ -105,10 +105,17 @@ def verify_dispatch(root: Path) -> None:
         assert len(sent) == 2 and all(item["is_private"] for item in organizer.list(0)["records"])
 
         response_category = "模型提出的新分类"
+        organizer.enable(EnableOrganization(
+            module="journal", profile_id=saved["id"], revision=saved["revision"], categories=[],
+        ))
         create(EntryCreate(kind="journal", title="合成日记", body="检查越权分类", event_date="2026-12-12"))
         organizer.run_once()
-        assert any(item["detail"] == "ORGANIZATION_INVALID_RESPONSE" for item in organizer.list(0)["records"])
         assert response_category not in organizer.list(0)["categories"]
+        assert next(
+            item for item in organizer.list(0, "journal")["records"]
+            if item["title"] == "合成日记"
+        )["detail"] == "ORGANIZATION_INVALID_RESPONSE"
+        organizer.disable("journal")
 
         revoke_before_dispatch = True
         create(EntryCreate(kind="note", title="撤销测试", body="撤销后必须留在本地"))
@@ -122,7 +129,10 @@ def verify_dispatch(root: Path) -> None:
         organizer.run_once()
         failed = next(item for item in organizer.list(0)["records"] if item["entry_id"] == retry_note["id"])
         assert failed["retryable"]
-        invalid = next(item for item in organizer.list(0)["records"] if item["detail"] == "ORGANIZATION_INVALID_RESPONSE")
+        invalid = next(
+            item for item in organizer.list(0, "journal")["records"]
+            if item["detail"] == "ORGANIZATION_INVALID_RESPONSE"
+        )
         try:
             edit(invalid, "retry")
         except HTTPException as error:
@@ -164,8 +174,14 @@ def verify_redaction(root: Path) -> None:
     try:
         with closing(workspace.connect()) as connection:
             connection.execute(
-                "INSERT INTO categories (name) VALUES (?)",
-                ("联系人 test@example.com",),
+                "INSERT INTO knowledge_folders "
+                "(id, name, parent_id, system_key, created_at, updated_at) "
+                "VALUES ('10000000-0000-4000-8000-000000000001', ?, NULL, NULL, ?, ?)",
+                (
+                    "联系人 test@example.com",
+                    "2026-12-13T00:00:00.000000Z",
+                    "2026-12-13T00:00:00.000000Z",
+                ),
             )
         organizer.enable(EnableOrganization(
             profile_id=saved["id"], revision=saved["revision"],

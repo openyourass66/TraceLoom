@@ -78,7 +78,7 @@ def verify(command, root):
 
         assert call(port, "POST", "/timeline", {}, expect=401, authorized=False)
         with closing(sqlite3.connect(database)) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone() == (19,)
+            assert connection.execute("PRAGMA user_version").fetchone() == (20,)
         assert not list((data / "backups").glob("pre-v5-*"))
 
         tied = sorted([same_a["id"], same_b["id"]])
@@ -132,18 +132,18 @@ def verify(command, root):
         assert ids(timeline({"tag": "read"})) == [created_note["id"]]
         assert ids(timeline({"tag": "时间线"})) == [event_note["id"], same_a["id"]]
         assert ids(timeline({"tag": "阅读"})) == [event_note["id"], same_b["id"]]
-        assert ids(timeline({"category": "工作"})) == [
+        assert ids(timeline({"tag": "工作"})) == [
             event_note["id"], same_a["id"], earlier["id"],
         ]
         assert ids(timeline({"category": "生活"})) == [
-            private_note["id"], created_note["id"], same_b["id"],
+            same_b["id"],
         ]
         call(port, "POST", "/organization", {
             "action": "add_category", "ids": [same_a["id"]], "category": "阅读与兴趣",
         })
         assert ids(timeline({"category": "阅读与兴趣"})) == [same_a["id"]]
         assert ids(timeline({
-            "q": "共同", "tag": "时间线", "category": "工作",
+            "q": "共同", "tag": "时间线", "category": "阅读与兴趣",
             "date_from": "2026-02-01", "date_to": "2026-02-01",
         })) == [same_a["id"]]
         assert ids(timeline({
@@ -156,7 +156,7 @@ def verify(command, root):
         assert timeline({"tag": ""})["results"] == []
         # A subsequent unfiltered request is the API-side reset baseline.
         assert ids(timeline({"limit": 50})) == expected
-        print("PASS normalized keyword, exact tag, primary/additional category and AND combinations", flush=True)
+        print("PASS normalized keyword, exact knowledge tags, legacy journal categories and AND combinations", flush=True)
 
         def entity(name, kind="person"):
             return call(port, "POST", "/relationships/entity-create", {

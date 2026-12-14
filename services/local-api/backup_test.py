@@ -161,7 +161,7 @@ def verify(command: list[str], root: Path) -> None:
             files = {name: archive.read(name) for name in archive.namelist()}
         manifest = json.loads(files["manifest.json"])
         assert manifest["format"] == "zhiji-backup" and manifest["format_version"] == 1
-        assert manifest["data_version"] == 19
+        assert manifest["data_version"] == 20
         assert set(files) == {"manifest.json", *(member["path"] for member in manifest["files"])}
         assert files[object_name] == source_bytes
         for member in manifest["files"]:
@@ -271,6 +271,20 @@ def verify_chat_privacy(command: list[str], root: Path) -> None:
             database.write_bytes(files["zhiji.sqlite3"])
             with closing(sqlite3.connect(database)) as connection, connection:
                 connection.execute("PRAGMA foreign_keys = OFF")
+                if data_version < 20:
+                    connection.execute("DROP TABLE IF EXISTS knowledge_copy_sources")
+                    connection.execute("DROP TABLE IF EXISTS knowledge_folder_entries")
+                    connection.execute("DROP TABLE IF EXISTS knowledge_folders")
+                    connection.execute("DROP TABLE IF EXISTS automatic_consent")
+                    connection.execute("""
+                        CREATE TABLE automatic_consent (
+                            id INTEGER PRIMARY KEY CHECK (id = 1),
+                            profile_id TEXT NOT NULL,
+                            fingerprint TEXT NOT NULL,
+                            since TEXT NOT NULL,
+                            categories TEXT NOT NULL
+                        )
+                    """)
                 if data_version < 19:
                     connection.execute("DROP TABLE IF EXISTS linked_materials")
                     connection.execute("DROP TABLE IF EXISTS knowledge_sources")
@@ -303,7 +317,7 @@ def verify_chat_privacy(command: list[str], root: Path) -> None:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 turn,
             )
-            assert connection.execute("PRAGMA user_version").fetchone() == (19,)
+            assert connection.execute("PRAGMA user_version").fetchone() == (20,)
         assert request("POST", "/backups/create", payload, expect=409)["detail"] == "PRIVATE_CONFIRMATION_REQUIRED"
         assert not backup.exists()
         summary = request("POST", "/backups/create", {**payload, "include_private": True})
@@ -316,7 +330,7 @@ def verify_chat_privacy(command: list[str], root: Path) -> None:
                     assert connection.execute(
                         "SELECT thread_id, seq, question, answer FROM chat_turns"
                     ).fetchall() == [("thread-a", 1, "合成问题", "合成回答")]
-        assert manifest["data_version"] == 19
+        assert manifest["data_version"] == 20
 
         restored = request("POST", "/backups/restore", {
             "path": str(backup), "parent": str(parent),
@@ -337,7 +351,7 @@ def verify_chat_privacy(command: list[str], root: Path) -> None:
         v16_path = Path(v16_restored["path"])
         with backend(command, v16_path) as v16_port:
             with closing(sqlite3.connect(v16_path / "zhiji.sqlite3")) as connection:
-                assert connection.execute("PRAGMA user_version").fetchone() == (19,)
+                assert connection.execute("PRAGMA user_version").fetchone() == (20,)
                 assert connection.execute(
                     "SELECT thread_id, seq, question, answer FROM chat_turns"
                 ).fetchall() == [("thread-a", 1, "合成问题", "合成回答")]
@@ -357,7 +371,7 @@ def verify_chat_privacy(command: list[str], root: Path) -> None:
         })
         with backend(command, Path(legacy_restored["path"])) as legacy_port:
             with closing(sqlite3.connect(Path(legacy_restored["path"]) / "zhiji.sqlite3")) as connection:
-                assert connection.execute("PRAGMA user_version").fetchone() == (19,)
+                assert connection.execute("PRAGMA user_version").fetchone() == (20,)
                 assert connection.execute("SELECT COUNT(*) FROM chat_turns").fetchone() == (0,)
             assert call(legacy_port, "GET", "/entries")[0]["title"] == "公开笔记"
 
@@ -376,7 +390,7 @@ def verify_chat_privacy(command: list[str], root: Path) -> None:
         v17_restored = request("POST", "/backups/restore", {"path": str(v17), "parent": str(parent)})
         with backend(command, Path(v17_restored["path"])):
             with closing(sqlite3.connect(Path(v17_restored["path"]) / "zhiji.sqlite3")) as connection:
-                assert connection.execute("PRAGMA user_version").fetchone() == (19,)
+                assert connection.execute("PRAGMA user_version").fetchone() == (20,)
                 assert connection.execute("SELECT COUNT(*) FROM chat_note_source_snapshots").fetchone() == (0,)
 
         broken_v18 = root / "incomplete-v18.zip"
@@ -400,7 +414,7 @@ def verify_chat_privacy(command: list[str], root: Path) -> None:
             assert call(restored_port, "POST", "/backups/create", {"path": str(root / "再次备份.zip")}, expect=409)[
                 "detail"
             ] == "PRIVATE_CONFIRMATION_REQUIRED"
-    print("PASS synthetic chat turns force private backups and survive v15-v19 restore validation", flush=True)
+    print("PASS synthetic chat turns force private backups and survive v15-v20 restore validation", flush=True)
 
 
 def verify_migration_rollback(command: list[str], root: Path) -> None:

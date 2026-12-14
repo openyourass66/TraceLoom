@@ -70,6 +70,7 @@ export interface AutomaticResult {
 }
 
 export interface AutomaticOrganization {
+  module: 'knowledge' | 'journal'
   state: 'disabled' | 'active' | 'budget' | 'profile'
   profile_id: string | null
   categories: string[]
@@ -78,18 +79,25 @@ export interface AutomaticOrganization {
   next_offset: number | null
 }
 
-export function getAutomaticOrganization(offset = 0): Promise<AutomaticOrganization> {
-  return invoke('workspace_auto_organization', { action: 'list', data: { offset } })
+export function getAutomaticOrganization(
+  offset = 0,
+  module: 'knowledge' | 'journal' = 'knowledge',
+): Promise<AutomaticOrganization> {
+  return invoke('workspace_auto_organization', { action: 'list', data: { offset, module } })
 }
 
-export function enableAutomaticOrganization(profile: ModelProfile, categories: string[]): Promise<void> {
+export function enableAutomaticOrganization(
+  profile: ModelProfile,
+  categories: string[],
+  module: 'knowledge' | 'journal' = 'knowledge',
+): Promise<void> {
   return invoke('workspace_auto_organization', { action: 'enable', data: {
-    profile_id: profile.id, revision: profile.revision, categories,
+    module, profile_id: profile.id, revision: profile.revision, categories,
   } })
 }
 
-export function disableAutomaticOrganization(): Promise<void> {
-  return invoke('workspace_auto_organization', { action: 'disable' })
+export function disableAutomaticOrganization(module: 'knowledge' | 'journal' = 'knowledge'): Promise<void> {
+  return invoke('workspace_auto_organization', { action: 'disable', data: { module } })
 }
 
 export type FolderWatchStatus = { enabled: false } | {
@@ -295,6 +303,44 @@ export interface KnowledgeSource {
   last_error: string | null
 }
 
+export interface KnowledgeFolder {
+  id: string
+  name: string
+  parent_id: string | null
+  system_key: 'inbox' | null
+  direct_count: number
+  total_count: number
+  depth: number
+  created_at: string
+  updated_at: string
+}
+
+export interface KnowledgeOrganization {
+  folders: KnowledgeFolder[]
+  assignments: Record<string, string>
+  inbox_id: string
+}
+
+export interface KnowledgeCopyDetails {
+  source_entry_id: string
+  source_title: string
+  source_event_date: string | null
+  source_version: number
+  current_version: number
+  status: 'current' | 'changed' | 'unavailable'
+  created_at: string
+  updated_at: string
+}
+
+export interface KnowledgeCopyLink {
+  entry_id: string
+  title: string
+  version: number
+  source_version: number
+  status: 'current' | 'unavailable'
+  updated_at: string
+}
+
 export function materialContentUrl(id: string): string {
   return `http://material.localhost/content/${encodeURIComponent(id)}`
 }
@@ -326,6 +372,61 @@ export function importLinkedMaterial(id: string): Promise<MaterialDetails> {
   return invoke('workspace_knowledge_source', { action: 'import_material', source_id: id })
 }
 
+export function getKnowledgeOrganization(): Promise<KnowledgeOrganization> {
+  return invoke('workspace_knowledge_source', { action: 'folders' })
+}
+
+export function createKnowledgeFolder(name: string, parentId: string | null = null): Promise<KnowledgeOrganization> {
+  return invoke('workspace_knowledge_source', {
+    action: 'create_folder',
+    data: { name, parent_id: parentId },
+  })
+}
+
+export function updateKnowledgeFolder(
+  id: string,
+  data: { name?: string; parent_id?: string | null },
+): Promise<KnowledgeOrganization> {
+  return invoke('workspace_knowledge_source', {
+    action: 'update_folder',
+    source_id: id,
+    data,
+  })
+}
+
+export function deleteKnowledgeFolder(id: string): Promise<KnowledgeOrganization> {
+  return invoke('workspace_knowledge_source', { action: 'delete_folder', source_id: id })
+}
+
+export function assignKnowledgeFolder(id: string, entryIds: string[]): Promise<KnowledgeOrganization> {
+  return invoke('workspace_knowledge_source', {
+    action: 'assign_folder',
+    source_id: id,
+    data: { ids: entryIds },
+  })
+}
+
+export function copyJournalToKnowledge(data: {
+  journal_id: string
+  folder_id: string | null
+  title: string
+  include_summary: boolean
+}): Promise<Entry> {
+  return invoke('workspace_knowledge_source', { action: 'copy_journal', data })
+}
+
+export function refreshKnowledgeCopy(
+  id: string,
+  expectedVersion: number,
+  includeSummary = false,
+): Promise<Entry> {
+  return invoke('workspace_knowledge_source', {
+    action: 'refresh_copy',
+    source_id: id,
+    data: { expected_version: expectedVersion, include_summary: includeSummary },
+  })
+}
+
 export type EntrySourceStatus = 'current' | 'changed' | 'unavailable' | 'forgotten' | 'legacy'
 
 export interface EntrySourceReference {
@@ -348,6 +449,8 @@ export interface Entry extends EntrySummary {
   privacy_floor?: PrivacyFloor | null
   /** Immutable answer/chat source snapshots with a derived trace status. */
   source_references?: EntrySourceReference[]
+  knowledge_copy?: KnowledgeCopyDetails
+  knowledge_copies?: KnowledgeCopyLink[]
   memory?: MemoryDetails
 }
 
@@ -429,7 +532,9 @@ export function getOrganization(): Promise<Organization> {
 }
 
 export function changeOrganization(action: OrganizationAction, ids: string[], category?: string): Promise<Organization> {
-  return invoke('workspace_organization', { data: { action, ids, category } })
+  return invoke('workspace_organization', { data: {
+    action, ids, category, scope: 'knowledge',
+  } })
 }
 
 export type RecallReason = 'direct' | 'relation' | 'entity' | 'source' | 'semantic'

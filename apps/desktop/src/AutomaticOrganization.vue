@@ -7,6 +7,7 @@ import {
   type AutomaticOrganization, type AutomaticResult, type ModelProfile,
 } from './workspace'
 
+const props = defineProps<{ module: 'knowledge' | 'journal' }>()
 const emit = defineEmits<{ close: []; openSource: [source: { entry_id: string; version: number }] }>()
 const showPage = useWorkspacePage('auto')
 const dialog = ref<HTMLDialogElement | null>(null)
@@ -50,14 +51,14 @@ async function perform(action: () => Promise<void>): Promise<void> {
 }
 
 async function refresh(): Promise<void> {
-  state.value = await getAutomaticOrganization(pageOffset.value)
+  state.value = await getAutomaticOrganization(pageOffset.value, props.module)
 }
 
 function authorize(): void {
   const profile = selected.value
   if (!profile || !confirmScope.value) return
   void perform(async () => {
-    await enableAutomaticOrganization(profile, categoryScope.value)
+    await enableAutomaticOrganization(profile, categoryScope.value, props.module)
     confirmScope.value = false
     await refresh()
   })
@@ -65,7 +66,7 @@ function authorize(): void {
 
 function revoke(): void {
   void perform(async () => {
-    await disableAutomaticOrganization()
+    await disableAutomaticOrganization(props.module)
     confirmScope.value = false
     await refresh()
   })
@@ -131,7 +132,7 @@ onBeforeUnmount(() => clearInterval(timer))
     <dialog ref="dialog" class="confirmation-dialog auto-dialog" aria-labelledby="automatic-title"
       @cancel="busy && $event.preventDefault()" @close="emit('close')">
       <header class="dialog__header">
-        <h2 id="automatic-title">自动整理</h2>
+        <h2 id="automatic-title">{{ module === 'journal' ? '日记自动处理' : '知识库自动整理' }}</h2>
         <button type="button" class="button" :disabled="busy" @click="dialog?.close()">关闭</button>
       </header>
       <div class="dialog__body auto-body">
@@ -151,8 +152,8 @@ onBeforeUnmount(() => clearInterval(timer))
               </label>
               <p v-if="!profiles.length">请先在「文件 → 模型设置」添加模型和单价。</p>
               <p v-if="selected">接收地址 {{ selected.endpoint }}</p>
-              <fieldset v-if="selected" class="auto-categories" :disabled="busy">
-                <legend>可发送并推荐的分类（可选）</legend>
+              <fieldset v-if="selected && module === 'knowledge'" class="auto-categories" :disabled="busy">
+                <legend>可发送并推荐的资料文件夹（可选）</legend>
                 <label v-for="name in state.categories" :key="name">
                   <input v-model="categoryScope" type="checkbox" :value="name" :disabled="categoryScope.length >= 30 && !categoryScope.includes(name)"
                     @change="confirmScope = false" />{{ name }}
@@ -160,7 +161,9 @@ onBeforeUnmount(() => clearInterval(timer))
               </fieldset>
               <label v-if="selected">
                 <input v-model="confirmScope" type="checkbox" :disabled="busy" />
-                允许自动发送此后新增或改版的普通笔记和日记的标题、前 4,000 个正文字符及上面勾选的分类。
+                {{ module === 'journal'
+                  ? '允许自动发送此后新增或改版的普通日记标题和前 4,000 个正文字符，用于摘要、标签、记忆和关系候选。'
+                  : '允许自动发送此后新增或改版的普通知识资料的标题、前 4,000 个正文字符及上面勾选的文件夹。' }}
               </label>
               <div class="auto-actions">
                 <button type="button" class="button button--primary" :disabled="busy || !selected || !confirmScope" @click="authorize">启用自动整理</button>
@@ -169,8 +172,8 @@ onBeforeUnmount(() => clearInterval(timer))
             </template>
             <template v-else>
               <p v-if="selected">{{ selected.name }} · {{ selected.endpoint }}</p>
-              <p v-if="state.allowed_categories.length">授权分类 · {{ state.allowed_categories.join('、') }}</p>
-              <button type="button" class="button" :disabled="busy" @click="revoke">撤回自动整理授权</button>
+              <p v-if="state.allowed_categories.length">授权文件夹 · {{ state.allowed_categories.join('、') }}</p>
+              <button type="button" class="button" :disabled="busy" @click="revoke">撤回本模块授权</button>
             </template>
           </section>
           <section class="auto-results" aria-labelledby="auto-results-title">
@@ -186,7 +189,7 @@ onBeforeUnmount(() => clearInterval(timer))
                 <label>摘要<textarea v-model="form.summary" maxlength="1500" rows="4" required /></label>
                 <label>关键词<input v-model="form.keywords" maxlength="800" /></label>
                 <label>标签<input v-model="form.tags" maxlength="800" /></label>
-                <label>推荐分类<select v-model="form.category">
+                <label v-if="module === 'knowledge'">建议文件夹<select v-model="form.category">
                   <option value="">无</option><option v-for="name in state.categories" :key="name">{{ name }}</option>
                 </select></label>
                 <div class="auto-actions">
@@ -198,7 +201,7 @@ onBeforeUnmount(() => clearInterval(timer))
                 <p>{{ record.result.summary }}</p>
                 <p v-if="record.result.keywords.length">关键词 · {{ record.result.keywords.join('、') }}</p>
                 <p v-if="record.result.tags.length">标签 · {{ record.result.tags.join('、') }}</p>
-                <p v-if="record.result.category">建议分类 · {{ record.result.category }}</p>
+                <p v-if="record.result.category">建议文件夹 · {{ record.result.category }}</p>
                 <div class="auto-actions">
                   <button v-if="!record.source_deleted" type="button" class="button" @click="emit('openSource', { entry_id: record.entry_id, version: record.source_version })">打开原文</button>
                   <button type="button" class="button" :disabled="busy" @click="change(record, record.locked ? 'unlock' : 'lock')">{{ record.locked ? '解锁' : '锁定' }}</button>

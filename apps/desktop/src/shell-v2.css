@@ -942,6 +942,52 @@ kbd {
 .collection-block > button[aria-pressed="true"] { background: var(--active); color: var(--accent); font-weight: 650; }
 .collection-block > button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .collection-block > button small { color: var(--faint); font-size: 9px; font-variant-numeric: tabular-nums; }
+.collection-new-folder {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 5px;
+  margin: 2px 6px 6px;
+}
+.collection-new-folder input {
+  min-width: 0;
+  padding: 5px 7px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--paper);
+  font-size: 11px;
+}
+.collection-new-folder button { white-space: nowrap; }
+.collection-folder-settings {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+  margin: 2px 6px 7px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--paper) 72%, transparent);
+}
+.collection-folder-settings label { display: grid; gap: 3px; min-width: 0; }
+.collection-folder-settings label > span { color: var(--faint); font-size: 9px; }
+.collection-folder-settings input,
+.collection-folder-settings select {
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: 10px;
+}
+.collection-folder-delete { grid-column: 1 / -1; color: var(--danger) !important; }
+.entry-list-group { display: grid; gap: 5px; }
+.entry-list-group + .entry-list-group { margin-top: 10px; }
+.entry-list-group__title {
+  margin: 4px 12px 0;
+  color: var(--faint);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: .1em;
+}
 .collection-empty { margin: 4px 8px; color: var(--faint); font-size: 10px; }
 .collection-tags > div { display: flex; flex-wrap: wrap; gap: 5px; padding: 0 5px; }
 .collection-tags button { padding: 3px 7px; border: 1px solid var(--line); border-radius: 99px; background: var(--paper); color: var(--muted); font-size: 9px; }
@@ -1045,6 +1091,30 @@ kbd {
 .entry-organization-suggestion__meta span { padding: 3px 7px; border-radius: 99px; background: var(--paper); color: var(--muted); font-size: 9px; }
 .entry-organization-suggestion > button { justify-self: start; padding: 3px 0; border: 0; background: transparent; color: var(--accent); font-size: 10px; }
 .entry-organization-suggestion__warning { color: var(--warning) !important; }
+.knowledge-copy-source {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--paper) 84%, var(--active));
+}
+.knowledge-copy-source h2 { margin: 2px 0 4px; font: 600 14px/1.45 var(--serif); }
+.knowledge-copy-source p { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.7; }
+.knowledge-copy-source__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+.knowledge-copy-source__status {
+  margin-right: auto;
+  color: var(--muted);
+  font-size: 10px;
+}
+.knowledge-copy-source__status.is-changed { color: var(--warning); }
+.knowledge-copy-source__status.is-unavailable { color: var(--danger); }
+.property-note { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.6; }
 
 .workspace-home { overflow: auto; background: transparent; }
 .home-canvas {

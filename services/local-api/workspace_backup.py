@@ -98,6 +98,9 @@ BUSINESS_TABLES = frozenset(
         "chat_note_source_snapshots",
         "knowledge_sources",
         "linked_materials",
+        "knowledge_folders",
+        "knowledge_folder_entries",
+        "knowledge_copy_sources",
     }
 )
 
@@ -730,6 +733,18 @@ def _reference_schema(data_version: int) -> set[tuple[str, str, str, str | None]
     try:
         with tempfile.TemporaryDirectory(prefix=".zhiji-schema-") as temporary:
             reference = open_workspace(Path(temporary))
+            if data_version < 20:
+                with write_transaction(reference) as connection:
+                    connection.execute("DROP TABLE automatic_consent")
+                    connection.execute("""
+                        CREATE TABLE automatic_consent (
+                            id INTEGER PRIMARY KEY CHECK (id = 1),
+                            profile_id TEXT NOT NULL,
+                            fingerprint TEXT NOT NULL,
+                            since TEXT NOT NULL,
+                            categories TEXT NOT NULL
+                        )
+                    """)
             if data_version < 12:
                 # Compare old backups against the original v4 tables and triggers.
                 from relationships import create_relationship_schema
@@ -753,6 +768,15 @@ def _validate_restored_database(
     data_version: int,
 ) -> tuple[int, int]:
     reference_schema = _reference_schema(data_version)
+    if data_version < 20:
+        reference_schema = {
+            row for row in reference_schema
+            if row[2] not in {
+                "knowledge_folders",
+                "knowledge_folder_entries",
+                "knowledge_copy_sources",
+            }
+        }
     if data_version < 19:
         reference_schema = {
             row for row in reference_schema
