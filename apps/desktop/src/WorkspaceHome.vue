@@ -153,8 +153,10 @@ onBeforeUnmount(() => {
     <div class="home-canvas">
       <section class="home-hero" aria-labelledby="home-title">
         <div class="home-hero__copy">
-          <p class="home-hero__date">{{ dateLabel }}</p>
-          <p class="kicker">Today</p>
+          <p class="home-hero__stamp">
+            <span class="home-hero__date">{{ dateLabel }}</span>
+            <span class="kicker">Today</span>
+          </p>
           <h1 id="home-title">{{ greeting }}，把今天留在这里。</h1>
           <p>写下此刻，收好读过的资料。知迹会在需要的时候，把相关的日子和线索重新带到你面前。</p>
           <div class="home-actions">

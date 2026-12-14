@@ -260,8 +260,9 @@ const currentFolderPath = computed(() => {
   const folderId = knowledgeOrganization.value.assignments[id]
   return folderId ? folderPaths.value.get(folderId) ?? '' : ''
 })
-// 首页“继续上次记录”取最近编辑的活动条目；“写日记”在有当日草稿时改为继续写。
-const resumeEntry = computed(() => recentEntries.value[0] ?? null)
+// 首页“继续上次记录”取最近编辑的活动日记或资料；“写日记”在有当日草稿时改为继续写。
+const resumeEntry = computed(() =>
+  recentEntries.value.find(entry => entry.kind === 'journal' || entry.kind === 'note') ?? null)
 const journalDraftToday = computed(() => {
   const current = draft.value
   if (!current || current.kind !== 'journal') return false
@@ -3999,7 +4000,7 @@ onBeforeUnmount(() => {
                   aria-label="标题"
                   @keydown.enter="focusBodyFromTitle"
                 />
-                <p v-if="saveStateText && isDirty" class="document-save-state document-save-state--changed" role="status">
+                <p v-if="saveStateText" class="document-save-state" :class="{ 'document-save-state--changed': isDirty }" role="status">
                   {{ saveStateText }}
                 </p>
                 <div class="document-toolbar" aria-label="条目命令">
