@@ -2,9 +2,8 @@
 import { useWorkspacePage } from './workspacePage'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import OnlineSources from './OnlineSources.vue'
-import ModelPicker from './ModelPicker.vue'
-import RedactionToggle from './RedactionToggle.vue'
 import NavIcon from './NavIcon.vue'
+import { readAssistantPreferences } from './assistantPreferences'
 import {
   chatCancel,
   chatDelete,
@@ -21,9 +20,11 @@ import {
   type ChatTurn,
 } from './chat'
 import {
+  getModelSettings,
   queueMemory,
   workspaceErrorText,
   type MemorySource,
+  type ModelSettings,
   type QuestionSource,
 } from './workspace'
 
@@ -62,7 +63,10 @@ interface SavedNote {
 
 const showPage = useWorkspacePage('assistant')
 const dialog = ref<HTMLDialogElement | null>(null)
+const sourceDialog = ref<HTMLDialogElement | null>(null)
+const confirmSection = ref<HTMLElement | null>(null)
 const questionInput = ref<HTMLTextAreaElement | null>(null)
+const preferences = readAssistantPreferences()
 
 const scope = ref<AssistantScope>(
   props.initialScope ?? (props.currentContentTitle ? 'current' : 'knowledge'),
@@ -85,10 +89,11 @@ function resetOnline() {
   webIds.value = []
   webSession.value++
 }
-const includeHistory = ref(true)
-const stream = ref(false)
+const includeHistory = ref(preferences.includeHistory)
+const stream = ref(preferences.stream)
+const redact = ref(preferences.redact)
 const profileId = ref('')
-const redact = ref(true)
+const modelSettings = ref<ModelSettings | null>(null)
 const preview = ref<ChatPreview | null>(null)
 const previewCreatedAt = ref<number | null>(null)
 const now = ref(Date.now())
@@ -175,6 +180,24 @@ const canSend = computed(() => {
   if (mode.value === 'library' && selectedCount.value === 0) return false
   return !busy.value
 })
+const fallbackProfile = computed(() => {
+  const settings = modelSettings.value
+  const id = settings?.fallbacks?.question
+  if (!settings || !id || id === (profileId.value || settings.assignments.question)) return null
+  return settings.profiles.find(profile => profile.id === id) ?? null
+})
+const sendBlocker = computed(() => {
+  const current = preview.value
+  if (!current) return ''
+  if (previewExpired.value) return '发送预览已过期，请返回修改后重新发送。'
+  if (!current.usage) return '无法读取云端预算，暂不能发送。请稍后重试。'
+  if (!current.configured) return '未检测到可用模型配置，无法发送。请检查模型设置或 CC Switch。'
+  if (mode.value === 'library' && !previewSources.value.length) return '没有找到可供引用的普通来源，请返回修改后重试。'
+  if (!current.preview_id) return '尚未形成可发送的预览，请返回修改后重试。'
+  if (budgetShort.value) return '可用额度不足，请在设置 → 模型与预算中核对限额。'
+  if (mode.value === 'library' && selectedCount.value === 0) return '请至少勾选一条原文片段。'
+  return ''
+})
 const pendingDelete = computed(() =>
   modeThreads.value.find((thread) => thread.id === deleteTargetId.value) ?? null,
 )
@@ -213,15 +236,6 @@ function recordedDay(source: QuestionSource): string {
   const date = new Date(source.recorded_at)
   if (Number.isNaN(date.getTime())) return source.recorded_at
   return new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short' }).format(date)
-}
-
-function endpointHost(endpoint?: string | null): string {
-  if (!endpoint) return ''
-  try {
-    return new URL(endpoint).host
-  } catch {
-    return endpoint
-  }
 }
 
 function describeChatError(
@@ -356,7 +370,6 @@ function resetConversation(): void {
   threadError.value = ''
   question.value = ''
   keywords.value = ''
-  includeHistory.value = true
   previewLoading.value = false
   previewError.value = ''
   questionError.value = ''
@@ -413,7 +426,6 @@ async function loadThread(id: string): Promise<void> {
 function changeMode(next: ChatMode): void {
   if (busy.value || next === mode.value) return
   mode.value = next
-  if (next === 'library') stream.value = false
   resetConversation()
   void loadThreads()
 }
@@ -494,22 +506,6 @@ async function confirmDelete(): Promise<void> {
   }
 }
 
-function clearComposer(): void {
-  if (generating.value) return
-  resetOnline()
-  previewRequest += 1
-  previewLoading.value = false
-  stopProgress()
-  discardPreview()
-  question.value = ''
-  keywords.value = ''
-  previewError.value = ''
-  questionError.value = ''
-  generateError.value = ''
-  progressText.value = ''
-  void nextTick(() => questionInput.value?.focus())
-}
-
 async function requestPreview(): Promise<void> {
   if (busy.value || blocked.value) return
   const text = question.value.trim()
@@ -561,6 +557,7 @@ async function requestPreview(): Promise<void> {
     selectedIds.value = next.sources
       .filter((source) => !source.private)
       .map((source) => source.id)
+    void nextTick(() => confirmSection.value?.focus())
   } catch (error) {
     if (ticket === previewRequest) {
       previewError.value = describeChatError(error, 'preview')
@@ -575,6 +572,30 @@ async function requestPreview(): Promise<void> {
   } finally {
     if (ticket === previewRequest) previewLoading.value = false
   }
+}
+
+function openSources(): void {
+  if (busy.value || sourceDialog.value?.open) return
+  sourceDialog.value?.showModal()
+}
+
+function closeSources(): void {
+  sourceDialog.value?.close()
+}
+
+function cancelPreview(): void {
+  if (generating.value) return
+  discardPreview()
+  previewError.value = ''
+  generateError.value = ''
+  void nextTick(() => questionInput.value?.focus())
+}
+
+function useFallbackModel(): void {
+  const fallback = fallbackProfile.value
+  if (!fallback || busy.value) return
+  profileId.value = fallback.id
+  void requestPreview()
 }
 
 async function sendTurn(): Promise<void> {
@@ -853,7 +874,7 @@ watch(() => props.initialQuestion, (value) => {
   usePrompt(value)
 })
 
-watch([question, keywords, webIds, includeHistory, profileId, redact, stream], () => {
+watch([question, keywords, webIds], () => {
   questionError.value = ''
   if (generating.value) return
   if (
@@ -877,6 +898,9 @@ onMounted(() => {
   else showPage(dialog.value)
   void nextTick(() => questionInput.value?.focus())
   void loadThreads()
+  void getModelSettings()
+    .then((settings) => { modelSettings.value = settings })
+    .catch(() => undefined)
   ticker = setInterval(() => {
     if (previewCreatedAt.value !== null) now.value = Date.now()
   }, 1_000)
@@ -923,16 +947,16 @@ onBeforeUnmount(() => {
 
       <div v-if="presentation === 'dock'" class="assistant-dock-scope" aria-label="提问范围">
         <span>正在问：</span>
-        <button type="button" :aria-pressed="scope === 'current'" :disabled="busy || !currentContentTitle" @click="changeScope('current')">
+        <button type="button" :aria-pressed="scope === 'current'" :disabled="busy || Boolean(preview) || !currentContentTitle" @click="changeScope('current')">
           当前内容
         </button>
-        <button type="button" :aria-pressed="scope === 'journal'" :disabled="busy" @click="changeScope('journal')">
+        <button type="button" :aria-pressed="scope === 'journal'" :disabled="busy || Boolean(preview)" @click="changeScope('journal')">
           全部日记
         </button>
-        <button type="button" :aria-pressed="scope === 'knowledge'" :disabled="busy" @click="changeScope('knowledge')">
+        <button type="button" :aria-pressed="scope === 'knowledge'" :disabled="busy || Boolean(preview)" @click="changeScope('knowledge')">
           知识库
         </button>
-        <button type="button" :aria-pressed="scope === 'plain'" :disabled="busy" @click="changeScope('plain')">
+        <button type="button" :aria-pressed="scope === 'plain'" :disabled="busy || Boolean(preview)" @click="changeScope('plain')">
           仅对话
         </button>
         <strong v-if="scope === 'current' && currentContentTitle">{{ currentContentTitle }}</strong>
@@ -1048,6 +1072,110 @@ onBeforeUnmount(() => {
           </div>
 
           <template v-else>
+            <template v-if="preview">
+              <section
+                ref="confirmSection"
+                class="conversations-confirm"
+                tabindex="-1"
+                aria-labelledby="conversations-confirm-title"
+              >
+                <header class="conversations-confirm__header">
+                  <div>
+                    <h3 id="conversations-confirm-title">确认发送</h3>
+                    <p class="conversations-hint" :class="{ 'conversations-confirm__meta--off': !redact }">
+                      {{ redact ? '已脱敏' : '未脱敏' }} ·
+                      {{ mode === 'plain' ? '仅对话' : '资料库' }} ·
+                      {{ preview.context.length ? `附带 ${preview.context.length} 轮历史` : '不附带历史' }}
+                    </p>
+                  </div>
+                  <button type="button" class="button" :disabled="generating" @click="cancelPreview">
+                    返回修改
+                  </button>
+                </header>
+
+                <div class="conversations-confirm__body">
+                  <dl class="conversations-facts conversations-facts--compact">
+                    <div><dt>服务</dt><dd>{{ preview.provider || '未配置' }}</dd></div>
+                    <div><dt>模型</dt><dd>{{ preview.model || '未提供' }}</dd></div>
+                    <div><dt>收费预留上限</dt><dd>{{ formatUsd(preview.estimated_points) }}</dd></div>
+                    <div><dt>可用预算</dt><dd>{{ preview.usage ? formatUsd(preview.usage.available) : '未读取' }}</dd></div>
+                  </dl>
+                  <p v-if="preview.endpoint" class="conversations-hint">发送地址：{{ preview.endpoint }}</p>
+
+                  <details class="conversations-outgoing">
+                    <summary>查看将发送的问题与历史</summary>
+                    <div class="conversations-send-block">
+                      <p class="conversations-label">将发送的问题</p>
+                      <p class="conversations-question">{{ preview.question }}</p>
+                    </div>
+                    <div class="conversations-send-block">
+                      <p class="conversations-label">将附带的历史</p>
+                      <ul v-if="preview.context.length" class="conversations-context">
+                        <li v-for="(item, index) in preview.context" :key="index">
+                          <p><strong>问：</strong>{{ item.question }}</p>
+                          <p><strong>答：</strong>{{ item.answer }}</p>
+                        </li>
+                      </ul>
+                      <p v-else class="conversations-hint">本次不附带历史。</p>
+                    </div>
+                  </details>
+
+                  <div v-if="mode === 'library'" class="conversations-send-block">
+                    <p class="conversations-label">候选普通来源（默认全部选中）</p>
+                    <ul v-if="previewSources.length" class="conversations-source-list">
+                      <li v-for="source in previewSources" :key="source.id">
+                        <label class="conversations-source">
+                          <input
+                            v-model="selectedIds"
+                            type="checkbox"
+                            :value="source.id"
+                            :disabled="busy"
+                          />
+                          <span class="conversations-source__body">
+                            <span class="conversations-source__title">
+                              {{ source.title || '未命名条目' }}
+                              <span class="conversations-source__meta">v{{ source.version }} · 记录于 {{ recordedDay(source) }}</span>
+                            </span>
+                            <span class="conversations-source__excerpt">{{ source.excerpt || '（空片段）' }}</span>
+                            <span class="conversations-source__range">第 {{ source.start + 1 }}–{{ source.end }} 个字符</span>
+                          </span>
+                        </label>
+                      </li>
+                    </ul>
+                    <p v-else class="conversations-warning">没有找到可供引用的普通来源。</p>
+                  </div>
+                  <p v-else class="conversations-hint">
+                    普通对话不读取资料库，也不会发送任何原文片段。
+                  </p>
+
+                  <p v-if="sendBlocker" class="conversations-warning" role="alert">{{ sendBlocker }}</p>
+                </div>
+
+                <footer class="conversations-confirm__footer">
+                  <p class="conversations-hint">
+                    确认后才会把上面的问题、所选历史和勾选来源发送给所示服务商。
+                  </p>
+                  <button
+                    type="button"
+                    class="button button--primary"
+                    :disabled="!canSend"
+                    :aria-busy="generating"
+                    @click="sendTurn"
+                  >
+                    {{ generating ? '正在生成…' : '确认并发送' }}
+                  </button>
+                </footer>
+              </section>
+
+              <div v-if="generating" class="conversations-progress" role="status">
+                <p>{{ progressText || '正在生成…' }}</p>
+                <p v-if="mode === 'plain' && stream" class="conversations-hint">
+                  正在每 200 毫秒读取本机生成进度。
+                </p>
+              </div>
+            </template>
+
+            <template v-else>
             <header v-if="currentThread" class="conversations-current">
               <h3>{{ activeThreadSummary?.title || '当前对话' }}</h3>
               <p class="conversations-hint">
@@ -1210,58 +1338,20 @@ onBeforeUnmount(() => {
                     ></textarea>
                   </label>
                   <p id="conversations-question-hint" class="conversations-hint" :class="{ 'visually-hidden': !showQuestionGuide }">
-                    {{ questionLength }}/{{ QUESTION_LIMIT }} · 发送前会核对来源和外发内容。
+                    {{ questionLength }}/{{ QUESTION_LIMIT }} · 发送前会确认来源、模型与费用。
                   </p>
                   <p v-if="questionError" id="conversations-question-error" class="conversations-error-text" role="alert">
                     {{ questionError }}
                   </p>
 
-                  <details class="conversations-advanced">
-                    <summary>
-                      <NavIcon name="sliders" />
-                      <span>发送设置</span>
-                      <small>{{ redact ? '已脱敏' : '未脱敏' }} · {{ mode === 'plain' ? '仅对话' : '资料库' }}</small>
-                    </summary>
-                    <div class="conversations-advanced__body">
-                      <OnlineSources :key="webSession" v-model="webIds" :disabled="busy" />
-                      <label v-if="mode === 'library'" class="conversations-field" for="conversations-keywords">
-                        <span>关键词（可选）</span>
-                        <input
-                          id="conversations-keywords"
-                          v-model="keywords"
-                          type="text"
-                          maxlength="128"
-                          autocomplete="off"
-                          placeholder="用空格分隔，仅用于本机检索普通来源"
-                          :disabled="busy"
-                        />
-                      </label>
-                      <p v-if="mode === 'library' && keywordLength" class="conversations-hint">
-                        {{ keywordLength }}/{{ KEYWORD_LIMIT }} · 仅影响本机候选来源
-                      </p>
-
-                      <div class="conversations-options">
-                        <label v-if="turns.length">
-                          <input v-model="includeHistory" type="checkbox" :disabled="busy" />
-                          附带最近历史
-                        </label>
-                        <label v-if="mode === 'plain'">
-                          <input v-model="stream" type="checkbox" :disabled="busy" />
-                          流式显示生成进度
-                        </label>
-                      </div>
-
-                      <ModelPicker v-model="profileId" task="question" :disabled="busy" />
-                      <RedactionToggle v-model="redact" :disabled="busy" />
-                    </div>
-                  </details>
-
                   <div class="conversations-actions">
                     <button type="submit" class="button button--primary" :disabled="busy">
-                      {{ previewLoading ? '正在生成预览…' : '生成发送预览' }}
+                      {{ previewLoading ? '正在准备确认…' : '发送' }}
                     </button>
-                    <button type="button" class="button" :disabled="busy" @click="clearComposer">
-                      清空问题
+                    <button type="button" class="button" :disabled="busy" @click="openSources">
+                      <NavIcon name="search" />
+                      添加来源
+                      <span v-if="webIds.length" class="conversations-source-count">联网 {{ webIds.length }}</span>
                     </button>
                   </div>
                 </form>
@@ -1271,112 +1361,58 @@ onBeforeUnmount(() => {
                   <button type="button" class="button" :disabled="busy" @click="requestPreview">重试预览</button>
                 </div>
 
-                <section v-if="preview" class="conversations-preview" aria-labelledby="conversations-preview-title" aria-live="polite">
-                  <h3 id="conversations-preview-title">发送预览</h3>
-                  <dl class="conversations-facts">
-                    <div><dt>服务</dt><dd>{{ preview.provider || '未配置' }}</dd></div>
-                    <div><dt>模型</dt><dd>{{ preview.model || '未提供' }}</dd></div>
-                    <div><dt>目标域名</dt><dd>{{ endpointHost(preview.endpoint) || '未提供' }}</dd></div>
-                    <div><dt>收费预留上限</dt><dd>{{ formatUsd(preview.estimated_points) }}</dd></div>
-                    <div><dt>可用预算</dt><dd>{{ preview.usage ? formatUsd(preview.usage.available) : '未读取' }}</dd></div>
-                    <div><dt>配置</dt><dd>{{ preview.configured ? '已检测到可用配置' : '未检测到可用配置' }}</dd></div>
-                  </dl>
-                  <p v-if="preview.endpoint" class="conversations-hint">发送地址：{{ preview.endpoint }}</p>
-
-                  <div class="conversations-send-block">
-                    <p class="conversations-label">将发送的问题</p>
-                    <p class="conversations-question">{{ preview.question }}</p>
-                  </div>
-
-                  <div class="conversations-send-block">
-                    <p class="conversations-label">将附带的历史</p>
-                    <ul v-if="preview.context.length" class="conversations-context">
-                      <li v-for="(item, index) in preview.context" :key="index">
-                        <p><strong>问：</strong>{{ item.question }}</p>
-                        <p><strong>答：</strong>{{ item.answer }}</p>
-                      </li>
-                    </ul>
-                    <p v-else class="conversations-hint">本次不附带历史。</p>
-                  </div>
-
-                  <div v-if="mode === 'library'" class="conversations-send-block">
-                    <p class="conversations-label">候选普通来源（默认全部选中）</p>
-                    <ul v-if="previewSources.length" class="conversations-source-list">
-                      <li v-for="source in previewSources" :key="source.id">
-                        <label class="conversations-source">
-                          <input
-                            v-model="selectedIds"
-                            type="checkbox"
-                            :value="source.id"
-                            :disabled="busy"
-                          />
-                          <span class="conversations-source__body">
-                            <span class="conversations-source__title">
-                              {{ source.title || '未命名条目' }}
-                              <span class="conversations-source__meta">v{{ source.version }} · 记录于 {{ recordedDay(source) }}</span>
-                            </span>
-                            <span class="conversations-source__excerpt">{{ source.excerpt || '（空片段）' }}</span>
-                            <span class="conversations-source__range">第 {{ source.start + 1 }}–{{ source.end }} 个字符</span>
-                          </span>
-                        </label>
-                      </li>
-                    </ul>
-                    <p v-else class="conversations-warning">没有找到可供引用的普通来源。</p>
-                    <p v-if="previewSources.length && selectedCount === 0" class="conversations-warning" role="alert">
-                      请至少勾选一条原文片段。
-                    </p>
-                  </div>
-                  <p v-else class="conversations-hint">
-                    普通对话不读取资料库，也不会发送任何原文片段。
-                  </p>
-
-                  <p v-if="previewExpired" class="conversations-warning" role="alert">
-                    发送预览已过期，请重新生成预览。
-                  </p>
-                  <p v-else-if="!preview.usage" class="conversations-warning" role="alert">
-                    无法读取云端预算，暂不能发送。请稍后重新生成预览。
-                  </p>
-                  <p v-if="!preview.configured" class="conversations-warning" role="note">
-                    未检测到可用模型配置，无法发送。请检查模型设置或 CC Switch。
-                  </p>
-                  <p v-else-if="!preview.preview_id" class="conversations-warning" role="note">
-                    尚未形成可发送的预览，请调整问题或来源后重新预览。
-                  </p>
-                  <p v-if="budgetShort" class="conversations-warning" role="alert">
-                    可用额度不足，请在「文件 → 模型设置 → 预算与费用」核对每日和本月限额后重新预览。
-                  </p>
-
-                  <div class="conversations-send">
-                    <p class="conversations-hint">
-                      确认后才会把上面的问题、所选历史和勾选来源发送给所示服务商。
-                    </p>
-                    <button
-                      type="button"
-                      class="button button--primary"
-                      :disabled="!canSend"
-                      :aria-busy="generating"
-                      @click="sendTurn"
-                    >
-                      {{ generating ? '正在生成…' : '确认并发送' }}
-                    </button>
-                  </div>
-                </section>
-
-                <div v-if="generating" class="conversations-progress" role="status">
-                  <p>{{ progressText || '正在生成…' }}</p>
-                  <p v-if="mode === 'plain' && stream" class="conversations-hint">
-                    正在每 200 毫秒读取本机生成进度。
-                  </p>
-                </div>
-
                 <div v-if="generateError" class="conversations-error" role="alert">
                   <p>{{ generateError }}</p>
                   <button type="button" class="button" :disabled="busy" @click="requestPreview">重新生成预览</button>
+                  <button
+                    v-if="fallbackProfile"
+                    type="button"
+                    class="button"
+                    :disabled="busy"
+                    @click="useFallbackModel"
+                  >
+                    改用备用模型 · {{ fallbackProfile.name }}
+                  </button>
                 </div>
               </template>
             </section>
+            </template>
           </template>
         </section>
+      </div>
+    </dialog>
+
+    <dialog
+      ref="sourceDialog"
+      class="confirmation-dialog conversations-sources-dialog"
+      aria-labelledby="conversations-sources-title"
+    >
+      <header class="dialog__header">
+        <h2 id="conversations-sources-title">添加来源</h2>
+        <button type="button" class="button" @click="closeSources">完成</button>
+      </header>
+      <div class="dialog__body conversations-sources-body">
+        <OnlineSources :key="webSession" v-model="webIds" :disabled="busy" open />
+        <label v-if="mode === 'library'" class="conversations-field" for="conversations-keywords">
+          <span>检索关键词（可选）</span>
+          <input
+            id="conversations-keywords"
+            v-model="keywords"
+            type="text"
+            maxlength="128"
+            autocomplete="off"
+            placeholder="用空格分隔，仅用于本机检索普通来源"
+            :disabled="busy"
+          />
+        </label>
+        <p v-if="mode === 'library' && keywordLength" class="conversations-hint">
+          {{ keywordLength }}/{{ KEYWORD_LIMIT }} · 仅影响本机候选来源
+        </p>
+        <p class="conversations-hint">
+          {{ mode === 'library'
+            ? '关键词只用于在本机查找候选来源；联网摘录会进入下一次发送预览。'
+            : '普通对话不读取资料库，只可添加联网参考；联网摘录会进入下一次发送预览。' }}
+        </p>
       </div>
     </dialog>
   </Teleport>
@@ -1596,8 +1632,7 @@ onBeforeUnmount(() => {
 .conversations-delete p { margin: 0 0 6px; overflow-wrap: anywhere; }
 .conversations-delete__title { font-weight: 650; }
 .conversations-delete__actions { display: flex; flex-wrap: wrap; gap: 6px; }
-.conversations-main h3,
-.conversations-preview h3 {
+.conversations-main h3 {
   margin: 0 0 8px;
   font-size: 14px;
   font-weight: 650;
@@ -1808,65 +1843,27 @@ onBeforeUnmount(() => {
 }
 .conversations-field textarea { min-height: 4.2rem; max-height: 12rem; }
 .conversations-field textarea[aria-invalid="true"] { border-color: var(--error); }
-.conversations-options {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 14px;
-  margin-top: 8px;
-}
-.conversations-advanced {
-  margin-top: 9px;
-  border-top: 1px solid var(--line);
-}
-.conversations-advanced > summary {
-  display: flex;
-  min-height: 34px;
-  align-items: center;
-  gap: 7px;
-  color: var(--muted);
-  font-size: 11px;
-  cursor: pointer;
-  list-style: none;
-}
-.conversations-advanced > summary::-webkit-details-marker { display: none; }
-.conversations-advanced > summary::after {
-  margin-left: 2px;
-  content: "›";
-  color: var(--faint);
-  font-size: 18px;
-  transform: rotate(90deg);
-  transition: transform 160ms ease;
-}
-.conversations-advanced[open] > summary::after { transform: rotate(-90deg); }
-.conversations-advanced > summary small {
-  margin-left: auto;
-  color: var(--faint);
-  font-size: 11px;
-}
-.conversations-advanced__body {
-  display: grid;
-  gap: 10px;
-  padding: 2px 0 6px;
-}
-.conversations-advanced :deep(.redaction-toggle:not(.redaction-toggle--off) .redaction-toggle__text > span) {
-  display: none;
-}
-.conversations-options label {
-  display: inline-flex;
-  gap: 5px;
-  align-items: center;
-}
 .conversations-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
   margin-top: 8px;
 }
-.conversations-actions .button--primary { min-width: 132px; }
-.conversations-preview {
-  margin-top: 12px;
-  padding-top: 10px;
-  border-top: 1px solid var(--line);
+.conversations-actions .button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.conversations-actions .button--primary { min-width: 132px; justify-content: center; }
+.conversations-source-count {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--active);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
 }
 .conversations-facts {
   display: grid;
@@ -1887,6 +1884,11 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
+.conversations-facts--compact {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin: 0;
+}
+.conversations-facts--compact > div { padding: 5px 7px; }
 .conversations-send-block { margin-top: 9px; }
 .conversations-context {
   display: grid;
@@ -1957,17 +1959,105 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 .conversations-source__range { color: var(--muted); font-size: 12px; }
-.conversations-send {
+.conversations-confirm {
   display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--paper);
+  outline: none;
+}
+.conversations-confirm:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.conversations-confirm__header {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.conversations-confirm__header h3 { margin: 0 0 2px; }
+.conversations-confirm__header .conversations-hint { margin: 0; }
+.conversations-confirm__meta--off { color: var(--warning); }
+.conversations-confirm__body {
+  display: grid;
+  min-height: 0;
+  align-content: start;
+  gap: 8px;
+  overflow: auto;
+  padding: 12px 14px;
+  scrollbar-gutter: stable;
+}
+.conversations-confirm__body .conversations-hint { margin: 0; }
+.conversations-confirm__footer {
+  position: sticky;
+  z-index: 1;
+  bottom: 0;
+  display: flex;
+  flex: none;
   flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 8px 12px;
-  margin-top: 10px;
-  padding-top: 10px;
+  padding: 10px 14px;
   border-top: 1px solid var(--line);
+  background: var(--paper);
 }
-.conversations-send .conversations-hint { flex: 1 1 14rem; margin: 0; }
+.conversations-confirm__footer .conversations-hint { flex: 1 1 12rem; margin: 0; }
+.conversations-outgoing {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--sidebar);
+  font-size: 12px;
+}
+.conversations-outgoing > summary {
+  display: flex;
+  min-height: 34px;
+  align-items: center;
+  padding: 4px 10px;
+  color: var(--muted);
+  cursor: pointer;
+  list-style: none;
+}
+.conversations-outgoing > summary::-webkit-details-marker { display: none; }
+.conversations-outgoing > summary::after {
+  margin-left: auto;
+  content: "›";
+  color: var(--faint);
+  font-size: 18px;
+  transform: rotate(90deg);
+  transition: transform 160ms ease;
+}
+.conversations-outgoing[open] > summary::after { transform: rotate(-90deg); }
+.conversations-outgoing > div { padding: 0 10px 10px; }
+
+.conversations-sources-dialog {
+  width: min(34rem, calc(100vw - 2rem));
+  max-height: min(40rem, calc(100dvh - 2rem));
+}
+.confirmation-dialog.conversations-sources-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.conversations-sources-body {
+  display: grid;
+  flex: 1;
+  min-height: 0;
+  gap: 12px;
+  overflow: auto;
+  align-content: start;
+}
+.conversations-sources-body .conversations-field { margin-top: 0; }
+.conversations-sources-body .conversations-hint { margin: 0; }
+
 .conversations-progress {
   margin-top: 10px;
   padding: 8px 10px;
@@ -2062,8 +2152,6 @@ onBeforeUnmount(() => {
     overflow: visible;
   }
   .conversations-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .conversations-send { justify-content: stretch; }
-  .conversations-send .button { width: 100%; }
   .conversations-compose { padding: 12px; }
 }
 </style>

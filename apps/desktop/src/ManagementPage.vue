@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import AssistantSettings from './AssistantSettings.vue'
 import NavIcon from './NavIcon.vue'
 import SettingsOverview from './SettingsOverview.vue'
 const props = defineProps<{
@@ -10,6 +11,7 @@ const emit = defineEmits<{ run: [id: string] }>()
 const panels = {
   settings: [
     { title: '模型与预算', icon: 'settings', actions: ['model-settings'] },
+    { title: '问答与对话', icon: 'assistant', actions: [] as string[] },
     { title: '隐私与审计', icon: 'graph', actions: ['cloud-audit', 'encrypt-library'] },
     { title: '备份与迁移', icon: 'auto', actions: ['backup', 'encrypted-backup', 'offsite', 'backup-schedule', 'restore-backup', 'restore-encrypted-backup', 'export', 'open-library'] },
     { title: '开放接口', icon: 'timeline', actions: ['access'] },
@@ -58,7 +60,11 @@ const actions = computed(() => props.commands.filter(item => section.value.actio
       </nav>
       <section>
         <h2>{{ section.title }}</h2>
-        <SettingsOverview v-if="page === 'settings'" />
+        <SettingsOverview v-if="page === 'settings' && section.title !== '问答与对话'" />
+        <AssistantSettings
+          v-if="page === 'settings' && section.title === '问答与对话'"
+          @models="emit('run', 'model-settings')"
+        />
         <article v-for="item in actions" :key="item.id">
           <h3>{{ item.label.replace('…','') }}</h3>
           <p>{{ details[item.id] }}</p>

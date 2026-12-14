@@ -103,6 +103,7 @@ async function reload(): Promise<void> {
   profiles.value = result.profiles
   assignments.value = result.assignments
   fallbacks.value = result.fallbacks ?? {}
+  window.dispatchEvent(new Event('zhiji:model-settings-changed'))
 }
 
 function save(): void {
