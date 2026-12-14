@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import NavIcon from './NavIcon.vue'
 import { useEntrySearch } from './useEntrySearch'
-import type { EntrySearchResult, OrganizationView } from './workspace'
+import { entryDisplayTitle, type EntrySearchResult, type OrganizationView } from './workspace'
 
 const props = defineProps<{
   ready: boolean
@@ -232,7 +232,7 @@ onBeforeUnmount(() => {
             >
               <span class="global-search__entry-icon"><NavIcon :name="entry.kind" /></span>
               <span class="global-search__entry-copy">
-                <strong>{{ entry.title || '未命名条目' }}</strong>
+                <strong>{{ entryDisplayTitle(entry) }}</strong>
                 <small>{{ entry.snippet || entry.category || formatDate(entry.updated_at) }}</small>
               </span>
               <time v-if="entry.event_date || entry.updated_at">{{ formatDate(entry.event_date || entry.updated_at) }}</time>

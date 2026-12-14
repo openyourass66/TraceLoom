@@ -479,7 +479,7 @@ kbd {
   z-index: 80;
   top: calc(100% + 9px);
   right: 0;
-  width: 248px;
+  width: 264px;
   padding: 12px;
   border: 1px solid var(--line);
   border-radius: 12px;
@@ -493,6 +493,7 @@ kbd {
 .appearance-menu__modes button,
 .appearance-menu__palettes button {
   display: flex;
+  min-width: 0;
   min-height: 34px;
   align-items: center;
   justify-content: center;
@@ -502,6 +503,7 @@ kbd {
   background: var(--panel);
   color: var(--muted);
   font-size: 10px;
+  white-space: nowrap;
 }
 .appearance-menu__modes button[aria-pressed="true"],
 .appearance-menu__palettes button[aria-pressed="true"] {
@@ -753,6 +755,8 @@ kbd {
   pointer-events: none;
 }
 .workspace--journal .document-sheet.journal-page > * { position: relative; z-index: 1; }
+/* 工具栏里的下拉菜单需要盖过后面的正文编辑器，不能被后序同层内容压住。 */
+.workspace--journal .document-sheet.journal-page > .document-toolbar { z-index: 3; }
 .journal-route-art {
   position: absolute;
   z-index: 0 !important;
@@ -1115,6 +1119,7 @@ kbd {
   pointer-events: none;
 }
 .workspace--knowledge .document-sheet:not(.journal-page) > * { position: relative; z-index: 1; }
+.workspace--knowledge .document-sheet:not(.journal-page) > .document-toolbar { z-index: 3; }
 .workspace--knowledge .document-toolbar { margin: 0 0 28px; padding: 0 0 12px; border-bottom: 1px solid var(--line); }
 .workspace--knowledge .document-title { max-width: 14em; font: 500 clamp(32px, 4vw, 48px)/1.2 var(--serif); }
 .workspace--knowledge .markdown-editor,
@@ -1194,13 +1199,24 @@ kbd {
   filter: var(--art-filter);
   pointer-events: none;
 }
+:root[data-mode="dark"] .home-hero::before {
+  opacity: .2;
+  filter: var(--art-filter) brightness(.48) saturate(.75);
+}
+:root[data-mode="dark"] .home-metrics {
+  padding: 10px 14px;
+  border-left: 0;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--paper) 90%, transparent);
+}
 .home-hero > * { position: relative; z-index: 1; }
 .home-hero__copy { max-width: 40rem; }
 .home-hero__copy { animation: rise-in 230ms 40ms cubic-bezier(.2, .8, .2, 1) both; }
 .home-hero__stamp { display: flex; align-items: baseline; gap: 8px; margin: 0 0 5px; }
 .home-hero__date { color: var(--faint); font-size: 10px; letter-spacing: .08em; }
 .home-hero__stamp .kicker { margin: 0; }
-.home-hero h1 { max-width: 12em; margin: 0 0 6px; font: 500 clamp(23px, 2.6vw, 32px)/1.22 var(--serif); letter-spacing: .04em; }
+.home-hero h1 { max-width: 12em; margin: 0 0 6px; font: 500 clamp(23px, 2.6vw, 32px)/1.22 var(--serif); letter-spacing: .04em; text-wrap: balance; }
+.home-hero h1 > span { display: inline-block; white-space: nowrap; }
 .home-hero__copy > p:not(.home-hero__stamp) { max-width: 36em; margin: 0 0 10px; color: var(--muted); font: 13px/1.65 var(--serif); }
 .home-resume {
   display: flex;
@@ -1399,6 +1415,8 @@ kbd {
   .workspace--journal .document-sheet.journal-page { padding: 28px 26px 34px; border-radius: 8px; }
   .workspace.workspace--knowledge { grid-template-columns: 1fr; }
   .workspace--knowledge .library { display: none; }
+  .workspace--journal .library--open,
+  .workspace--knowledge .library--open { display: flex; }
   .workspace--knowledge .document-scroll { padding: 20px 18px 36px; }
 }
 

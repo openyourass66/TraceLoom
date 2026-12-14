@@ -715,6 +715,16 @@ button:disabled {
   font-size: 13px;
 }
 
+.property-field .property-label {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.property-field .property-value {
+  color: var(--text);
+  font-size: 13px;
+}
+
 .property-field input,
 .property-field select {
   width: 100%;
@@ -1066,7 +1076,7 @@ button:disabled {
   }
 }
 
-@media (max-width: 700px) {
+@media (max-width: 880px) {
   .workspace {
     display: flex;
   }

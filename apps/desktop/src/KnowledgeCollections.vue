@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import NavIcon from './NavIcon.vue'
-import type {
-  EntrySummary,
-  KnowledgeFolder,
-  KnowledgeSource,
-  Organization,
-  OrganizationView,
+import {
+  foldersInTreeOrder,
+  type EntrySummary,
+  type KnowledgeFolder,
+  type KnowledgeSource,
+  type Organization,
+  type OrganizationView,
 } from './workspace'
 
 const props = defineProps<{
@@ -70,13 +71,22 @@ const folderRows = computed(() => {
       parent = props.folders.find(candidate => candidate.id === parent)?.parent_id ?? null
     }
   }
-  return props.folders.filter(folder => visible.has(folder.id))
+  return foldersInTreeOrder(props.folders.filter(folder => visible.has(folder.id)))
 })
 
-const inbox = computed(() => props.folders.find(folder => folder.system_key === 'inbox'))
 const activeFolderRecord = computed(() =>
   props.folders.find(folder => folder.id === props.activeFolder) ?? null,
 )
+function isInsideActiveFolder(folder: KnowledgeFolder): boolean {
+  const active = activeFolderRecord.value
+  if (!active) return false
+  let parent = folder.parent_id
+  for (let depth = 0; parent && depth < 32; depth += 1) {
+    if (parent === active.id) return true
+    parent = props.folders.find(candidate => candidate.id === parent)?.parent_id ?? null
+  }
+  return false
+}
 const newFolderParent = computed(() => {
   if (!props.activeFolder || props.activeFolder === props.inboxId) return null
   return props.folders.find(folder => folder.id === props.activeFolder)?.id ?? null
@@ -149,15 +159,6 @@ const tags = computed(() => {
         <NavIcon name="note" />
         <span>全部资料</span>
         <small>{{ activeEntries.length }}</small>
-      </button>
-      <button
-        type="button"
-        :aria-pressed="activeFolder === inboxId"
-        @click="emit('organization', 'active'); emit('folder', inboxId); emit('source', '')"
-      >
-        <NavIcon name="inbox" />
-        <span>收集箱</span>
-        <small>{{ inbox?.total_count ?? 0 }}</small>
       </button>
       <button
         type="button"
@@ -234,7 +235,7 @@ const tags = computed(() => {
               v-for="folder in folders"
               :key="folder.id"
               :value="folder.id"
-              :disabled="folder.id === activeFolderRecord.id"
+              :disabled="folder.id === activeFolderRecord.id || isInsideActiveFolder(folder)"
             >{{ '　'.repeat(folder.depth) }}{{ folder.name }}</option>
           </select>
         </label>

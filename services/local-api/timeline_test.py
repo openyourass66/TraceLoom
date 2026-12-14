@@ -302,8 +302,30 @@ def verify(command, root):
     print("PASS the current library reopens without migration and keeps the timeline stable", flush=True)
 
 
+def verify_material(command, root):
+    data = root / "资料时间线"
+    source = root / "外部资料"
+    data.mkdir()
+    source.mkdir()
+    (source / "湖边.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"linked-image-bytes")
+    with backend(command, data) as port:
+        started = call(port, "POST", "/knowledge/sources", {
+            "path": str(source), "recursive": False, "index_text": False,
+        })
+        assert started["item_count"] == 1, started
+        entries = call(port, "GET", "/entries")
+        assert len(entries) == 1 and entries[0]["material"]["type"] == "image"
+        results = call(port, "POST", "/timeline", {"limit": 50})["results"]
+        row = next(item for item in results if item["id"] == entries[0]["id"])
+        assert row["material"]["type"] == "image", row
+        assert "body" not in row
+    print("PASS timeline rows expose material details for knowledge items", flush=True)
+
+
 if __name__ == "__main__":
     executable = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).with_name("main.py")
     command = [sys.executable, str(executable)] if executable.suffix == ".py" else [str(executable)]
     with TemporaryDirectory(prefix="zhiji-timeline-") as scratch:
         verify(command, Path(scratch))
+    with TemporaryDirectory(prefix="zhiji-timeline-material-") as scratch:
+        verify_material(command, Path(scratch))

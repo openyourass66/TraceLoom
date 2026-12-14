@@ -151,12 +151,23 @@ def create_timeline_router(workspace: Workspace) -> APIRouter:
         )
         with read_connection(workspace) as connection:
             rows = connection.execute(statement, parameters).fetchall()
+            note_ids = [
+                str(row["id"]) for row in rows[: payload.limit] if row["kind"] == "note"
+            ]
+            materials: dict[str, Any] = {}
+            if note_ids:
+                from knowledge import material_details_map
+
+                materials = material_details_map(connection, note_ids)
 
         results: list[dict[str, Any]] = []
         for row in rows[: payload.limit]:
             entry = row_to_entry(row)
             entry["timeline_date"] = row["timeline_date"]
             entry["date_source"] = row["date_source"]
+            material = materials.get(entry["id"])
+            if entry["kind"] == "note" and material is not None:
+                entry["material"] = material
             results.append(entry)
         return {
             "results": results,

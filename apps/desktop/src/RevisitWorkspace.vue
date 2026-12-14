@@ -2,6 +2,8 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import NavIcon from './NavIcon.vue'
 import {
+  entryDisplayTitle,
+  entryTypeLabel,
   memoryTypeLabels,
   pendingReviews,
   reviewReports,
@@ -68,7 +70,7 @@ const currentNamed = computed<NamedEndpoint | null>(() => {
   return {
     kind: 'entry',
     id: current.id,
-    label: current.title || '未命名条目',
+    label: entryDisplayTitle(current),
     item_kind: current.kind,
   }
 })
@@ -275,8 +277,8 @@ onMounted(() => {
             <li v-for="item in timeline" :key="item.id">
               <time :datetime="item.timeline_date">{{ shortDate(item.timeline_date) }}</time>
               <button type="button" @click="openEntry(item.id)">
-                <span><NavIcon :name="item.kind" />{{ item.title || '未命名条目' }}</span>
-                <small>{{ item.date_source === 'event' ? '事件日期' : '记录日期' }} · {{ itemKinds[item.kind] }}<template v-if="item.private"> · 私密</template></small>
+                <span><NavIcon :name="item.kind" />{{ entryDisplayTitle(item) }}</span>
+                <small>{{ item.date_source === 'event' ? '事件日期' : '记录日期' }} · {{ entryTypeLabel(item) }}<template v-if="item.private"> · 私密</template></small>
               </button>
             </li>
           </ol>
@@ -300,7 +302,7 @@ onMounted(() => {
           <div v-else class="revisit-memory-grid">
             <button v-for="memory in memories.slice(0, 30)" :key="memory.id" type="button" @click="openEntry(memory.id)">
               <span class="revisit-memory-type">{{ memory.memory_type ? memoryTypeLabels[memory.memory_type] : '未标注类型' }}</span>
-              <strong>{{ memory.title || '未命名记忆' }}</strong>
+              <strong>{{ entryDisplayTitle(memory) }}</strong>
               <small>{{ memory.event_date || shortDate(memory.updated_at) }}<template v-if="memory.private"> · 私密</template></small>
               <span class="revisit-memory-tags"><i v-for="tag in memory.tags.slice(0, 3)" :key="tag"># {{ tag }}</i></span>
             </button>

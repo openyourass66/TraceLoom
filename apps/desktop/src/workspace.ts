@@ -1150,3 +1150,85 @@ export function isWorkspaceError(error: unknown, code: string): boolean {
 
   return false
 }
+
+export const materialTypeLabels: Record<MaterialType, string> = {
+  image: '图片',
+  pdf: 'PDF',
+  audio: '音频',
+  video: '视频',
+  word: 'Word 文档',
+  spreadsheet: 'Excel 表格',
+  text: '文本文档',
+  file: '文件',
+}
+
+export const entryKindLabels: Record<EntryKind, string> = {
+  note: '笔记',
+  journal: '日记',
+  memory: '记忆',
+}
+
+// 列表、时间线和编辑器统一使用同一个类型与标题口径，避免同一资料在不同页面显示成不同名称。
+export function entryTypeLabel(
+  entry: Pick<EntrySummary, 'kind' | 'material' | 'memory_type'>,
+): string {
+  if (entry.kind === 'note' && entry.material) {
+    return materialTypeLabels[entry.material.type]
+  }
+  if (entry.kind === 'memory' && entry.memory_type) {
+    return memoryTypeLabels[entry.memory_type] + '记忆'
+  }
+  return entryKindLabels[entry.kind]
+}
+
+export function entryDisplayTitle(
+  entry: Pick<EntrySummary, 'kind' | 'title' | 'event_date' | 'updated_at'>,
+): string {
+  if (entry.title?.trim()) {
+    return entry.title.trim()
+  }
+  if (entry.kind === 'memory') {
+    return '未命名记忆'
+  }
+  if (entry.kind !== 'journal') {
+    return '未命名资料'
+  }
+  const value = entry.event_date || entry.updated_at
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return `${value} · 无题`
+  }
+  const date = new Date(value)
+  if (!value || Number.isNaN(date.getTime())) {
+    return '无题日记'
+  }
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${date.getFullYear()}-${month}-${day} · 无题`
+}
+
+// 资料文件夹按父子层级排列，父文件夹始终在子文件夹之前。
+export function foldersInTreeOrder(folders: KnowledgeFolder[]): KnowledgeFolder[] {
+  const ids = new Set(folders.map(folder => folder.id))
+  const children = new Map<string, KnowledgeFolder[]>()
+  for (const folder of folders) {
+    const parent = folder.parent_id && ids.has(folder.parent_id) ? folder.parent_id : ''
+    const siblings = children.get(parent) ?? []
+    siblings.push(folder)
+    children.set(parent, siblings)
+  }
+  const ordered: KnowledgeFolder[] = []
+  const seen = new Set<string>()
+  const visit = (parent: string) => {
+    for (const folder of children.get(parent) ?? []) {
+      if (seen.has(folder.id)) continue
+      seen.add(folder.id)
+      ordered.push(folder)
+      visit(folder.id)
+    }
+  }
+  visit('')
+  for (const folder of folders) {
+    if (!seen.has(folder.id)) ordered.push(folder)
+  }
+  return ordered
+}

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  entryDisplayTitle,
+  entryTypeLabel,
   getAutomaticOrganization,
   materialContentUrl,
   pendingReviews,
@@ -68,15 +70,6 @@ const pendingHeadline = computed(() => {
   return first.private ? '有一条私密待确认记忆' : first.title
 })
 const recentKnowledge = computed(() => props.entries.filter(entry => entry.kind === 'note').slice(0, 4))
-const materialLabels = {
-  image: '图片', pdf: 'PDF', audio: '音频', video: '视频',
-  word: 'Word 文档', spreadsheet: 'Excel 表格', text: '文本文档', file: '文件',
-} as const
-
-function libraryLabel(entry: EntrySummary): string {
-  if (entry.material) return materialLabels[entry.material.type]
-  return '笔记'
-}
 const recentJournals = computed(() => props.entries.filter(entry => entry.kind === 'journal').slice(0, 4))
 
 function shortDate(value: string): string {
@@ -97,18 +90,6 @@ function dayNumber(value: string): string {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return '—'
   return String(date.getDate()).padStart(2, '0')
-}
-
-function kindLabel(entry: EntrySummary): string {
-  if (entry.kind === 'journal') return '日记'
-  if (entry.kind === 'memory') return '记忆'
-  return '知识资料'
-}
-
-function displayTitle(entry: EntrySummary): string {
-  if (entry.title?.trim()) return entry.title
-  if (entry.kind !== 'journal') return '未命名资料'
-  return `${shortDate(entry.event_date || entry.updated_at)} · 无题`
 }
 
 async function refreshReviews(): Promise<void> {
@@ -157,7 +138,7 @@ onBeforeUnmount(() => {
             <span class="home-hero__date">{{ dateLabel }}</span>
             <span class="kicker">Today</span>
           </p>
-          <h1 id="home-title">{{ greeting }}，把今天留在这里。</h1>
+          <h1 id="home-title"><span class="home-hero__greeting">{{ greeting }}，</span><span class="home-hero__phrase">把今天留在这里。</span></h1>
           <p>写下此刻，收好读过的资料。知迹会在需要的时候，把相关的日子和线索重新带到你面前。</p>
           <div class="home-actions">
             <button type="button" class="home-action home-action--primary" @click="emit('primaryJournal')">
@@ -190,8 +171,8 @@ onBeforeUnmount(() => {
       >
         <span class="home-resume__kicker kicker">Continue</span>
         <span class="home-resume__copy">
-          <strong>{{ displayTitle(resumeEntry) }}</strong>
-          <small>{{ kindLabel(resumeEntry) }} · {{ shortDate(resumeEntry.updated_at) }}</small>
+          <strong>{{ entryDisplayTitle(resumeEntry) }}</strong>
+          <small>{{ entryTypeLabel(resumeEntry) }} · {{ shortDate(resumeEntry.updated_at) }}</small>
         </span>
         <span class="home-resume__action">继续上次记录<NavIcon name="chevron-right" /></span>
       </button>
@@ -217,10 +198,10 @@ onBeforeUnmount(() => {
                   <span>{{ dayPart(entry.event_date || entry.updated_at) }}</span>
                 </span>
                 <span class="home-recent-row__copy">
-                  <strong>{{ entry.title || '未命名条目' }}</strong>
+                  <strong>{{ entryDisplayTitle(entry) }}</strong>
                   <small>{{ entry.tags.slice(0, 3).map(tag => `#${tag}`).join(' ') || '还没有标签' }}</small>
                 </span>
-                <span class="home-recent-row__kind">{{ kindLabel(entry) }} · {{ shortDate(entry.updated_at) }}</span>
+                <span class="home-recent-row__kind">{{ entryTypeLabel(entry) }} · {{ shortDate(entry.updated_at) }}</span>
               </button>
             </li>
           </ol>
@@ -256,8 +237,8 @@ onBeforeUnmount(() => {
                   <NavIcon v-else name="note" />
                 </span>
                 <span class="home-source-list__copy">
-                  <strong>{{ entry.title || '未命名资料' }}</strong>
-                  <small>{{ libraryLabel(entry) }} · {{ entry.tags.slice(0, 3).map(tag => `#${tag}`).join(' ') || shortDate(entry.updated_at) }}</small>
+                  <strong>{{ entryDisplayTitle(entry) }}</strong>
+                  <small>{{ entryTypeLabel(entry) }} · {{ entry.tags.slice(0, 3).map(tag => `#${tag}`).join(' ') || shortDate(entry.updated_at) }}</small>
                 </span>
                 <NavIcon name="chevron-right" />
               </button>
@@ -302,7 +283,7 @@ onBeforeUnmount(() => {
             <button type="button" class="home-action" @click="emit('ask')"><NavIcon name="assistant" />问问知迹</button>
           </div>
           <p v-if="recentJournals.length" class="home-quick-note">
-            最近写于 {{ shortDate(recentJournals[0].updated_at) }}：{{ recentJournals[0].title || '未命名日记' }}
+            最近写于 {{ shortDate(recentJournals[0].updated_at) }}：{{ entryDisplayTitle(recentJournals[0]) }}
           </p>
         </section>
       </div>

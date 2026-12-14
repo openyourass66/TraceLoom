@@ -53,8 +53,11 @@ import {
   createKnowledgeFolder,
   createMemory,
   encryptWorkspaceLibrary,
+  entryDisplayTitle,
+  entryTypeLabel,
   exportEntries,
   forgetMemory,
+  foldersInTreeOrder,
   getEntry,
   getAutomaticOrganization,
   getKnowledgeOrganization,
@@ -66,6 +69,7 @@ import {
   isWorkspaceError,
   listKnowledgeSources,
   materialContentUrl,
+  materialTypeLabels,
   listEntries,
   lockMemory,
   memoryNatureLabels,
@@ -242,6 +246,8 @@ const knowledgeOrganization = ref<KnowledgeOrganization>({
   assignments: {},
   inbox_id: '00000000-0000-4000-8000-000000000001',
 })
+// 文件夹树和所有下拉统一按父子顺序展示，父文件夹不能排到自己的子文件夹后面。
+const orderedKnowledgeFolders = computed(() => foldersInTreeOrder(knowledgeOrganization.value.folders))
 // 资料文件夹的完整路径，供资料查看器顶部显示当前位置。
 const folderPaths = computed(() => {
   const byId = new Map(knowledgeOrganization.value.folders.map(folder => [folder.id, folder]))
@@ -383,7 +389,8 @@ const feedback = ref<Feedback | null>(null)
 const titleInput = ref<HTMLInputElement | null>(null)
 const bodyEditor = ref<InstanceType<typeof MarkdownEditor> | null>(null)
 const memorySourcesEditor = ref<InstanceType<typeof MemorySources> | null>(null)
-const compactQuery = window.matchMedia('(max-width: 700px)')
+// 与样式里的窄窗口断点保持一致：列表收为抽屉后必须能用抽屉打开。
+const compactQuery = window.matchMedia('(max-width: 880px)')
 const compact = ref(compactQuery.matches)
 const railCollapsed = ref(false)
 const railOpen = ref(false)
@@ -726,24 +733,10 @@ const fileCommands = computed(() => [
     separatorBefore: true,
   },
   { id: 'open-library', label: '打开资料库…', disabled: libraryActionBusy.value || fileTransferBusy.value || libraryWriteBusy.value, separatorBefore: true },
-  { id: 'trash', label: '移至废纸篓…', disabled: !canTrash.value, separatorBefore: true },
-  ...(draft.value?.kind === 'memory' ? [{
-    id: 'forget-memory', label: '遗忘记忆…', disabled: !canTrash.value || memoryBusy.value,
-  }] : []),
   { id: 'rebuild-search', label: '重建检索索引', disabled: !isReady.value || rebuildingSearch.value, separatorBefore: true },
 ])
 
 const entryKindLabels: Record<EntryKind, string> = { note: '笔记', journal: '日记', memory: '记忆' }
-const materialTypeLabels: Record<MaterialDetails['type'], string> = {
-  image: '图片',
-  pdf: 'PDF',
-  audio: '音频',
-  video: '视频',
-  word: 'Word 文档',
-  spreadsheet: 'Excel 表格',
-  text: '文本文档',
-  file: '文件',
-}
 const sourceStatusLabels: Record<EntrySourceStatus, string> = {
   current: '保存时版本',
   changed: '原文已更新',
@@ -788,6 +781,20 @@ function setFeedback(text: string, tone: FeedbackTone = 'info'): void {
   feedback.value = { text, tone }
 }
 
+let feedbackTimer: number | undefined
+// 底部提示是临时反馈，不应在切换页面后一直留在状态栏里。
+watch(feedback, value => {
+  if (feedbackTimer !== undefined) {
+    window.clearTimeout(feedbackTimer)
+    feedbackTimer = undefined
+  }
+  if (!value?.text) return
+  feedbackTimer = window.setTimeout(() => {
+    feedback.value = null
+    feedbackTimer = undefined
+  }, value.tone === 'error' ? 9000 : 5000)
+})
+
 function localToday(): string {
   const now = new Date()
   const year = now.getFullYear()
@@ -805,14 +812,6 @@ function formatLocalDate(value: string): string {
   const month = String(parsed.getMonth() + 1).padStart(2, '0')
   const day = String(parsed.getDate()).padStart(2, '0')
   return `${year}-${month}-${day}`
-}
-
-// 无标题日记按日期区分，避免列表里出现多条完全相同的“未命名条目”。
-function entryDisplayTitle(entry: EntrySummary): string {
-  if (entry.title?.trim()) return entry.title
-  if (entry.kind !== 'journal') return '未命名资料'
-  const date = formatLocalDate(entry.event_date || entry.updated_at)
-  return date ? `${date} · 无题` : '无题日记'
 }
 
 const privacyRank: Record<PrivacyLevel, number> = {
@@ -2156,8 +2155,6 @@ function runFileCommand(command: string): void {
     case 'restore-encrypted-backup': backupPasswordMode.value = 'restore'; break
     case 'encrypt-library': void handleEncryptLibrary(); break
     case 'open-library': void handleOpenLibrary(); break
-    case 'trash': void trashCurrent(); break
-    case 'forget-memory': if (draft.value) void forgetSelectedMemory(draft.value); break
     case 'rebuild-search': void rebuildSearch(); break
   }
 }
@@ -2589,10 +2586,32 @@ const contentCommands = computed<ReadonlyArray<{ id: string; label: string; disa
   return items
 })
 
-const versionCommands = [
-  { id: 'history', label: '历史版本' },
-  { id: 'properties', label: '属性与标签' },
-] as const
+const versionCommands = computed<
+  ReadonlyArray<{ id: string; label: string; disabled?: boolean; separatorBefore?: boolean }>
+>(() => {
+  const current = draft.value
+  if (!current) return []
+  const items: { id: string; label: string; disabled?: boolean; separatorBefore?: boolean }[] = [
+    { id: 'history', label: '历史版本' },
+    { id: 'properties', label: '属性与标签' },
+  ]
+  if (current.id) {
+    items.push({
+      id: 'trash',
+      label: '移至废纸篓…',
+      disabled: !canTrash.value || trashing.value,
+      separatorBefore: true,
+    })
+    if (current.kind === 'memory') {
+      items.push({
+        id: 'forget',
+        label: '遗忘记忆…',
+        disabled: !canTrash.value || memoryBusy.value,
+      })
+    }
+  }
+  return items
+})
 
 function runContentCommand(id: string): void {
   const current = draft.value
@@ -2611,6 +2630,14 @@ function runContentCommand(id: string): void {
 function runVersionCommand(id: string): void {
   if (id === 'properties') {
     toggleProperties()
+    return
+  }
+  if (id === 'trash') {
+    void trashCurrent()
+    return
+  }
+  if (id === 'forget') {
+    if (draft.value) void forgetSelectedMemory(draft.value)
     return
   }
   if (id === 'history' && draft.value) showEntryHistory(draft.value)
@@ -2766,7 +2793,7 @@ async function handleRestoreEntry(entry: EntrySummary): Promise<void> {
       editorError.value = ''
     }
     await refreshLists()
-    setFeedback(`已恢复「${entry.title || '未命名条目'}」。`, 'success')
+    setFeedback(`已恢复「${entryDisplayTitle(entry)}」。`, 'success')
   } catch (error) {
     if (isWorkspaceError(error, 'VERSION_CONFLICT')) {
       await refreshLists()
@@ -3598,6 +3625,10 @@ onBeforeUnmount(() => {
     clearTimeout(timer)
     timer = undefined
   }
+  if (feedbackTimer !== undefined) {
+    window.clearTimeout(feedbackTimer)
+    feedbackTimer = undefined
+  }
 })
 </script>
 
@@ -3649,7 +3680,7 @@ onBeforeUnmount(() => {
         v-if="!homeOpen && view === 'active' && activePage === 'knowledge'"
         :entries="knowledgeEntries"
         :organization="organization"
-        :folders="knowledgeOrganization.folders"
+        :folders="orderedKnowledgeFolders"
         :assignments="knowledgeOrganization.assignments"
         :inbox-id="knowledgeOrganization.inbox_id"
         :active-folder="activeFolder"
@@ -3778,7 +3809,7 @@ onBeforeUnmount(() => {
           </select>
           <select v-if="activePage === 'knowledge'" v-model="activeFolder" aria-label="资料文件夹">
             <option value="">全部资料文件夹</option>
-            <option v-for="folder in knowledgeOrganization.folders" :key="folder.id" :value="folder.id">
+            <option v-for="folder in orderedKnowledgeFolders" :key="folder.id" :value="folder.id">
               {{ '　'.repeat(folder.depth) }}{{ folder.name }}
             </option>
           </select>
@@ -3904,8 +3935,11 @@ onBeforeUnmount(() => {
         </div>
 
         <footer class="library-footer">
-          <button v-if="view === 'active'" class="command-button" type="button" :disabled="tools[1].disabled" @click="navigate('organize')">
+          <button v-if="view === 'active' && activePage === 'knowledge'" class="command-button" type="button" :disabled="tools[1].disabled" @click="navigate('organize')">
             <NavIcon name="auto" />批量整理
+          </button>
+          <button v-else-if="view === 'active'" class="command-button" type="button" :disabled="!isReady" @click="navigate('trash')">
+            <NavIcon name="trash" />回收站<template v-if="trashedEntries.length"> {{ trashedEntries.length }}</template>
           </button>
           <span v-if="showingSearch" class="library-count" role="status">
             <template v-if="!searchBusy && !searchError && isReady">
@@ -3969,12 +4003,18 @@ onBeforeUnmount(() => {
               </header>
 
               <div class="property-field">
-                <label for="entry-kind">类型</label>
-                <select id="entry-kind" v-model="draft.kind" disabled>
-                  <option value="note">笔记</option>
-                  <option value="journal">日记</option>
-                  <option v-if="draft.kind === 'memory'" value="memory">记忆</option>
-                </select>
+                <template v-if="isMaterialEntry">
+                  <span class="property-label">类型</span>
+                  <span class="property-value">{{ currentMaterial ? materialTypeLabels[currentMaterial.type] : '资料' }}</span>
+                </template>
+                <template v-else>
+                  <label for="entry-kind">类型</label>
+                  <select id="entry-kind" v-model="draft.kind" disabled>
+                    <option value="note">笔记</option>
+                    <option value="journal">日记</option>
+                    <option v-if="draft.kind === 'memory'" value="memory">记忆</option>
+                  </select>
+                </template>
               </div>
               <div class="property-field">
                 <label for="entry-event-date">事件日期</label>
@@ -3989,7 +4029,7 @@ onBeforeUnmount(() => {
                   :disabled="organizationBusy || !isReady"
                   @change="moveCurrentToFolder"
                 >
-                  <option v-for="folder in knowledgeOrganization.folders" :key="folder.id" :value="folder.id">
+                  <option v-for="folder in orderedKnowledgeFolders" :key="folder.id" :value="folder.id">
                     {{ '　'.repeat(folder.depth) }}{{ folder.name }}
                   </option>
                 </select>
@@ -4066,7 +4106,7 @@ onBeforeUnmount(() => {
                   <path d="M5 132c48-10 94-14 138-9 47 5 90 4 132-8" />
                 </svg>
                 <div class="document-meta">
-                  <span>{{ entryKindLabels[draft.kind] }}</span>
+                  <span>{{ isMaterialEntry && currentMaterial ? materialTypeLabels[currentMaterial.type] : entryKindLabels[draft.kind] }}</span>
                   <span v-if="draft.kind === 'memory'">{{ draft.memoryType ? memoryTypeLabels[draft.memoryType] : '未标注类型' }}</span>
                   <span v-if="draft.kind === 'memory' && draft.nature">{{ memoryNatureLabels[draft.nature] }}</span>
                   <span v-if="draft.kind === 'memory' && draft.locked">已锁定</span>
@@ -4331,7 +4371,7 @@ onBeforeUnmount(() => {
                   <li v-for="entry in journalRelatedEntries" :key="entry.id">
                     <button type="button" @click="selectEntry(entry)">
                       <NavIcon :name="entry.kind" />
-                      <span><strong>{{ entryDisplayTitle(entry) }}</strong><small>{{ entryKindLabels[entry.kind] }} · {{ formatLocalDate(entry.updated_at) }}</small></span>
+                      <span><strong>{{ entryDisplayTitle(entry) }}</strong><small>{{ entryTypeLabel(entry) }} · {{ formatLocalDate(entry.updated_at) }}</small></span>
                     </button>
                   </li>
                 </ul>
@@ -4360,9 +4400,9 @@ onBeforeUnmount(() => {
           </div>
           <div class="document-scroll">
             <article class="document-sheet" aria-labelledby="trash-heading">
-              <h2 id="trash-heading" ref="trashTitle" class="document-title" tabindex="-1">{{ trashedEntry.title }}</h2>
+              <h2 id="trash-heading" ref="trashTitle" class="document-title" tabindex="-1">{{ entryDisplayTitle(trashedEntry) }}</h2>
               <div class="document-meta">
-                <span>{{ entryKindLabels[trashedEntry.kind] }}</span>
+                <span>{{ entryTypeLabel(trashedEntry) }}</span>
                 <span v-if="trashedEntry.event_date">{{ trashedEntry.event_date }}</span>
                 <span v-if="trashedEntry.deleted_at">删除于 {{ formatLocalDate(trashedEntry.deleted_at) }}</span>
                 <span v-if="trashedEntry.private">私密</span>
@@ -4484,7 +4524,7 @@ onBeforeUnmount(() => {
       v-if="organizationOpen"
       :entries="knowledgeEntries"
       :organization="organization"
-      :folders="knowledgeOrganization.folders"
+      :folders="orderedKnowledgeFolders"
       :inbox-id="knowledgeOrganization.inbox_id"
       :initial-id="draft?.kind === 'memory' ? null : selectedId"
       @close="organizationOpen = false"
@@ -4533,7 +4573,7 @@ onBeforeUnmount(() => {
     <JournalToKnowledge
       v-if="journalCopyOpen && draft?.kind === 'journal' && draft.id"
       :journal="{ id: draft.id, title: draft.title, event_date: draft.eventDate || null }"
-      :folders="knowledgeOrganization.folders"
+      :folders="orderedKnowledgeFolders"
       :inbox-id="knowledgeOrganization.inbox_id"
       :ready="isReady"
       @close="journalCopyOpen = false"

@@ -6,6 +6,8 @@ import {
   entityKinds, listEntities, relationshipError, type Endpoint, type Entity, type NamedEndpoint,
 } from './relationships'
 import {
+  entryDisplayTitle,
+  entryTypeLabel,
   memoryTypeLabels, type MemoryType, timelineEntries, type EntryKind, type TimelineItem, type TimelineQuery,
 } from './workspace'
 
@@ -74,7 +76,7 @@ function entityOrigin(item: Entity): NamedEndpoint {
 }
 
 function itemOrigin(item: TimelineItem): NamedEndpoint {
-  return { kind: 'entry', id: item.id, label: item.title || '未命名条目', item_kind: item.kind }
+  return { kind: 'entry', id: item.id, label: entryDisplayTitle(item), item_kind: item.kind }
 }
 
 function openEntityGraph(): void {
@@ -427,15 +429,15 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="timeline-row"
-                :title="item.title || '未命名条目'"
+                :title="entryDisplayTitle(item)"
                 @click="openEntry(item.id)"
               >
                 <time class="timeline-date" :datetime="item.timeline_date">{{ item.timeline_date }}</time>
                 <span class="timeline-text"><NavIcon :name="item.kind" />
-                  <span class="timeline-title">{{ item.title || '未命名条目' }}</span>
+                  <span class="timeline-title">{{ entryDisplayTitle(item) }}</span>
                   <span class="timeline-meta">
                     <span>{{ dateSourceLabel(item) }}</span>
-                    <span>{{ item.memory_type ? memoryTypeLabels[item.memory_type] + '记忆' : timelineKindLabels[item.kind] }}</span>
+                    <span>{{ entryTypeLabel(item) }}</span>
                     <span v-if="item.private">私密</span>
                   </span>
                 </span>
@@ -444,7 +446,7 @@ onBeforeUnmount(() => {
                 v-if="!hideGraph"
                 type="button"
                 class="button timeline-graph"
-                :aria-label="`查看${item.title || '未命名条目'}的知识图谱`"
+                :aria-label="`查看${entryDisplayTitle(item)}的知识图谱`"
                 @click="openItemGraph(item)"
               >
                 图谱
