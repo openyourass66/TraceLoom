@@ -87,7 +87,6 @@ function searchAll() {
 }
 
 function ask() {
-  if (!query.value) return
   const value = query.value
   clearSearch(true)
   emit('ask', value)
@@ -200,7 +199,13 @@ onBeforeUnmount(() => {
         @keydown="handleKeydown"
       />
       <kbd>Ctrl K</kbd>
-      <button type="button" class="global-search__ask" :disabled="disabled || !query" @click="ask">
+      <button
+        type="button"
+        class="global-search__ask"
+        :disabled="disabled"
+        :title="query ? '把当前输入带入问问知迹' : '打开问问知迹'"
+        @click="ask"
+      >
         <NavIcon name="assistant" />
         <span>问知迹</span>
       </button>
@@ -247,7 +252,7 @@ onBeforeUnmount(() => {
 
       <div v-else class="global-search__hint">
         <p>输入关键词搜索日记、资料和记忆。</p>
-        <p>按 <kbd>Ctrl</kbd> + <kbd>Enter</kbd> 可直接带入知迹提问。</p>
+        <p>点击「问知迹」或按 <kbd>Ctrl</kbd> + <kbd>Enter</kbd> 打开问答面板；有输入时会带入当前问题。</p>
       </div>
     </section>
   </div>
