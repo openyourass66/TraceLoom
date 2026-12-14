@@ -188,8 +188,8 @@ onMounted(() => { void refresh() })
 .source-row__glyph { display: grid; width: 34px; height: 34px; flex: 0 0 auto; place-items: center; border-radius: 9px; background: var(--active); color: var(--accent); }
 .source-row__main div { min-width: 0; }
 .source-row strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.source-row p { margin: 2px 0; overflow: hidden; color: var(--muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
-.source-row small { color: var(--faint); font-size: 9px; }
+.source-row p { margin: 2px 0; overflow: hidden; color: var(--muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.source-row small { color: var(--faint); font-size: 11px; }
 .source-row__actions { display: flex; flex: 0 0 auto; flex-wrap: wrap; gap: 5px; }
 @media (max-width: 620px) {
   .source-start { grid-template-columns: 1fr; }

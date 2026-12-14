@@ -100,7 +100,13 @@ function openGraphEndpoint(endpoint: Endpoint): void {
 }
 
 function dateSourceLabel(item: TimelineItem): string {
-  return item.date_source === 'event' ? '事件日期' : '创建日期（UTC）'
+  return item.date_source === 'event' ? '事件日期' : '记录日期'
+}
+
+function displayTimelineDate(value: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
+  if (!match) return value
+  return `${match[1]}年${Number(match[2])}月${Number(match[3])}日`
 }
 
 function currentQuery(): TimelineFilters {
@@ -432,7 +438,7 @@ onBeforeUnmount(() => {
                 :title="entryDisplayTitle(item)"
                 @click="openEntry(item.id)"
               >
-                <time class="timeline-date" :datetime="item.timeline_date">{{ item.timeline_date }}</time>
+                <time class="timeline-date" :datetime="item.timeline_date">{{ displayTimelineDate(item.timeline_date) }}</time>
                 <span class="timeline-text"><NavIcon :name="item.kind" />
                   <span class="timeline-title">{{ entryDisplayTitle(item) }}</span>
                   <span class="timeline-meta">
@@ -569,7 +575,7 @@ onBeforeUnmount(() => {
 .timeline-graph { flex: none; font-size: 12px; }
 .timeline-row {
   display: grid;
-  grid-template-columns: 6.6rem minmax(0, 1fr);
+  grid-template-columns: 7.6rem minmax(0, 1fr);
   gap: .75rem;
   width: 100%;
   padding: .62rem .3rem;

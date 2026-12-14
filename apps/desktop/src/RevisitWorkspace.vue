@@ -434,9 +434,9 @@ onMounted(() => {
   padding: 20px 9px 7px;
   background: linear-gradient(transparent, rgb(28 28 24 / 55%));
   color: #fffaf0;
-  font-size: 9px;
+  font-size: 11px;
 }
-.revisit-note { margin: auto 8px 0; padding-top: 12px; border-top: 1px solid var(--line); color: var(--faint); font-size: 10px; line-height: 1.6; }
+.revisit-note { margin: auto 8px 0; padding-top: 12px; border-top: 1px solid var(--line); color: var(--faint); font-size: 11px; line-height: 1.6; }
 .revisit-content { min-height: 0; overflow: auto; padding: 28px clamp(24px, 4vw, 58px) 36px; }
 .revisit-intro { max-width: 680px; margin-bottom: 22px; }
 .revisit-intro h3 { margin: 4px 0 8px; font: 500 clamp(26px, 3vw, 36px)/1.35 var(--serif); }
@@ -450,7 +450,7 @@ onMounted(() => {
   border-radius: 8px;
   background: var(--paper);
   color: var(--muted);
-  font-size: 10px;
+  font-size: 11px;
 }
 .revisit-filters button[aria-pressed="true"] { border-color: var(--accent); background: var(--active); color: var(--accent); font-weight: 650; }
 .revisit-detail-link { margin-top: 18px; color: var(--accent); }
@@ -469,7 +469,7 @@ onMounted(() => {
   box-shadow: 0 0 0 1px var(--warm);
   content: "";
 }
-.revisit-timeline time { color: var(--faint); font-size: 10px; }
+.revisit-timeline time { color: var(--faint); font-size: 11px; }
 .revisit-timeline button, .revisit-review-items button, .revisit-memory-grid button, .revisit-relations li {
   border: 0;
   background: transparent;
@@ -477,31 +477,31 @@ onMounted(() => {
   text-align: left;
 }
 .revisit-timeline button > span { display: flex; align-items: center; gap: 7px; font: 600 14px/1.5 var(--serif); }
-.revisit-timeline small, .revisit-memory-grid small, .revisit-relations small, .revisit-review-items small { display: block; margin-top: 3px; color: var(--faint); font-size: 9px; }
+.revisit-timeline small, .revisit-memory-grid small, .revisit-relations small, .revisit-review-items small { display: block; margin-top: 3px; color: var(--faint); font-size: 11px; }
 .revisit-memory-summary { margin-bottom: 16px; }
 .revisit-memory-summary > div { display: grid; min-width: 74px; }
 .revisit-memory-summary strong { color: var(--accent); font: 500 24px/1.1 var(--serif); }
-.revisit-memory-summary span { color: var(--muted); font-size: 9px; }
+.revisit-memory-summary span { color: var(--muted); font-size: 11px; }
 .revisit-memory-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
 .revisit-memory-grid button { display: grid; min-width: 0; gap: 5px; padding: 13px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
 .revisit-memory-grid button:hover { border-color: color-mix(in srgb, var(--accent) 28%, var(--line)); background: var(--paper); }
 .revisit-memory-grid strong { overflow: hidden; font: 600 14px/1.45 var(--serif); text-overflow: ellipsis; white-space: nowrap; }
-.revisit-memory-type { justify-self: start; padding: 2px 7px; border-radius: 99px; background: var(--active); color: var(--accent); font-size: 9px; }
+.revisit-memory-type { justify-self: start; padding: 2px 7px; border-radius: 99px; background: var(--active); color: var(--accent); font-size: 11px; }
 .revisit-memory-tags { display: flex; flex-wrap: wrap; gap: 4px; }
-.revisit-memory-tags i { color: var(--faint); font-size: 9px; font-style: normal; }
+.revisit-memory-tags i { color: var(--faint); font-size: 11px; font-style: normal; }
 .revisit-relations li { display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 9px; padding: 11px 0; border-bottom: 1px solid var(--line); }
 .revisit-relations strong { display: block; font: 600 14px/1.45 var(--serif); }
-.revisit-relations em { display: block; margin-top: 4px; color: var(--muted); font-size: 10px; font-style: normal; line-height: 1.6; }
+.revisit-relations em { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; font-style: normal; line-height: 1.6; }
 .revisit-review-summary { display: flex; align-items: baseline; gap: 8px; margin-bottom: 13px; }
 .revisit-review-summary strong { color: var(--accent); font: 500 32px/1 var(--serif); }
 .revisit-review-summary span { color: var(--muted); font-size: 11px; }
-.revisit-review-summary small { margin-left: auto; color: var(--warm); font-size: 10px; }
+.revisit-review-summary small { margin-left: auto; color: var(--warm); font-size: 11px; }
 .revisit-topics { margin-bottom: 16px; }
-.revisit-topics span { padding: 4px 9px; border-radius: 99px; background: var(--panel); color: var(--muted); font-size: 10px; }
+.revisit-topics span { padding: 4px 9px; border-radius: 99px; background: var(--panel); color: var(--muted); font-size: 11px; }
 .revisit-topics b { color: var(--accent); }
 .revisit-review-items li + li { border-top: 1px solid var(--line); }
 .revisit-review-items button { width: 100%; padding: 11px 0; }
-.revisit-review-items button > span { display: block; color: var(--warm); font-size: 9px; }
+.revisit-review-items button > span { display: block; color: var(--warm); font-size: 11px; }
 .revisit-review-items strong { display: block; margin-top: 2px; font: 600 14px/1.45 var(--serif); }
 .revisit-status, .revisit-empty { color: var(--muted); font-size: 11px; }
 .revisit-error { padding: 10px 12px; border: 1px solid var(--error-line); border-radius: 9px; background: var(--error-bg); color: var(--error); font-size: 11px; }

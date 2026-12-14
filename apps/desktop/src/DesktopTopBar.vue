@@ -28,6 +28,8 @@ defineProps<{
   quickItems: ReadonlyArray<MenuItem>
   disabled?: boolean
   searchDisabled?: boolean
+  listToggle?: boolean
+  listOpen?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -39,6 +41,7 @@ const emit = defineEmits<{
   ask: [query: string]
   quick: [id: string]
   settings: []
+  list: []
 }>()
 
 const search = ref<InstanceType<typeof GlobalSearch> | null>(null)
@@ -55,19 +58,33 @@ function navTitle(active: number, archived: number): string {
 
 <template>
   <header class="desktop-topbar" aria-label="知迹主导航" data-tauri-drag-region>
-    <button
-      type="button"
-      class="brand-entry"
-      aria-label="返回知迹首页"
-      :aria-current="active === 'home' ? 'page' : undefined"
-      @click="emit('home')"
-    >
-      <span class="brand-entry__stamp" aria-hidden="true"><NavIcon name="mountain" /></span>
-      <span class="brand-entry__copy">
-        <strong>知迹</strong>
-        <small>把日子与所知放在一起</small>
-      </span>
-    </button>
+    <div class="topbar-leading">
+      <button
+        type="button"
+        class="brand-entry"
+        aria-label="返回知迹首页"
+        :aria-current="active === 'home' ? 'page' : undefined"
+        @click="emit('home')"
+      >
+        <span class="brand-entry__stamp" aria-hidden="true"><NavIcon name="mountain" /></span>
+        <span class="brand-entry__copy">
+          <strong>知迹</strong>
+          <small>把日子与所知放在一起</small>
+        </span>
+      </button>
+      <button
+        v-if="listToggle"
+        type="button"
+        class="list-toggle"
+        :disabled="disabled"
+        :aria-label="listOpen ? '关闭条目列表' : '打开条目列表'"
+        :title="listOpen ? '关闭条目列表' : '打开条目列表'"
+        :aria-expanded="listOpen"
+        @click="emit('list')"
+      >
+        <NavIcon name="panel" />
+      </button>
+    </div>
 
     <nav class="content-navigation" aria-label="内容空间">
       <button

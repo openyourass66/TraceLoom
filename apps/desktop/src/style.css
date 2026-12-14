@@ -525,6 +525,16 @@ button:disabled {
   outline-offset: 4px;
 }
 
+textarea.document-title {
+  resize: none;
+  overflow-x: hidden;
+  overflow-y: auto;
+  field-sizing: content;
+  max-height: 5.2em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .document-meta {
   display: flex;
   flex-wrap: wrap;

@@ -94,7 +94,7 @@ function choose(action: 'files' | 'folder' | 'watch' | 'web' | 'clipboard' | 'ch
 .knowledge-add-grid button > :deep(svg) { width: 22px; height: 22px; flex: 0 0 auto; color: var(--accent); }
 .knowledge-add-grid span { display: grid; min-width: 0; gap: 2px; }
 .knowledge-add-grid strong { font-size: 12px; }
-.knowledge-add-grid small { overflow: hidden; color: var(--muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.knowledge-add-grid small { overflow: hidden; color: var(--muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 560px) {
   .knowledge-add-grid { grid-template-columns: 1fr; }
 }

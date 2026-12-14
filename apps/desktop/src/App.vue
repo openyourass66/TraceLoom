@@ -386,7 +386,7 @@ const libraryWriteBusy = computed(() =>
 )
 
 const feedback = ref<Feedback | null>(null)
-const titleInput = ref<HTMLInputElement | null>(null)
+const titleInput = ref<HTMLTextAreaElement | null>(null)
 const bodyEditor = ref<InstanceType<typeof MarkdownEditor> | null>(null)
 const memorySourcesEditor = ref<InstanceType<typeof MemorySources> | null>(null)
 // 与样式里的窄窗口断点保持一致：列表收为抽屉后必须能用抽屉打开。
@@ -625,6 +625,13 @@ const saveStateText = computed(() => {
   }
   return draft.value.id ? '已保存' : ''
 })
+
+// 正文上方只在需要提示（未保存或冲突）时出现，干净状态不在文档里重复“已保存”。
+const showDocumentState = computed(() => Boolean(draft.value) && (isDirty.value || hasConflict.value))
+// 只读原件在收起编辑状态时不显示底栏“已保存”，避免把浏览原件误读成一次保存。
+const showSaveStatus = computed(
+  () => Boolean(draft.value) && saveStateText.value !== '' && (!isMaterialEntry.value || isDirty.value || hasConflict.value),
+)
 
 const canSave = computed(
   () =>
@@ -2586,29 +2593,32 @@ const contentCommands = computed<ReadonlyArray<{ id: string; label: string; disa
   return items
 })
 
-const versionCommands = computed<
-  ReadonlyArray<{ id: string; label: string; disabled?: boolean; separatorBefore?: boolean }>
+const versionCommands = [
+  { id: 'history', label: '历史版本' },
+  { id: 'properties', label: '属性与标签' },
+] as const
+
+// 删除和遗忘不放在“版本”里，放进独立的“更多”菜单，避免用户找不到或误触。
+const moreCommands = computed<
+  ReadonlyArray<{ id: string; label: string; disabled?: boolean; danger?: boolean }>
 >(() => {
   const current = draft.value
-  if (!current) return []
-  const items: { id: string; label: string; disabled?: boolean; separatorBefore?: boolean }[] = [
-    { id: 'history', label: '历史版本' },
-    { id: 'properties', label: '属性与标签' },
-  ]
-  if (current.id) {
-    items.push({
+  if (!current?.id) return []
+  const items: { id: string; label: string; disabled?: boolean; danger?: boolean }[] = [
+    {
       id: 'trash',
       label: '移至废纸篓…',
+      danger: true,
       disabled: !canTrash.value || trashing.value,
-      separatorBefore: true,
+    },
+  ]
+  if (current.kind === 'memory') {
+    items.push({
+      id: 'forget',
+      label: '遗忘记忆…',
+      danger: true,
+      disabled: !canTrash.value || memoryBusy.value,
     })
-    if (current.kind === 'memory') {
-      items.push({
-        id: 'forget',
-        label: '遗忘记忆…',
-        disabled: !canTrash.value || memoryBusy.value,
-      })
-    }
   }
   return items
 })
@@ -2632,15 +2642,15 @@ function runVersionCommand(id: string): void {
     toggleProperties()
     return
   }
+  if (id === 'history' && draft.value) showEntryHistory(draft.value)
+}
+
+function runMoreCommand(id: string): void {
   if (id === 'trash') {
     void trashCurrent()
     return
   }
-  if (id === 'forget') {
-    if (draft.value) void forgetSelectedMemory(draft.value)
-    return
-  }
-  if (id === 'history' && draft.value) showEntryHistory(draft.value)
+  if (id === 'forget' && draft.value) void forgetSelectedMemory(draft.value)
 }
 
 function summaryDraftTitle(result: SummaryResult): string {
@@ -3646,6 +3656,8 @@ onBeforeUnmount(() => {
       :quick-items="quickEntryCommands"
       :disabled="preparingRecovery || libraryActionBusy || backupBusy || encryptLibraryBusy || importDialogOpen"
       :search-disabled="!isReady"
+      :list-toggle="compact && !homeOpen && !management"
+      :list-open="navigationOpen"
       @home="navigate('home')"
       @journal="navigate('journal')"
       @knowledge="navigate('knowledge')"
@@ -3654,6 +3666,7 @@ onBeforeUnmount(() => {
       @ask="askFromBar"
       @quick="topQuick"
       @settings="navigate('settings')"
+      @list="toggleNavigation"
     />
     <ManagementPage v-if="management" :key="management" :page="management" :commands="fileCommands"
       :inert="railOpen || libraryActionBusy || backupBusy || encryptLibraryBusy || importDialogOpen" @run="runFileCommand" />
@@ -4121,19 +4134,21 @@ onBeforeUnmount(() => {
                     来源保护：{{ privacyFloorLabel }}
                   </span>
                 </div>
-                <input
+                <textarea
                   id="entry-title"
                   ref="titleInput"
                   v-model="draft.title"
                   class="document-title"
-                  type="text"
+                  :class="{ 'document-title--material': isMaterialEntry }"
+                  rows="1"
                   maxlength="300"
                   autocomplete="off"
+                  spellcheck="false"
                   :placeholder="draft.kind === 'journal' ? '标题（可选）' : '无标题'"
                   aria-label="标题"
                   @keydown.enter="focusBodyFromTitle"
-                />
-                <p v-if="saveStateText" class="document-save-state" :class="{ 'document-save-state--changed': isDirty }" role="status">
+                ></textarea>
+                <p v-if="showDocumentState" class="document-save-state" :class="{ 'document-save-state--changed': isDirty }" role="status">
                   {{ saveStateText }}
                 </p>
                 <div class="document-toolbar" aria-label="条目命令">
@@ -4175,6 +4190,13 @@ onBeforeUnmount(() => {
                       label="版本"
                       :items="versionCommands"
                       @select="runVersionCommand"
+                    />
+                    <WorkspaceMenu
+                      v-if="moreCommands.length"
+                      class="document-actions__menu"
+                      label="更多"
+                      :items="moreCommands"
+                      @select="runMoreCommand"
                     />
                     <button
                       type="submit"
@@ -4656,7 +4678,7 @@ onBeforeUnmount(() => {
         :title="feedback?.text"
         role="status"
       >{{ feedback?.text }}</span>
-      <span v-if="draft && saveStateText" class="save-status" :class="{ 'save-status--changed': isDirty }">{{ saveStateText }}</span>
+      <span v-if="showSaveStatus" class="save-status" :class="{ 'save-status--changed': isDirty }">{{ saveStateText }}</span>
     </footer>
 
     <dialog

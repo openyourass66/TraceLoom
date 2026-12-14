@@ -6,6 +6,7 @@ interface MenuItem {
   label: string
   shortcut?: string
   disabled?: boolean
+  danger?: boolean
   separatorBefore?: boolean
 }
 
@@ -48,7 +49,24 @@ function focusEdge(edge: 'first' | 'last'): void {
 
 function openMenu(edge: 'first' | 'last'): void {
   open.value = true
-  void nextTick(() => focusEdge(edge))
+  void nextTick(() => {
+    positionMenu()
+    focusEdge(edge)
+  })
+}
+
+// 菜单默认从触发按钮左边缘展开；靠近窗口右缘时把面板收回可视范围，窄窗口也能完整操作。
+function positionMenu(): void {
+  const panel = menu.value
+  const rootElement = root.value
+  if (!panel || !rootElement) return
+  panel.style.left = ''
+  const margin = 8
+  const viewportWidth = document.documentElement.clientWidth || window.innerWidth
+  const panelRect = panel.getBoundingClientRect()
+  const maxLeft = Math.max(margin, viewportWidth - margin - panelRect.width)
+  const left = Math.min(Math.max(panelRect.left, margin), maxLeft)
+  panel.style.left = `${left - rootElement.getBoundingClientRect().left}px`
 }
 
 function closeMenu(restoreFocus: boolean): void {
@@ -179,10 +197,12 @@ function setOutsideListeners(listening: boolean): void {
   if (listening) {
     document.addEventListener('pointerdown', onDocumentPointerDown, true)
     window.addEventListener('blur', onWindowBlur)
+    window.addEventListener('resize', positionMenu)
     return
   }
   document.removeEventListener('pointerdown', onDocumentPointerDown, true)
   window.removeEventListener('blur', onWindowBlur)
+  window.removeEventListener('resize', positionMenu)
 }
 
 watch(open, (isOpen) => setOutsideListeners(isOpen))
@@ -231,6 +251,7 @@ onBeforeUnmount(() => setOutsideListeners(false))
         <button
           type="button"
           class="workspace-menu__item"
+          :class="{ 'workspace-menu__item--danger': item.danger }"
           role="menuitem"
           :disabled="item.disabled"
           :aria-disabled="item.disabled ? 'true' : undefined"
@@ -352,6 +373,10 @@ onBeforeUnmount(() => setOutsideListeners(false))
   color: var(--muted);
   opacity: 0.55;
   cursor: default;
+}
+
+.workspace-menu__item--danger {
+  color: var(--error);
 }
 
 .workspace-menu__item-label {

@@ -286,7 +286,7 @@ onBeforeUnmount(() => {
   outline: 0;
   background: transparent;
   color: var(--text);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .global-search input::placeholder { color: var(--muted); }
@@ -303,7 +303,7 @@ onBeforeUnmount(() => {
   border-radius: 7px;
   background: var(--active);
   color: var(--accent);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 650;
 }
 
@@ -333,7 +333,7 @@ onBeforeUnmount(() => {
   gap: 12px;
   padding: 3px 5px 8px;
   color: var(--faint);
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .global-search__status button,
@@ -354,7 +354,7 @@ onBeforeUnmount(() => {
   margin: 0;
   padding: 4px 7px;
   color: var(--faint);
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: .12em;
 }
@@ -403,14 +403,14 @@ onBeforeUnmount(() => {
 }
 
 .global-search__entry-copy strong { font-size: 12px; font-weight: 650; }
-.global-search__entry-copy small { color: var(--muted); font-size: 10px; }
-.global-search__group time { color: var(--faint); font-size: 9px; white-space: nowrap; }
+.global-search__entry-copy small { color: var(--muted); font-size: 11px; }
+.global-search__group time { color: var(--faint); font-size: 11px; white-space: nowrap; }
 
 .global-search__hint,
 .global-search__empty {
   padding: 12px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.6;
 }
 
@@ -424,7 +424,7 @@ kbd {
   border-radius: 4px;
   background: var(--panel);
   color: var(--faint);
-  font: 9px/1.4 "Segoe UI Variable Text", "Microsoft YaHei UI", sans-serif;
+  font: 11px/1.4 "Segoe UI Variable Text", "Microsoft YaHei UI", sans-serif;
 }
 
 @media (max-width: 880px) {

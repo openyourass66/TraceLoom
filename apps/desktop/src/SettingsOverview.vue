@@ -138,9 +138,9 @@ onMounted(async () => {
   grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
 }
 .settings-overview__grid div { min-width: 0; }
-.settings-overview dt { color: var(--faint); font-size: 10px; letter-spacing: .06em; }
+.settings-overview dt { color: var(--faint); font-size: 11px; letter-spacing: .06em; }
 .settings-overview dd { margin: 2px 0 0; font-size: 12px; overflow-wrap: anywhere; }
-.settings-overview dd small { display: block; color: var(--muted); font-size: 10px; }
+.settings-overview dd small { display: block; color: var(--muted); font-size: 11px; }
 .settings-overview__loading,
 .settings-overview__error { margin: 0; color: var(--muted); font-size: 11px; }
 .settings-overview__error { color: var(--warm); }

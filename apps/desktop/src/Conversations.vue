@@ -1443,7 +1443,7 @@ onBeforeUnmount(() => {
   border: 0;
   background: transparent;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 11px;
 }
 .assistant-dock-scope {
   display: flex;
@@ -1465,7 +1465,7 @@ onBeforeUnmount(() => {
   border-radius: 999px;
   background: var(--paper, var(--surface));
   color: var(--muted);
-  font-size: 10px;
+  font-size: 11px;
 }
 .assistant-dock-scope button[aria-pressed="true"] {
   border-color: color-mix(in srgb, var(--accent) 28%, var(--line));
@@ -1841,7 +1841,7 @@ onBeforeUnmount(() => {
 .conversations-advanced > summary small {
   margin-left: auto;
   color: var(--faint);
-  font-size: 10px;
+  font-size: 11px;
 }
 .conversations-advanced__body {
   display: grid;
