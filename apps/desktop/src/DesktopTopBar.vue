@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import AppearanceMenu from './AppearanceMenu.vue'
 import GlobalSearch from './GlobalSearch.vue'
 import NavIcon from './NavIcon.vue'
 import WindowControls from './WindowControls.vue'
@@ -123,7 +122,6 @@ function navTitle(active: number, archived: number): string {
     />
 
     <div class="desktop-topbar__actions">
-      <AppearanceMenu />
       <WorkspaceMenu
         class="quick-create"
         label="记一笔"
