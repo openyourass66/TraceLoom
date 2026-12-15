@@ -36,7 +36,6 @@ import MemoryCandidateWorkspace from './MemoryCandidateWorkspace.vue'
 import MemorySources from './MemorySources.vue'
 import ModelSettings from './ModelSettings.vue'
 import OrganizationWorkspace from './OrganizationWorkspace.vue'
-import QuestionsWorkspace from './QuestionsWorkspace.vue'
 import RelationshipsWorkspace from './RelationshipsWorkspace.vue'
 import SummaryWorkspace from './SummaryWorkspace.vue'
 import TimelineWorkspace from './TimelineWorkspace.vue'
@@ -348,8 +347,6 @@ const selectedEmptyDate = ref<string | null>(null)
 const revisitInitialTab = ref<'time' | 'memory' | 'relations' | 'review'>('time')
 const revisitReturnFocus = ref<HTMLElement | null>(null)
 const journalCalendarOpen = ref(false)
-const questionsOpen = ref(false)
-const conversationsOpen = ref(false)
 const assistantOpen = ref(false)
 const assistantScope = ref<'current' | 'journal' | 'knowledge' | 'plain'>('knowledge')
 const assistantInitialQuestion = ref('')
@@ -1220,18 +1217,11 @@ const activePage = computed(() => {
   if (kindFilter.value === 'journal' || kindFilter.value === 'memory') return 'journal'
   return 'knowledge'
 })
-const navDisabled = computed(() => {
-  const ids = !isReady.value ? ['graph','timeline','assistant','reports','auto','import'] : []
-  if (fileTransferBusy.value || libraryWriteBusy.value) ids.push('assistant')
-  if (saving.value || memoryBusy.value || preparingRecovery.value) ids.push('home','journal','note','memory','trash')
-  return ids
-})
 const tools = computed(() => [
   { id: 'calendar', label: '日记日历', disabled: !isReady.value || listLoading.value || !!listError.value },
   { id: 'organize', label: '批量整理', disabled: !isReady.value || listLoading.value || !!listError.value || libraryWriteBusy.value },
   { id: 'entities', label: '实体管理', disabled: !isReady.value },
   { id: 'review', label: '待审核记忆', disabled: !isReady.value },
-  { id: 'questions', label: '资料库问答', disabled: navDisabled.value.includes('assistant') },
 ])
 
 const quickEntryCommands = computed(() => [
@@ -1331,10 +1321,9 @@ async function navigate(id: string) {
     case 'calendar': journalCalendarOpen.value = true; break
     case 'organize': await openOrganization(); break
     case 'review': reviewOpen.value = true; break
-    case 'questions': openQuestionsWorkspace(); break
     case 'timeline': openTimelineWorkspace(); break
     case 'chat':
-    case 'assistant': openConversationsWorkspace(); break
+    case 'assistant': void openAssistant(assistantContextTitle.value ? 'current' : 'knowledge'); break
     case 'auto': autoOrganizationOpen.value = true; break
     case 'reports':
       if (!reports.value) {
@@ -1423,8 +1412,6 @@ async function openAssistant(
   if (!isReady.value || fileTransferBusy.value || libraryWriteBusy.value) return
   if (!(await leaveWorkspacePage())) return
   management.value = null
-  questionsOpen.value = false
-  conversationsOpen.value = false
   assistantScope.value = scope === 'current' && !assistantContextTitle.value ? 'knowledge' : scope
   assistantInitialQuestion.value = initialQuestion
   assistantReturnFocus.value = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -2884,39 +2871,12 @@ function openTimelineWorkspace(): void {
   if (!isReady.value) {
     return
   }
-  questionsOpen.value = false
-  conversationsOpen.value = false
   summaryTarget.value = null
   memoryCandidateTarget.value = null
   timelineOpen.value = true
 }
 
-function openQuestionsWorkspace(): void {
-  if (!isReady.value || fileTransferBusy.value || libraryActionBusy.value || libraryWriteBusy.value) {
-    return
-  }
-  conversationsOpen.value = false
-  timelineOpen.value = false
-  summaryTarget.value = null
-  memoryCandidateTarget.value = null
-  questionsOpen.value = true
-}
-
-function openConversationsWorkspace(): void {
-  if (!isReady.value || fileTransferBusy.value || libraryActionBusy.value || libraryWriteBusy.value) {
-    return
-  }
-  questionsOpen.value = false
-  timelineOpen.value = false
-  summaryTarget.value = null
-  memoryCandidateTarget.value = null
-  navigationOpen.value = false
-  conversationsOpen.value = true
-}
-
 async function openQuestionSource(source: { entry_id: string; version: number | null }): Promise<void> {
-  questionsOpen.value = false
-  conversationsOpen.value = false
   if (!isReady.value) {
     setFeedback('本地服务暂不可用，未能打开引用条目。', 'error')
     return
@@ -2941,8 +2901,6 @@ function openSummaryWorkspace(): void {
   if (!current?.id || current.version === null || summaryUnavailableReason.value) {
     return
   }
-  questionsOpen.value = false
-  conversationsOpen.value = false
   timelineOpen.value = false
   memoryCandidateTarget.value = null
   summaryTarget.value = { entryId: current.id, version: current.version, privacyLevel: current.privacyLevel }
@@ -2957,8 +2915,6 @@ function openMemoryCandidateWorkspace(): void {
   ) {
     return
   }
-  questionsOpen.value = false
-  conversationsOpen.value = false
   timelineOpen.value = false
   summaryTarget.value = null
   memoryCandidateTarget.value = { entryId: current.id, version: current.version, privacyLevel: current.privacyLevel }
@@ -3731,8 +3687,6 @@ function resetLibraryState(): void {
   relationshipTarget.value = null
   timelineOpen.value = false
   journalCalendarOpen.value = false
-  questionsOpen.value = false
-  conversationsOpen.value = false
   cloudAuditOpen.value = false
   modelSettingsOpen.value = false
   autoOrganizationOpen.value = false
@@ -4967,31 +4921,15 @@ onBeforeUnmount(() => {
       @busy="organizationBusy = $event"
     />
 
-    <QuestionsWorkspace
-      v-if="questionsOpen"
-      @close="questionsOpen = false" @chat="navigate('chat')"
-      @open-source="openQuestionSource"
-      @saved="refreshLists"
-    />
-
     <Conversations
       v-if="assistantOpen"
       key="assistant-dock"
-      presentation="dock"
       :initial-scope="assistantScope"
       :initial-question="assistantInitialQuestion"
       :current-content-title="assistantContextTitle"
       :current-content-id="currentEntrySummary?.id || ''"
       :current-content-kind="currentEntrySummary?.kind"
       @close="closeAssistant"
-      @questions="conversationsOpen = false; assistantOpen = false; questionsOpen = true"
-      @open-source="openQuestionSource"
-      @saved="refreshLists"
-    />
-    <Conversations
-      v-else-if="conversationsOpen"
-      key="conversations-page"
-      @close="conversationsOpen = false" @questions="navigate('questions')"
       @open-source="openQuestionSource"
       @saved="refreshLists"
     />

@@ -1,14 +1,11 @@
 <script setup lang="ts">
-import { useWorkspacePage } from './workspacePage'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import OnlineSources from './OnlineSources.vue'
 import NavIcon from './NavIcon.vue'
 import { readAssistantPreferences } from './assistantPreferences'
 import {
   chatCancel,
-  chatDelete,
   chatGenerate,
-  chatList,
   chatPreview,
   chatProgress,
   chatRead,
@@ -16,7 +13,6 @@ import {
   type ChatMode,
   type ChatPreview,
   type ChatThread,
-  type ChatThreadSummary,
   type ChatTurn,
 } from './chat'
 import {
@@ -29,11 +25,9 @@ import {
   type QuestionSource,
 } from './workspace'
 
-type AssistantPresentation = 'page' | 'dock'
 type AssistantScope = 'current' | 'journal' | 'knowledge' | 'plain'
 
 const props = defineProps<{
-  presentation?: AssistantPresentation
   initialScope?: AssistantScope
   initialQuestion?: string
   currentContentTitle?: string
@@ -42,7 +36,6 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  questions: []
   close: []
   'open-source': [source: { entry_id: string; version: number }]
   saved: []
@@ -61,7 +54,6 @@ interface SavedNote {
   body: string
 }
 
-const showPage = useWorkspacePage('assistant')
 const dialog = ref<HTMLDialogElement | null>(null)
 const sourceDialog = ref<HTMLDialogElement | null>(null)
 const questionInput = ref<HTMLTextAreaElement | null>(null)
@@ -71,10 +63,6 @@ const scope = ref<AssistantScope>(
   props.initialScope ?? (props.currentContentTitle ? 'current' : 'knowledge'),
 )
 const mode = ref<ChatMode>(scope.value === 'plain' ? 'plain' : 'library')
-const threads = ref<ChatThreadSummary[]>([])
-const threadsLoading = ref(false)
-const threadsError = ref('')
-const listNotice = ref('')
 const activeThreadId = ref<string | null>(null)
 const activeThread = ref<ChatThread | null>(null)
 const threadLoading = ref(false)
@@ -98,10 +86,6 @@ const sendError = ref('')
 const questionError = ref('')
 const progressText = ref('')
 
-const deleteTargetId = ref<string | null>(null)
-const deleting = ref(false)
-const deleteError = ref('')
-
 const saveBusyKey = ref<string | null>(null)
 const saveErrors = ref<Record<string, string>>({})
 const savedNotes = ref<Record<string, SavedNote>>({})
@@ -111,10 +95,8 @@ const queueBusyKey = ref<string | null>(null)
 const queueErrors = ref<Record<string, string>>({})
 const queueNotices = ref<Record<string, string>>({})
 
-let threadsRequest = 0
 let threadRequest = 0
 let sendRequest = 0
-let deleteRequest = 0
 let noteRequest = 0
 let queueRequest = 0
 let progressTimer: ReturnType<typeof setTimeout> | undefined
@@ -136,15 +118,14 @@ const promptSuggestions = computed(() => {
 const busy = computed(() =>
   threadLoading.value ||
   sending.value ||
-  deleting.value ||
   Boolean(saveBusyKey.value) ||
   Boolean(queueBusyKey.value),
 )
-const modeThreads = computed(() => threads.value.filter((thread) => thread.mode === mode.value))
 const currentThread = computed(() =>
   activeThread.value && activeThread.value.mode === mode.value ? activeThread.value : null,
 )
 const turns = computed(() => currentThread.value?.turns ?? [])
+const currentThreadTitle = computed(() => turns.value[0]?.question.trim() || '当前对话')
 const blocked = computed(() => turns.value.some((turn) => turn.blocked))
 const fallbackProfile = computed(() => {
   const settings = modelSettings.value
@@ -152,12 +133,6 @@ const fallbackProfile = computed(() => {
   if (!settings || !id || id === (profileId.value || settings.assignments.question)) return null
   return settings.profiles.find(profile => profile.id === id) ?? null
 })
-const pendingDelete = computed(() =>
-  modeThreads.value.find((thread) => thread.id === deleteTargetId.value) ?? null,
-)
-const activeThreadSummary = computed(() =>
-  threads.value.find((thread) => thread.id === activeThreadId.value) ?? null,
-)
 const retrievalKind = computed<'journal' | 'note' | undefined>(() => {
   if (scope.value === 'journal') return 'journal'
   if (scope.value === 'knowledge') return 'note'
@@ -315,28 +290,8 @@ function resetConversation(): void {
   sendError.value = ''
   questionError.value = ''
   progressText.value = ''
-  listNotice.value = ''
-  deleteTargetId.value = null
-  deleteError.value = ''
   resetTurnActions()
   void nextTick(() => questionInput.value?.focus())
-}
-
-async function loadThreads(): Promise<void> {
-  const ticket = ++threadsRequest
-  threadsLoading.value = true
-  threadsError.value = ''
-  try {
-    const next = await chatList()
-    if (ticket !== threadsRequest) return
-    threads.value = next.threads
-  } catch (error) {
-    if (ticket === threadsRequest) {
-      threadsError.value = describeChatError(error, 'list')
-    }
-  } finally {
-    if (ticket === threadsRequest) threadsLoading.value = false
-  }
 }
 
 async function loadThread(id: string): Promise<void> {
@@ -367,7 +322,6 @@ function changeMode(next: ChatMode): void {
   if (busy.value || next === mode.value) return
   mode.value = next
   resetConversation()
-  void loadThreads()
 }
 
 function changeScope(next: AssistantScope): void {
@@ -387,63 +341,10 @@ function newConversation(): void {
   resetConversation()
 }
 
-async function openThread(thread: ChatThreadSummary): Promise<void> {
-  if (busy.value || thread.mode !== mode.value) return
-  resetConversation()
-  activeThreadId.value = thread.id
-  await loadThread(thread.id)
-  void nextTick(() => questionInput.value?.focus())
-}
-
-function selectThread(event: Event): void {
-  const id = (event.target as HTMLSelectElement).value
-  if (!id) {
-    newConversation()
-    return
-  }
-  if (id === activeThreadId.value) return
-  const thread = modeThreads.value.find((item) => item.id === id)
-  if (thread) void openThread(thread)
-}
-
 async function retryThread(): Promise<void> {
   const id = activeThreadId.value
   if (!id || busy.value) return
   await loadThread(id)
-}
-
-function askDelete(thread: ChatThreadSummary): void {
-  if (busy.value) return
-  deleteTargetId.value = thread.id
-  deleteError.value = ''
-}
-
-function dismissDelete(): void {
-  if (deleting.value) return
-  deleteTargetId.value = null
-  deleteError.value = ''
-}
-
-async function confirmDelete(): Promise<void> {
-  const id = deleteTargetId.value
-  if (!id || deleting.value) return
-  const ticket = ++deleteRequest
-  deleting.value = true
-  deleteError.value = ''
-  try {
-    await chatDelete(id)
-    if (ticket !== deleteRequest) return
-    threads.value = threads.value.filter((thread) => thread.id !== id)
-    if (activeThreadId.value === id) resetConversation()
-    deleteTargetId.value = null
-    listNotice.value = '对话已删除；云端发送审计记录仍保留。'
-  } catch (error) {
-    if (ticket === deleteRequest) {
-      deleteError.value = describeChatError(error, 'delete')
-    }
-  } finally {
-    if (ticket === deleteRequest) deleting.value = false
-  }
 }
 
 function previewBlocker(current: ChatPreview, currentMode: ChatMode): string {
@@ -492,7 +393,6 @@ async function sourceBlockMessage(
 }
 
 function handleQuestionKeydown(event: KeyboardEvent): void {
-  if (props.presentation !== 'dock') return
   if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return
   event.preventDefault()
   if (!busy.value && question.value.trim()) void sendQuestion()
@@ -585,14 +485,12 @@ async function sendQuestion(): Promise<void> {
     keywords.value = ''
     sendError.value = ''
     progressText.value = ''
-    void loadThreads()
     void nextTick(() => questionInput.value?.focus())
   } catch (error) {
     if (ticket !== sendRequest) return
     activePreviewId = null
     sendError.value = describeChatError(error, stage)
     progressText.value = ''
-    if (stage === 'generate') void loadThreads()
     const code = workspaceErrorText(error)
     if (
       activeThreadId.value &&
@@ -811,7 +709,7 @@ async function queueTurnMemory(turn: ChatTurn, index: number): Promise<void> {
 function closeDialog(): void {
   if (sending.value) return
   const element = dialog.value
-  if (props.presentation === 'dock' && element?.open) {
+  if (element?.open) {
     if (element.classList.contains('is-closing')) return
     element.classList.add('is-closing')
     window.setTimeout(() => element.close(), 160)
@@ -825,10 +723,8 @@ function handleCancel(event: Event): void {
     event.preventDefault()
     return
   }
-  if (props.presentation === 'dock') {
-    event.preventDefault()
-    closeDialog()
-  }
+  event.preventDefault()
+  closeDialog()
 }
 
 function usePrompt(prompt: string): void {
@@ -851,20 +747,16 @@ watch([question, keywords, webIds], () => {
 })
 
 onMounted(() => {
-  if (props.presentation === 'dock') dialog.value?.show()
-  else showPage(dialog.value)
+  dialog.value?.show()
   void nextTick(() => questionInput.value?.focus())
-  void loadThreads()
   void getModelSettings()
     .then((settings) => { modelSettings.value = settings })
     .catch(() => undefined)
 })
 
 onBeforeUnmount(() => {
-  threadsRequest += 1
   threadRequest += 1
   sendRequest += 1
-  deleteRequest += 1
   noteRequest += 1
   queueRequest += 1
   stopProgress()
@@ -876,27 +768,26 @@ onBeforeUnmount(() => {
   <Teleport to="body">
     <dialog
       ref="dialog"
-      class="confirmation-dialog conversations-dialog"
-      :class="{ 'conversations-dialog--dock': presentation === 'dock' }"
+      class="confirmation-dialog conversations-dialog conversations-dialog--dock"
       aria-labelledby="conversations-title"
       @close="emit('close')"
       @cancel="handleCancel"
     >
       <header class="dialog__header">
         <h2 id="conversations-title">
-          <NavIcon v-if="presentation === 'dock'" name="assistant" class="assistant-dock-mark" />
-          <span>{{ presentation === 'dock' ? '问问知迹' : 'AI 助手' }}</span>
+          <NavIcon name="assistant" class="assistant-dock-mark" />
+          <span>问问知迹</span>
         </h2>
-        <button class="button switch-assistant" :disabled="busy" @click="emit('questions')">
-          <NavIcon name="search" />
-          资料库问答
+        <button type="button" class="button assistant-new-chat" :disabled="busy" @click="newConversation">
+          <NavIcon name="plus" />
+          新建对话
         </button>
         <button type="button" class="assistant-close" :disabled="sending" aria-label="关闭" title="关闭" @click="closeDialog">
           <NavIcon name="x" />
         </button>
       </header>
 
-      <div v-if="presentation === 'dock'" class="assistant-dock-scope" aria-label="提问范围">
+      <div class="assistant-dock-scope" aria-label="提问范围">
         <div class="assistant-dock-scope__pills" role="group" aria-label="范围选择">
           <button type="button" :aria-pressed="scope === 'current'" :disabled="busy || !currentContentTitle" @click="changeScope('current')">
             当前内容
@@ -917,104 +808,6 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="conversations-body">
-        <aside class="conversations-history" aria-label="对话历史">
-          <div class="conversations-modes" role="group" aria-label="对话模式">
-            <button
-              type="button"
-              :aria-pressed="mode === 'plain'"
-              :disabled="busy"
-              @click="changeMode('plain')"
-            >
-              普通对话
-            </button>
-            <button
-              type="button"
-              :aria-pressed="mode === 'library'"
-              :disabled="busy"
-              @click="changeMode('library')"
-            >
-              资料库对话
-            </button>
-          </div>
-          <p class="conversations-hint">
-            {{ mode === 'plain'
-              ? '普通对话只使用本会话内容，不读取资料库。'
-              : '资料库对话只使用你勾选的普通来源，不使用私人或高度私密原文。' }}
-          </p>
-          <p class="conversations-hint conversations-privacy-hint">
-            对话历史仅保存在本机资料库；云端发送审计记录单独保留。
-          </p>
-          <div class="conversations-compact-history">
-            <label>
-              <span>当前对话</span>
-              <select :value="activeThreadId ?? ''" :disabled="busy" @change="selectThread">
-                <option value="">新对话</option>
-                <option v-for="thread in modeThreads" :key="thread.id" :value="thread.id">
-                  {{ thread.title || '未命名对话' }} · {{ thread.count }} 轮
-                </option>
-              </select>
-            </label>
-            <div>
-              <button type="button" class="button" :disabled="busy" @click="newConversation">新建</button>
-              <button v-if="activeThreadSummary" type="button" class="button" :disabled="busy"
-                @click="askDelete(activeThreadSummary)">删除</button>
-            </div>
-          </div>
-          <button type="button" class="button button--primary conversations-new" :disabled="busy" @click="newConversation">
-            新建{{ mode === 'plain' ? '普通' : '资料库' }}对话
-          </button>
-          <p v-if="listNotice" class="conversations-notice" role="status">{{ listNotice }}</p>
-
-          <p v-if="threadsLoading" class="conversations-status" role="status">正在读取对话历史…</p>
-          <div v-else-if="threadsError" class="conversations-error" role="alert">
-            <p>{{ threadsError }}</p>
-            <button type="button" class="button" @click="loadThreads">重试</button>
-          </div>
-          <ul v-else-if="modeThreads.length" class="conversations-thread-list" aria-label="历史对话">
-            <li
-              v-for="thread in modeThreads"
-              :key="thread.id"
-              :class="{ 'conversations-thread--active': thread.id === activeThreadId }"
-            >
-              <button
-                type="button"
-                class="conversations-thread"
-                :disabled="busy"
-                @click="openThread(thread)"
-              >
-                <strong>{{ thread.title || '未命名对话' }}</strong>
-                <span>{{ formatDateTime(thread.updated_at) }} · {{ thread.count }} 轮</span>
-              </button>
-              <button
-                type="button"
-                class="button conversations-thread-delete"
-                :disabled="busy"
-                :aria-label="`删除对话 ${thread.title || '未命名对话'}`"
-                @click="askDelete(thread)"
-              >
-                删除
-              </button>
-            </li>
-          </ul>
-          <p v-else class="conversations-hint">
-            还没有{{ mode === 'plain' ? '普通' : '资料库' }}对话。发送问题后，收到回答会创建会话。
-          </p>
-
-          <div v-if="pendingDelete" class="conversations-delete" role="alertdialog" aria-labelledby="conversations-delete-title">
-            <p id="conversations-delete-title" class="conversations-delete__title">
-              删除「{{ pendingDelete?.title || '未命名对话' }}」？
-            </p>
-            <p>对话历史会从本机移除，但云端发送审计记录会保留。</p>
-            <p v-if="deleteError" class="conversations-error-text" role="alert">{{ deleteError }}</p>
-            <div class="conversations-delete__actions">
-              <button type="button" class="button" :disabled="deleting" @click="dismissDelete">取消</button>
-              <button type="button" class="button button--danger" :disabled="deleting" @click="confirmDelete">
-                {{ deleting ? '正在删除…' : '确认删除' }}
-              </button>
-            </div>
-          </div>
-        </aside>
-
         <section class="conversations-main" aria-label="当前对话">
           <p v-if="threadLoading" class="conversations-status" role="status">正在读取对话…</p>
           <div v-else-if="threadError" class="conversations-error" role="alert">
@@ -1027,7 +820,7 @@ onBeforeUnmount(() => {
 
           <template v-else>
             <header v-if="currentThread" class="conversations-current">
-              <h3>{{ activeThreadSummary?.title || '当前对话' }}</h3>
+              <h3>{{ currentThreadTitle }}</h3>
               <p class="conversations-hint">
                 {{ currentThread?.mode === 'plain' ? '普通对话' : '资料库对话' }} · {{ turns.length }} 轮 · 历史仅保存在本机
               </p>
@@ -1172,7 +965,7 @@ onBeforeUnmount(() => {
                 <form class="conversations-ask" @submit.prevent="sendQuestion">
                   <div class="conversations-composer-card">
                     <label class="conversations-field" for="conversations-question">
-                      <span :class="{ 'visually-hidden': presentation === 'dock' }">问题</span>
+                      <span class="visually-hidden">问题</span>
                       <textarea
                         id="conversations-question"
                         ref="questionInput"
@@ -1201,7 +994,7 @@ onBeforeUnmount(() => {
                     </div>
                   </div>
                   <p id="conversations-question-hint" class="conversations-hint" :class="{ 'visually-hidden': !showQuestionGuide }">
-                    {{ questionLength }}/{{ QUESTION_LIMIT }} · {{ presentation === 'dock' ? 'Enter 发送，Shift+Enter 换行 · ' : '' }}发送时会自动检查来源、模型与费用。
+                    {{ questionLength }}/{{ QUESTION_LIMIT }} · Enter 发送，Shift+Enter 换行 · 发送时会自动检查来源、模型与费用。
                   </p>
                   <p v-if="questionError" id="conversations-question-error" class="conversations-error-text" role="alert">
                     {{ questionError }}
@@ -1354,7 +1147,8 @@ onBeforeUnmount(() => {
   background: var(--active);
   color: var(--text);
 }
-.conversations-dialog--dock .switch-assistant {
+.conversations-dialog--dock .assistant-new-chat {
+  margin-left: auto;
   min-height: 28px;
   padding: 0 8px;
   border: 0;
@@ -1363,7 +1157,7 @@ onBeforeUnmount(() => {
   color: var(--muted);
   font-size: 11px;
 }
-.conversations-dialog--dock .switch-assistant:hover:not(:disabled) {
+.conversations-dialog--dock .assistant-new-chat:hover:not(:disabled) {
   background: var(--active);
   color: var(--text);
 }
@@ -1425,14 +1219,12 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 .conversations-dialog--dock .conversations-body {
+  display: grid;
   min-height: 0;
   flex: 1;
   grid-template-columns: 1fr;
   overflow: hidden;
   padding: 0;
-}
-.conversations-dialog--dock .conversations-history {
-  display: none;
 }
 .conversations-dialog--dock .conversations-main {
   display: flex;
@@ -1441,103 +1233,7 @@ onBeforeUnmount(() => {
   overflow: hidden;
   padding: 12px 14px 14px;
 }
-.conversations-dialog--dock .switch-assistant {
-  margin-left: auto;
-}
 .conversations-dialog .dialog__header { flex: none; }
-.conversations-body {
-  display: grid;
-  grid-template-columns: minmax(12rem, 16rem) minmax(0, 1fr);
-  flex: 1;
-  min-height: 0;
-  overflow: hidden;
-}
-.conversations-history {
-  min-height: 0;
-  overflow: auto;
-  padding: 12px;
-  border-right: 1px solid var(--line);
-  background: var(--sidebar);
-}
-.conversations-main {
-  min-height: 0;
-  overflow: auto;
-  padding: 12px 16px 16px;
-  scrollbar-gutter: stable;
-}
-.conversations-modes {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-.conversations-modes button {
-  flex: 1 1 6rem;
-  padding: 5px 8px;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  background: var(--surface);
-  color: var(--text);
-  cursor: pointer;
-}
-.conversations-modes button[aria-pressed="true"] {
-  border-color: var(--accent);
-  background: var(--active);
-  color: var(--accent);
-  font-weight: 600;
-}
-.conversations-compact-history { display: none; }
-.conversations-new { width: 100%; margin-top: 8px; }
-.conversations-thread-list {
-  display: grid;
-  gap: 4px;
-  margin: 10px 0 0;
-  padding: 0;
-  list-style: none;
-}
-.conversations-thread-list li {
-  display: flex;
-  gap: 4px;
-  align-items: stretch;
-}
-.conversations-thread-list li + li { border-top: 1px solid var(--line); padding-top: 4px; }
-.conversations-thread {
-  display: grid;
-  flex: 1;
-  min-width: 0;
-  gap: 2px;
-  padding: 7px 8px;
-  border: 1px solid transparent;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--text);
-  text-align: left;
-  cursor: pointer;
-}
-.conversations-thread:hover:not(:disabled) { background: var(--surface); }
-.conversations-thread strong,
-.conversations-thread span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.conversations-thread span { color: var(--muted); font-size: 12px; }
-.conversations-thread--active .conversations-thread {
-  border-color: color-mix(in srgb, var(--accent) 24%, var(--line));
-  background: var(--active);
-  color: var(--accent);
-  box-shadow: inset 3px 0 var(--accent);
-}
-.conversations-thread-delete { flex: none; align-self: center; }
-.conversations-delete {
-  margin-top: 10px;
-  padding: 9px;
-  border: 1px solid var(--error-line);
-  border-radius: 4px;
-  background: var(--error-bg);
-}
-.conversations-delete p { margin: 0 0 6px; overflow-wrap: anywhere; }
-.conversations-delete__title { font-weight: 650; }
-.conversations-delete__actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .conversations-main h3 {
   margin: 0 0 8px;
   font-size: 14px;
@@ -1900,63 +1596,11 @@ onBeforeUnmount(() => {
   background: var(--error-bg);
 }
 .conversations-blocked p { margin: 0 0 8px; overflow-wrap: anywhere; }
-.button--danger {
-  border-color: var(--error);
-  background: var(--error);
-  color: var(--on-accent);
-}
-.button--danger:hover:not(:disabled) { filter: brightness(0.92); }
 @media (max-width: 760px) {
   .confirmation-dialog.conversations-dialog--dock {
     inset: calc(var(--topbar) + 8px) 8px calc(var(--foot) + 8px) 8px;
     width: auto;
     border-radius: 14px;
   }
-  .confirmation-dialog.conversations-dialog {
-    width: calc(100vw - 1rem);
-    max-height: calc(100dvh - 1rem);
-  }
-  .conversations-body {
-    display: block;
-    overflow: visible;
-  }
-  .conversations-history {
-    max-height: none;
-    overflow: visible;
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
-  }
-  .conversations-compact-history {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    align-items: end;
-    gap: 8px;
-    margin-top: 10px;
-  }
-  .conversations-compact-history label { display: grid; gap: 4px; min-width: 0; }
-  .conversations-compact-history label span { color: var(--muted); font-size: 12px; }
-  .conversations-compact-history select {
-    width: 100%;
-    min-width: 0;
-    min-height: 34px;
-    padding: 5px 8px;
-    border: 1px solid var(--border);
-    border-radius: 9px;
-    background: var(--surface);
-    color: var(--text);
-  }
-  .conversations-compact-history > div {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-  }
-  .conversations-new,
-  .conversations-thread-list,
-  .conversations-privacy-hint { display: none; }
-  .conversations-main {
-    padding: 12px 0 14px;
-    overflow: visible;
-  }
-  .conversations-compose { padding: 12px; }
 }
 </style>
