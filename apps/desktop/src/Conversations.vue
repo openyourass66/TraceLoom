@@ -477,6 +477,13 @@ async function currentContentBlockMessage(currentScope: AssistantScope): Promise
   return SOURCE_BLOCK_MESSAGE
 }
 
+function handleQuestionKeydown(event: KeyboardEvent): void {
+  if (props.presentation !== 'dock') return
+  if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return
+  event.preventDefault()
+  if (!busy.value && question.value.trim()) void sendQuestion()
+}
+
 async function sendQuestion(): Promise<void> {
   if (busy.value || blocked.value) return
   const text = question.value.trim()
@@ -861,7 +868,10 @@ onBeforeUnmount(() => {
       @cancel="handleCancel"
     >
       <header class="dialog__header">
-        <h2 id="conversations-title">{{ presentation === 'dock' ? '问问知迹' : 'AI 助手' }}</h2>
+        <h2 id="conversations-title">
+          <NavIcon v-if="presentation === 'dock'" name="assistant" class="assistant-dock-mark" />
+          <span>{{ presentation === 'dock' ? '问问知迹' : 'AI 助手' }}</span>
+        </h2>
         <button class="button switch-assistant" :disabled="busy" @click="emit('questions')">
           <NavIcon name="search" />
           资料库问答
@@ -872,20 +882,23 @@ onBeforeUnmount(() => {
       </header>
 
       <div v-if="presentation === 'dock'" class="assistant-dock-scope" aria-label="提问范围">
-        <span>正在问：</span>
-        <button type="button" :aria-pressed="scope === 'current'" :disabled="busy || !currentContentTitle" @click="changeScope('current')">
-          当前内容
-        </button>
-        <button type="button" :aria-pressed="scope === 'journal'" :disabled="busy" @click="changeScope('journal')">
-          全部日记
-        </button>
-        <button type="button" :aria-pressed="scope === 'knowledge'" :disabled="busy" @click="changeScope('knowledge')">
-          知识库
-        </button>
-        <button type="button" :aria-pressed="scope === 'plain'" :disabled="busy" @click="changeScope('plain')">
-          仅对话
-        </button>
-        <strong v-if="scope === 'current' && currentContentTitle">{{ currentContentTitle }}</strong>
+        <div class="assistant-dock-scope__pills" role="group" aria-label="范围选择">
+          <button type="button" :aria-pressed="scope === 'current'" :disabled="busy || !currentContentTitle" @click="changeScope('current')">
+            当前内容
+          </button>
+          <button type="button" :aria-pressed="scope === 'journal'" :disabled="busy" @click="changeScope('journal')">
+            全部日记
+          </button>
+          <button type="button" :aria-pressed="scope === 'knowledge'" :disabled="busy" @click="changeScope('knowledge')">
+            知识库
+          </button>
+          <button type="button" :aria-pressed="scope === 'plain'" :disabled="busy" @click="changeScope('plain')">
+            仅对话
+          </button>
+        </div>
+        <span v-if="scope === 'current' && currentContentTitle" class="assistant-dock-context" :title="currentContentTitle">
+          当前：<strong>{{ currentContentTitle }}</strong>
+        </span>
       </div>
 
       <div class="conversations-body">
@@ -1142,40 +1155,42 @@ onBeforeUnmount(() => {
 
               <template v-else>
                 <form class="conversations-ask" @submit.prevent="sendQuestion">
-                  <label class="conversations-field" for="conversations-question">
-                    <span>问题</span>
-                    <textarea
-                      id="conversations-question"
-                      ref="questionInput"
-                      v-model="question"
-                      rows="2"
-                      maxlength="500"
-                      autocomplete="off"
-                      :placeholder="mode === 'plain'
-                        ? '例如：帮我把这个想法整理成三步。'
-                        : '例如：我关于旅行的想法有哪些变化？'"
-                      :disabled="busy"
-                      :aria-invalid="questionError ? 'true' : undefined"
-                      :aria-describedby="questionError ? 'conversations-question-error' : 'conversations-question-hint'"
-                    ></textarea>
-                  </label>
+                  <div class="conversations-composer-card">
+                    <label class="conversations-field" for="conversations-question">
+                      <span :class="{ 'visually-hidden': presentation === 'dock' }">问题</span>
+                      <textarea
+                        id="conversations-question"
+                        ref="questionInput"
+                        v-model="question"
+                        rows="2"
+                        maxlength="500"
+                        autocomplete="off"
+                        :placeholder="mode === 'plain'
+                          ? '输入想法，例如：帮我整理成三步…'
+                          : '问问知迹，例如：我关于旅行的想法有哪些变化？'"
+                        :disabled="busy"
+                        :aria-invalid="questionError ? 'true' : undefined"
+                        :aria-describedby="questionError ? 'conversations-question-error' : 'conversations-question-hint'"
+                        @keydown="handleQuestionKeydown"
+                      ></textarea>
+                    </label>
+                    <div class="conversations-actions">
+                      <button type="button" class="button conversations-sources-trigger" :disabled="busy" @click="openSources">
+                        <NavIcon name="search" />
+                        添加来源
+                        <span v-if="webIds.length" class="conversations-source-count">联网 {{ webIds.length }}</span>
+                      </button>
+                      <button type="submit" class="button button--primary conversations-send" :disabled="busy">
+                        {{ sending ? '发送中…' : '发送' }}
+                      </button>
+                    </div>
+                  </div>
                   <p id="conversations-question-hint" class="conversations-hint" :class="{ 'visually-hidden': !showQuestionGuide }">
-                    {{ questionLength }}/{{ QUESTION_LIMIT }} · 发送时会自动检查来源、模型与费用。
+                    {{ questionLength }}/{{ QUESTION_LIMIT }} · {{ presentation === 'dock' ? 'Enter 发送，Shift+Enter 换行 · ' : '' }}发送时会自动检查来源、模型与费用。
                   </p>
                   <p v-if="questionError" id="conversations-question-error" class="conversations-error-text" role="alert">
                     {{ questionError }}
                   </p>
-
-                  <div class="conversations-actions">
-                    <button type="submit" class="button button--primary" :disabled="busy">
-                      {{ sending ? '正在发送…' : '发送' }}
-                    </button>
-                    <button type="button" class="button" :disabled="busy" @click="openSources">
-                      <NavIcon name="search" />
-                      添加来源
-                      <span v-if="webIds.length" class="conversations-source-count">联网 {{ webIds.length }}</span>
-                    </button>
-                  </div>
                 </form>
 
                 <div v-if="sendError" class="conversations-error" role="alert">
@@ -1250,39 +1265,68 @@ onBeforeUnmount(() => {
 .confirmation-dialog.conversations-dialog--dock {
   position: fixed;
   z-index: 30;
-  inset: var(--topbar) 0 0 auto;
-  width: min(430px, calc(100vw - 56px));
+  inset: calc(var(--topbar) + 12px) 14px calc(var(--foot) + 12px) auto;
+  width: min(396px, calc(100vw - 28px));
   height: auto;
   max-height: none;
   margin: 0;
-  border-width: 0 0 0 1px;
-  border-radius: 0;
-  box-shadow: -18px 0 56px rgb(30 40 39 / 20%);
+  border: 1px solid color-mix(in srgb, var(--line-strong, var(--line)) 76%, transparent);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--panel, var(--surface)) 96%, var(--paper, var(--surface)));
+  backdrop-filter: blur(14px);
+  box-shadow:
+    0 12px 32px rgb(36 31 24 / 10%),
+    0 2px 6px rgb(36 31 24 / 5%);
+  overflow: hidden;
+}
+:global(:root[data-mode="dark"]) .confirmation-dialog.conversations-dialog--dock {
+  border-color: color-mix(in srgb, var(--line-strong, var(--line)) 86%, transparent);
+  background: color-mix(in srgb, var(--panel, var(--surface)) 94%, var(--paper, var(--surface)));
+  box-shadow:
+    0 14px 36px rgb(0 0 0 / 34%),
+    0 2px 8px rgb(0 0 0 / 20%);
 }
 .conversations-dialog--dock[open] {
-  animation: assistant-dock-in 230ms cubic-bezier(.2, .8, .2, 1) both;
+  animation: assistant-dock-in 210ms cubic-bezier(.2, .8, .2, 1) both;
 }
 .conversations-dialog--dock.is-closing {
-  animation: assistant-dock-out 160ms ease-in both;
+  animation: assistant-dock-out 150ms ease-in both;
   pointer-events: none;
 }
 @keyframes assistant-dock-in {
-  from { opacity: 0; transform: translate3d(22px, 0, 0); }
-  to { opacity: 1; transform: translate3d(0, 0, 0); }
+  from { opacity: 0; transform: translate3d(14px, 0, 0) scale(.988); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
 }
 @keyframes assistant-dock-out {
-  from { opacity: 1; transform: translate3d(0, 0, 0); }
-  to { opacity: 0; transform: translate3d(18px, 0, 0); }
+  from { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  to { opacity: 0; transform: translate3d(12px, 0, 0) scale(.99); }
 }
 .conversations-dialog--dock .dialog__header {
-  min-height: 58px;
-  padding-inline: 16px 12px;
-  background: var(--paper, var(--surface));
+  min-height: 48px;
+  gap: 6px;
+  padding: 10px 10px 8px 16px;
+  border-bottom: 0;
+  background: transparent;
+}
+.conversations-dialog--dock .dialog__header h2 {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: .02em;
+}
+.conversations-dialog--dock .dialog__header h2::before {
+  display: none;
+}
+.assistant-dock-mark {
+  color: var(--accent);
+  opacity: .88;
 }
 .dialog__header .assistant-close {
   display: grid;
-  width: 34px;
-  min-height: 34px;
+  width: 30px;
+  min-height: 30px;
   flex: none;
   padding: 0;
   place-items: center;
@@ -1296,44 +1340,71 @@ onBeforeUnmount(() => {
   color: var(--text);
 }
 .conversations-dialog--dock .switch-assistant {
+  min-height: 28px;
+  padding: 0 8px;
   border: 0;
+  border-radius: 8px;
   background: transparent;
   color: var(--muted);
   font-size: 11px;
 }
+.conversations-dialog--dock .switch-assistant:hover:not(:disabled) {
+  background: var(--active);
+  color: var(--text);
+}
 .assistant-dock-scope {
-  display: flex;
+  display: grid;
   flex: none;
+  gap: 6px;
+  padding: 2px 16px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 72%, transparent);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+}
+.assistant-dock-scope__pills {
+  display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
-  padding: 9px 16px;
-  border-bottom: 1px solid var(--line);
-  background: var(--panel, var(--sidebar));
-  color: var(--muted);
-  font-size: 11px;
+  gap: 4px;
 }
-.assistant-dock-scope > span { margin-right: 2px; }
 .assistant-dock-scope button {
-  min-height: 27px;
-  padding: 3px 8px;
-  border: 1px solid var(--line);
+  min-height: 25px;
+  padding: 2px 9px;
+  border: 1px solid transparent;
   border-radius: 999px;
-  background: var(--paper, var(--surface));
+  background: color-mix(in srgb, var(--paper, var(--surface)) 70%, transparent);
   color: var(--muted);
   font-size: 11px;
+  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+.assistant-dock-scope button:hover:not(:disabled):not([aria-pressed="true"]) {
+  border-color: color-mix(in srgb, var(--line) 90%, transparent);
+  background: var(--paper, var(--surface));
+  color: var(--text);
 }
 .assistant-dock-scope button[aria-pressed="true"] {
-  border-color: color-mix(in srgb, var(--accent) 28%, var(--line));
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--line));
   background: var(--active);
   color: var(--accent);
-  font-weight: 650;
+  font-weight: 600;
 }
-.assistant-dock-scope strong {
-  width: 100%;
+.assistant-dock-context {
+  display: inline-flex;
+  max-width: 100%;
+  width: fit-content;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--paper-deep, var(--sidebar)) 82%, transparent);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+.assistant-dock-context strong {
   overflow: hidden;
   color: var(--text);
-  font-size: 11px;
   font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1353,7 +1424,7 @@ onBeforeUnmount(() => {
   min-height: 0;
   flex-direction: column;
   overflow: hidden;
-  padding: 14px 16px 18px;
+  padding: 12px 14px 14px;
 }
 .conversations-dialog--dock .switch-assistant {
   margin-left: auto;
@@ -1464,11 +1535,13 @@ onBeforeUnmount(() => {
   gap: 10px;
 }
 .conversations-dialog--dock .conversations-turns {
+  display: flex;
+  flex-direction: column;
   min-height: 0;
   flex: 1;
-  align-content: start;
+  gap: 10px;
   overflow: auto;
-  padding-right: 4px;
+  padding-right: 2px;
   scrollbar-gutter: stable;
 }
 .conversations-turn {
@@ -1579,28 +1652,32 @@ onBeforeUnmount(() => {
 .conversations-empty-state {
   display: grid;
   justify-items: start;
-  gap: 9px;
-  padding: 22px 4px;
+  gap: 8px;
+  padding: 18px 4px;
+}
+.conversations-dialog--dock .conversations-empty-state {
+  margin-top: auto;
+  padding: 12px 2px 4px;
 }
 .conversations-empty-state__mark {
   display: grid;
-  width: 38px;
-  height: 38px;
+  width: 34px;
+  height: 34px;
   place-items: center;
-  border-radius: 11px;
+  border-radius: 10px;
   background: var(--active);
   color: var(--accent);
 }
 .conversations-empty-state h3 {
   margin: 2px 0 0;
-  font: 650 16px/1.4 var(--serif);
+  font: 650 15px/1.4 var(--serif);
 }
 .conversations-empty-state p {
   max-width: 34em;
   margin: 0;
   color: var(--muted);
   font-size: 12px;
-  line-height: 1.65;
+  line-height: 1.6;
 }
 .conversations-suggestions {
   display: grid;
@@ -1610,14 +1687,15 @@ onBeforeUnmount(() => {
 }
 .conversations-suggestions button {
   width: 100%;
-  padding: 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--paper) 72%, transparent);
+  padding: 8px 11px;
+  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--paper, var(--surface)) 78%, transparent);
   color: var(--muted);
-  font-size: 11px;
-  line-height: 1.5;
+  font-size: 12px;
+  line-height: 1.45;
   text-align: left;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 .conversations-suggestions button:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--accent) 28%, var(--line));
@@ -1634,17 +1712,35 @@ onBeforeUnmount(() => {
 .conversations-dialog--dock .conversations-compose {
   flex: none;
   margin-top: 10px;
-  padding: 12px 0 0;
+  padding: 0;
   border: 0;
-  border-top: 1px solid var(--line);
   border-radius: 0;
   background: transparent;
 }
 .conversations-ask { margin: 0; }
+.conversations-composer-card {
+  display: grid;
+  gap: 0;
+}
+.conversations-dialog--dock .conversations-composer-card {
+  padding: 10px 10px 8px;
+  border: 1px solid color-mix(in srgb, var(--line-strong, var(--line)) 78%, var(--line));
+  border-radius: 14px;
+  background: var(--paper, var(--surface));
+  box-shadow: var(--shadow-sm, 0 1px 2px rgb(45 39 30 / 5%));
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+.conversations-dialog--dock .conversations-composer-card:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 52%, var(--line));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent);
+}
 .conversations-field {
   display: grid;
   gap: 4px;
   margin-top: 6px;
+}
+.conversations-dialog--dock .conversations-field {
+  margin-top: 0;
 }
 .conversations-field span { color: var(--muted); font-size: 13px; }
 .conversations-field textarea,
@@ -1662,6 +1758,17 @@ onBeforeUnmount(() => {
   resize: vertical;
 }
 .conversations-field textarea { min-height: 4.2rem; max-height: 12rem; }
+.conversations-dialog--dock .conversations-composer-card .conversations-field textarea {
+  min-height: 3.4rem;
+  max-height: 9.5rem;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  outline: none;
+  resize: none;
+}
 .conversations-field textarea[aria-invalid="true"] { border-color: var(--error); }
 .conversations-actions {
   display: flex;
@@ -1670,12 +1777,39 @@ onBeforeUnmount(() => {
   gap: 8px;
   margin-top: 8px;
 }
+.conversations-dialog--dock .conversations-actions {
+  justify-content: space-between;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+}
 .conversations-actions .button {
   display: inline-flex;
   align-items: center;
   gap: 5px;
 }
 .conversations-actions .button--primary { min-width: 132px; justify-content: center; }
+.conversations-dialog--dock .conversations-sources-trigger {
+  min-height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+}
+.conversations-dialog--dock .conversations-sources-trigger:hover:not(:disabled) {
+  background: var(--active);
+  color: var(--text);
+}
+.conversations-dialog--dock .conversations-send {
+  min-width: 0;
+  min-height: 28px;
+  padding: 0 14px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+}
 .conversations-source-count {
   padding: 0 5px;
   border-radius: 999px;
@@ -1758,6 +1892,11 @@ onBeforeUnmount(() => {
 }
 .button--danger:hover:not(:disabled) { filter: brightness(0.92); }
 @media (max-width: 760px) {
+  .confirmation-dialog.conversations-dialog--dock {
+    inset: calc(var(--topbar) + 8px) 8px calc(var(--foot) + 8px) 8px;
+    width: auto;
+    border-radius: 14px;
+  }
   .confirmation-dialog.conversations-dialog {
     width: calc(100vw - 1rem);
     max-height: calc(100dvh - 1rem);

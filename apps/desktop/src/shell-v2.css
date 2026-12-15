@@ -328,21 +328,21 @@ body::after {
 }
 
 @keyframes assistant-panel-in {
-  from { opacity: 0; transform: translate3d(22px, 0, 0); }
-  to { opacity: 1; transform: translate3d(0, 0, 0); }
+  from { opacity: 0; transform: translate3d(14px, 0, 0) scale(.988); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
 }
 
 @keyframes assistant-panel-out {
-  from { opacity: 1; transform: translate3d(0, 0, 0); }
-  to { opacity: 0; transform: translate3d(18px, 0, 0); }
+  from { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  to { opacity: 0; transform: translate3d(12px, 0, 0) scale(.99); }
 }
 
 :root[data-motion="full"] dialog.conversations-dialog--dock[open] {
-  animation: assistant-panel-in 230ms cubic-bezier(.2, .8, .2, 1) both !important;
+  animation: assistant-panel-in 210ms cubic-bezier(.2, .8, .2, 1) both !important;
 }
 
 :root[data-motion="full"] dialog.conversations-dialog--dock[open].is-closing {
-  animation: assistant-panel-out 160ms ease-in both !important;
+  animation: assistant-panel-out 150ms ease-in both !important;
   pointer-events: none;
 }
 
