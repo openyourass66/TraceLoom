@@ -11,7 +11,7 @@ import {
   ref,
   watch,
 } from 'vue'
-import type { RichFormatAction } from './RichTextEditor.vue'
+import type { RichFormatAction, RichFormatState } from './RichTextEditor.vue'
 
 const props = withDefaults(defineProps<{
   modelValue: string
@@ -25,6 +25,7 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{
   'update:modelValue': [value: string]
+  'formatState': [state: RichFormatState]
 }>()
 
 const md = new MarkdownIt({
@@ -69,6 +70,17 @@ defineExpose({ focus, format })
 watch(
   () => props.mode,
   (mode) => {
+    if (mode !== 'rich') {
+      emit('formatState', {
+        heading: false,
+        bold: false,
+        italic: false,
+        code: false,
+        bullet: false,
+        ordered: false,
+        quote: false,
+      })
+    }
     if (mode === 'source') {
       void nextTick(() => view?.requestMeasure())
     }
@@ -153,6 +165,7 @@ onBeforeUnmount(() => {
       :placeholder="placeholder"
       :autofocus="autofocus"
       @update:model-value="emit('update:modelValue', $event)"
+      @format-state="emit('formatState', $event)"
     />
     <div v-if="mode === 'preview'" class="markdown-preview" role="region" aria-label="Markdown 预览">
       <div v-if="previewHtml" class="md-preview" v-html="previewHtml"></div>

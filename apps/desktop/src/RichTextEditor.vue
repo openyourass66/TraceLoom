@@ -5,6 +5,7 @@ import { history } from '@milkdown/kit/plugin/history'
 import { listener, listenerConfigCtx, listenerCtx } from '@milkdown/kit/plugin/listener'
 import {
   commonmark,
+  getCommonmarkFormat,
   imageSchema,
   toggleBlockquoteCommand,
   toggleBulletListCommand,
@@ -12,13 +13,13 @@ import {
   toggleInlineCodeCommand,
   toggleOrderedListCommand,
   toggleStrongCommand,
+  turnIntoTextCommand,
   wrapInHeadingCommand,
 } from '@milkdown/kit/preset/commonmark'
 import { gfm } from '@milkdown/kit/preset/gfm'
 import { callCommand, getMarkdown, setMarkdown } from '@milkdown/kit/utils'
 import '@milkdown/kit/prose/view/style/prosemirror.css'
 import '@milkdown/kit/prose/tables/style/tables.css'
-import NavIcon from './NavIcon.vue'
 
 export type RichFormatAction =
   | 'heading'
@@ -28,6 +29,20 @@ export type RichFormatAction =
   | 'bullet'
   | 'ordered'
   | 'quote'
+
+export type RichFormatState = Record<RichFormatAction, boolean>
+
+function emptyRichFormatState(): RichFormatState {
+  return {
+    heading: false,
+    bold: false,
+    italic: false,
+    code: false,
+    bullet: false,
+    ordered: false,
+    quote: false,
+  }
+}
 
 const props = withDefaults(defineProps<{
   modelValue: string
@@ -40,23 +55,22 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{
   'update:modelValue': [string]
+  'formatState': [RichFormatState]
   'ready': []
 }>()
 
-const container = ref<HTMLDivElement | null>(null)
 const host = ref<HTMLDivElement | null>(null)
 const ready = ref(false)
 const error = ref('')
-const bubble = ref<{ visible: boolean; x: number; y: number }>({ visible: false, x: 0, y: 0 })
 
 let editor: Editor | null = null
 let disposed = false
 let replacing = false
+let lastFormatState = emptyRichFormatState()
 
 const isEmpty = computed(() => props.modelValue.trim() === '')
 
-const formatCommands: Record<RichFormatAction, ReturnType<typeof callCommand>> = {
-  heading: callCommand(wrapInHeadingCommand.key, 2),
+const formatCommands: Record<Exclude<RichFormatAction, 'heading'>, ReturnType<typeof callCommand>> = {
   bold: callCommand(toggleStrongCommand.key),
   italic: callCommand(toggleEmphasisCommand.key),
   code: callCommand(toggleInlineCodeCommand.key),
@@ -65,14 +79,36 @@ const formatCommands: Record<RichFormatAction, ReturnType<typeof callCommand>> =
   quote: callCommand(toggleBlockquoteCommand.key),
 }
 
-const bubbleItems: ReadonlyArray<{ action: RichFormatAction; icon: string; label: string }> = [
-  { action: 'bold', icon: 'bold', label: '加粗' },
-  { action: 'italic', icon: 'italic', label: '斜体' },
-  { action: 'code', icon: 'code', label: '行内代码' },
-  { action: 'heading', icon: 'heading', label: '二级标题' },
-  { action: 'quote', icon: 'quote', label: '引用' },
-  { action: 'bullet', icon: 'list-bullet', label: '无序列表' },
-]
+function sameFormatState(a: RichFormatState, b: RichFormatState): boolean {
+  return a.heading === b.heading
+    && a.bold === b.bold
+    && a.italic === b.italic
+    && a.code === b.code
+    && a.bullet === b.bullet
+    && a.ordered === b.ordered
+    && a.quote === b.quote
+}
+
+function syncFormatState(): void {
+  if (disposed || !ready.value || !editor) return
+  const next = editor.action((ctx) => {
+    const view = ctx.get(editorViewCtx)
+    const state = getCommonmarkFormat(ctx, view.state)
+    return {
+      heading: state.headingLevel === 2,
+      bold: state.strong,
+      italic: state.emphasis,
+      code: state.inlineCode,
+      bullet: state.list === 'bullet',
+      ordered: state.list === 'ordered',
+      quote: state.blockquote,
+    } satisfies RichFormatState
+  })
+  if (!sameFormatState(lastFormatState, next)) {
+    lastFormatState = next
+    emit('formatState', next)
+  }
+}
 
 function focus(): void {
   if (ready.value) editor?.action((ctx) => ctx.get(editorViewCtx).focus())
@@ -80,58 +116,26 @@ function focus(): void {
 
 function format(action: RichFormatAction): void {
   if (!ready.value || !editor) return
-  editor.action(formatCommands[action])
+  editor.action((ctx) => {
+    const view = ctx.get(editorViewCtx)
+    if (!view.hasFocus()) view.focus()
+  })
+  if (action === 'heading') {
+    const isH2 = editor.action((ctx) => getCommonmarkFormat(ctx).headingLevel === 2)
+    editor.action(isH2 ? callCommand(turnIntoTextCommand.key) : callCommand(wrapInHeadingCommand.key, 2))
+  } else {
+    editor.action(formatCommands[action])
+  }
   focus()
-  window.requestAnimationFrame(updateSelectionBubble)
+  syncFormatState()
 }
 
-function hideBubble(): void {
-  if (bubble.value.visible) {
-    bubble.value = { visible: false, x: 0, y: 0 }
-  }
-}
-
-function updateSelectionBubble(): void {
-  if (!ready.value || !host.value || !container.value) {
-    hideBubble()
-    return
-  }
+function handleSelectionChange(): void {
+  if (!ready.value || !host.value) return
   const selection = window.getSelection()
-  if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
-    hideBubble()
-    return
-  }
-  const text = selection.toString().trim()
-  if (!text) {
-    hideBubble()
-    return
-  }
-  const anchorNode = selection.anchorNode
-  const focusNode = selection.focusNode
-  if (!anchorNode || !focusNode || !host.value.contains(anchorNode) || !host.value.contains(focusNode)) {
-    hideBubble()
-    return
-  }
-  const range = selection.getRangeAt(0)
-  const rect = range.getBoundingClientRect()
-  if (rect.width === 0 && rect.height === 0) {
-    hideBubble()
-    return
-  }
-  const hostRect = container.value.getBoundingClientRect()
-  const rawX = rect.left + rect.width / 2 - hostRect.left
-  const clampedX = Math.max(108, Math.min(hostRect.width - 108, rawX))
-  const topOffset = rect.top - hostRect.top - 42
-  bubble.value = {
-    visible: true,
-    x: clampedX,
-    y: Math.max(-6, topOffset),
-  }
-}
-
-function handleEditorKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && bubble.value.visible) {
-    hideBubble()
+  const anchorNode = selection?.anchorNode
+  if (anchorNode && host.value.contains(anchorNode)) {
+    syncFormatState()
   }
 }
 
@@ -152,7 +156,7 @@ watch(() => props.modelValue, (value) => {
 onMounted(async () => {
   const root = host.value
   if (!root) return
-  document.addEventListener('selectionchange', updateSelectionBubble)
+  document.addEventListener('selectionchange', handleSelectionChange)
   const instance = Editor.make().config((ctx) => {
     ctx.set(rootCtx, root)
     ctx.set(rootAttrsCtx, { 'aria-label': '正文编辑区' })
@@ -178,8 +182,12 @@ onMounted(async () => {
       }
     })
     ctx.set(listenerConfigCtx, { debounce: 0 })
-    ctx.get(listenerCtx).markdownUpdated((_ctx, next) => {
+    const l = ctx.get(listenerCtx)
+    l.markdownUpdated((_ctx, next) => {
       if (!disposed && ready.value && !replacing) emit('update:modelValue', next)
+    })
+    l.updated(() => {
+      syncFormatState()
     })
   }).use(commonmark).use(gfm).use(history).use(listener)
   try {
@@ -197,6 +205,7 @@ onMounted(async () => {
       dom.setAttribute('spellcheck', 'false')
     })
     ready.value = true
+    syncFormatState()
     emit('ready')
     if (props.autofocus) {
       window.requestAnimationFrame(() => {
@@ -211,7 +220,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   disposed = true
-  document.removeEventListener('selectionchange', updateSelectionBubble)
+  document.removeEventListener('selectionchange', handleSelectionChange)
   void editor?.destroy()
   editor = null
 })
@@ -221,33 +230,10 @@ defineExpose({ focus, format })
 
 <template>
   <div
-    ref="container"
     class="rich-text-editor"
     :class="{ 'is-empty': isEmpty && ready }"
     :data-placeholder="placeholder"
-    @keydown="handleEditorKeydown"
-    @focusout="hideBubble"
   >
-    <div
-      v-if="bubble.visible && ready"
-      class="selection-bubble"
-      role="toolbar"
-      aria-label="选中文字格式"
-      :style="{ left: `${bubble.x}px`, top: `${bubble.y}px` }"
-    >
-      <button
-        v-for="item in bubbleItems"
-        :key="item.action"
-        type="button"
-        class="selection-bubble__btn"
-        :aria-label="item.label"
-        :title="item.label"
-        @mousedown.prevent
-        @click="format(item.action)"
-      >
-        <NavIcon :name="item.icon" />
-      </button>
-    </div>
     <p v-if="error" class="rich-text-editor__status" role="alert">{{ error }}</p>
     <p v-else-if="!ready" class="rich-text-editor__status" role="status">正在载入正文…</p>
     <div
@@ -255,8 +241,9 @@ defineExpose({ focus, format })
       class="rich-text-editor__host"
       @click.capture="keepLinkInEditor"
       @auxclick.capture="keepLinkInEditor"
-      @mouseup="updateSelectionBubble"
-      @keyup="updateSelectionBubble"
+      @focusin="syncFormatState"
+      @mouseup="syncFormatState"
+      @keyup="syncFormatState"
     ></div>
   </div>
 </template>
@@ -283,44 +270,6 @@ defineExpose({ focus, format })
   font: inherit;
 }
 
-.selection-bubble {
-  position: absolute;
-  z-index: 20;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 4px;
-  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
-  border-radius: 9px;
-  background: var(--paper, var(--surface));
-  box-shadow: var(--shadow-md, 0 8px 24px rgba(0, 0, 0, 0.14));
-  transform: translateX(-50%);
-}
-
-.selection-bubble__btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text);
-  cursor: pointer;
-}
-
-.selection-bubble__btn:hover {
-  background: var(--hover);
-  color: var(--accent);
-}
-
-.selection-bubble__btn :deep(svg) {
-  width: 15px;
-  height: 15px;
-}
-
 .rich-text-editor :deep(.ProseMirror) {
   line-height: 1.85;
   min-height: 15rem;
@@ -336,11 +285,51 @@ defineExpose({ focus, format })
   margin-top: 0;
 }
 
+.rich-text-editor :deep(h1),
+.rich-text-editor :deep(h2),
+.rich-text-editor :deep(h3) {
+  margin: 1.2em 0 0.45em;
+  color: var(--text);
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.rich-text-editor :deep(h1) {
+  font-size: 1.6em;
+}
+
+.rich-text-editor :deep(h2) {
+  font-size: 1.35em;
+}
+
+.rich-text-editor :deep(h3) {
+  font-size: 1.15em;
+}
+
+.rich-text-editor :deep(ul),
+.rich-text-editor :deep(ol) {
+  margin: 0.4em 0 0.8em;
+  padding-inline-start: 1.5em;
+}
+
+.rich-text-editor :deep(code) {
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--line) 45%, transparent);
+  font-family: "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
+  font-size: 0.88em;
+}
+
 .rich-text-editor :deep(pre) {
   overflow: auto;
   padding: 0.65rem 0.85rem;
   border-radius: 8px;
   background: var(--sidebar);
+}
+
+.rich-text-editor :deep(pre code) {
+  padding: 0;
+  background: transparent;
 }
 
 .rich-text-editor :deep(blockquote) {

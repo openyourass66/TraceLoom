@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import MarkdownEditor from './MarkdownEditor.vue'
 import MaterialViewer from './MaterialViewer.vue'
 import NavIcon from './NavIcon.vue'
-import type { RichFormatAction } from './RichTextEditor.vue'
+import type { RichFormatAction, RichFormatState } from './RichTextEditor.vue'
 import WorkspaceMenu from './WorkspaceMenu.vue'
 import {
   entryDisplayTitle,
@@ -87,6 +87,27 @@ const emit = defineEmits<{
 const titleInput = ref<HTMLTextAreaElement | null>(null)
 const bodyEditor = ref<InstanceType<typeof MarkdownEditor> | null>(null)
 const propertiesBtn = ref<HTMLButtonElement | null>(null)
+const activeFormats = ref<RichFormatState>({
+  heading: false,
+  bold: false,
+  italic: false,
+  code: false,
+  bullet: false,
+  ordered: false,
+  quote: false,
+})
+
+watch(() => props.documentKey, () => {
+  activeFormats.value = {
+    heading: false,
+    bold: false,
+    italic: false,
+    code: false,
+    bullet: false,
+    ordered: false,
+    quote: false,
+  }
+})
 
 const formatButtons: ReadonlyArray<{ action: RichFormatAction; icon: string; label: string }> = [
   { action: 'heading', icon: 'heading', label: '二级标题' },
@@ -265,13 +286,15 @@ defineExpose({
             返回所见即所得
           </button>
         </div>
-        <div v-else-if="draft.kind !== 'memory'" class="format-icon-bar" role="group" aria-label="格式工具">
+        <div v-else-if="editorMode === 'rich' && draft.kind !== 'memory'" class="format-icon-bar" role="group" aria-label="格式工具">
           <button
             v-for="item in formatButtons"
             :key="item.action"
             type="button"
             class="format-icon-btn"
+            :class="{ 'is-active': activeFormats[item.action] }"
             :aria-label="item.label"
+            :aria-pressed="activeFormats[item.action]"
             :title="item.label"
             @mousedown.prevent
             @click="applyFormat(item.action)"
@@ -338,6 +361,7 @@ defineExpose({
       :placeholder="editorPlaceholder"
       :autofocus="autofocusBody"
       @update:model-value="emit('update:body', $event)"
+      @format-state="activeFormats = $event"
     />
 
     <section
@@ -532,6 +556,12 @@ defineExpose({
 .format-icon-btn:hover {
   background: var(--hover);
   color: var(--text);
+}
+
+.format-icon-btn.is-active,
+.format-icon-btn[aria-pressed="true"] {
+  background: var(--active);
+  color: var(--accent);
 }
 
 .format-icon-btn :deep(svg) {
