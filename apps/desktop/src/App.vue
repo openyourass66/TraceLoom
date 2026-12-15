@@ -447,7 +447,6 @@ const listHidden = computed(() => navigationCollapsed.value || (homeOpen.value &
 const documentScroll = ref<HTMLElement | null>(null)
 const editorMode = ref<'source' | 'rich' | 'preview'>('rich')
 const propertiesOpen = ref(false)
-const journalContextOpen = ref(false)
 const dateInput = ref<HTMLInputElement | null>(null)
 const trashTitle = ref<HTMLElement | null>(null)
 const importDialogOpen = ref(false)
@@ -634,11 +633,6 @@ const journalRelatedEntries = computed(() => {
       || new Date(right.entry.updated_at).getTime() - new Date(left.entry.updated_at).getTime())
     .slice(0, 4)
     .map(item => item.entry)
-})
-
-const journalContextCount = computed(() => {
-  if (!draft.value || activePage.value !== 'journal') return 0
-  return journalRelatedEntries.value.length + draft.value.knowledgeCopies.length + ((memoryPendingCount.value ?? 0) > 0 ? 1 : 0)
 })
 
 const knowledgeEmpty = computed(() =>
@@ -2526,17 +2520,7 @@ function toggleProperties(): void {
   if (propertiesOpen.value) {
     closeProperties()
   } else {
-    journalContextOpen.value = false
     openProperties()
-  }
-}
-
-function toggleJournalContext(): void {
-  if (journalContextOpen.value) {
-    journalContextOpen.value = false
-  } else {
-    if (propertiesOpen.value) propertiesOpen.value = false
-    journalContextOpen.value = true
   }
 }
 
@@ -4209,13 +4193,6 @@ onBeforeUnmount(() => {
         <div v-if="view === 'active' && !homeOpen" class="section-actions shelf-controls">
           <template v-if="activePage === 'journal' && !showingSearch">
             <button
-              type="button"
-              class="command-button journal-new-day-btn"
-              @click="requestNewEntry('journal', journalSelectedDate || localToday())"
-            >
-              <NavIcon name="plus" />写新日记
-            </button>
-            <button
               v-if="journalSelectedDate"
               type="button"
               class="command-button"
@@ -4529,7 +4506,7 @@ onBeforeUnmount(() => {
             <button type="button" class="button" :disabled="!isReady" @click="reloadAfterConflict">重新加载</button>
           </div>
 
-          <div class="document-main" :class="{ 'document-main--with-context': activePage === 'journal' && journalContextOpen && !propertiesOpen }">
+          <div class="document-main">
             <aside v-if="propertiesOpen" id="entry-properties" class="properties" aria-labelledby="properties-heading">
               <header class="properties-heading">
                 <h2 id="properties-heading">条目属性</h2>
@@ -4645,9 +4622,6 @@ onBeforeUnmount(() => {
                 :save-state-text="saveStateText"
                 :save-state-tone="saveStateTone"
                 :properties-open="propertiesOpen"
-                :show-context-toggle="activePage === 'journal'"
-                :context-open="journalContextOpen"
-                :context-count="journalContextCount"
                 :privacy-floor-label="privacyFloorLabel"
                 :is-ready="isReady"
                 :busy="fileTransferBusy || libraryWriteBusy"
@@ -4669,7 +4643,6 @@ onBeforeUnmount(() => {
                 @update:editor-mode="editorMode = $event"
                 @open-properties="openProperties($event)"
                 @toggle-properties="toggleProperties"
-                @toggle-context="toggleJournalContext"
                 @ask-current="openAssistant('current')"
                 @content-command="runContentCommand"
                 @more-command="runMoreCommand"
@@ -4800,10 +4773,9 @@ onBeforeUnmount(() => {
               </DocumentEditorSheet>
             </div>
 
-            <aside v-if="activePage === 'journal' && journalContextOpen && !propertiesOpen" class="journal-context" aria-label="当前记录的关联内容">
+            <aside v-if="activePage === 'journal' && !propertiesOpen" class="journal-context" aria-label="当前记录的关联内容">
               <header class="journal-context__heading">
                 <div><h2>与这篇有关</h2></div>
-                <button type="button" aria-label="关闭关联面板" @click="journalContextOpen = false">收起</button>
               </header>
 
               <section class="journal-context__card">

@@ -895,8 +895,7 @@ kbd {
     color-mix(in srgb, var(--bg) 84%, transparent);
   animation: view-enter 220ms cubic-bezier(.2, .8, .2, 1) both;
 }
-.workspace--journal .document-main { display: grid; grid-template-columns: minmax(0, 1fr); }
-.workspace--journal .document-main.document-main--with-context { grid-template-columns: minmax(0, 77.2%) minmax(230px, 22.8%); }
+.workspace--journal .document-main { display: grid; grid-template-columns: minmax(0, 77.2%) minmax(230px, 22.8%); }
 .workspace--journal .document-scroll {
   padding: 24px 18px 38px;
   background:
