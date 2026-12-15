@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 param([Parameter(Mandatory=$true)][string]$DesktopExe)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
@@ -33,12 +33,16 @@ try {
     Write-Output "PASS single loopback listener and unauthenticated 401"
     [void](Wait-Until { Has-Status $app '本地服务已就绪' } 20 'Could not observe the ready status in the Tauri window')
     Write-Output 'PASS the Tauri window shows ready'
-    if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(10000)) { throw 'Closing the desktop window did not exit normally' }
-    [void](Wait-Until { -not (Get-Process -Id $python.ProcessId -ErrorAction SilentlyContinue) } 5 'Sidecar survived the desktop window')
-    [void](Wait-Until { -not (Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue) } 5 'Sidecar listener survived the desktop window')
-    Write-Output 'PASS closing the desktop releases both sidecar PID and port'
+    if (-not $app.CloseMainWindow()) { throw 'Closing the desktop window failed' }
+    [void](Wait-Until { $app.Refresh(); -not $app.HasExited -and $app.MainWindowHandle -eq 0 } 10 'Closing the window did not hide to tray')
+    Write-Output 'PASS closing the window hides to tray while keeping sidecar alive'
+    Stop-Process -Id $app.Id -Force
+    [void](Wait-Until { $app.HasExited } 10 'Desktop did not exit when stopped')
+    [void](Wait-Until { -not (Get-Process -Id $python.ProcessId -ErrorAction SilentlyContinue) } 5 'Sidecar survived the desktop exit')
+    [void](Wait-Until { -not (Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue) } 5 'Sidecar listener survived the desktop exit')
+    Write-Output 'PASS exiting the desktop releases both sidecar PID and port'
 } finally {
-    if (-not $app.HasExited) { [void]$app.CloseMainWindow() }
+    if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue }
 }
 
 $app = [Diagnostics.Process]::Start((Resolve-Path -LiteralPath $DesktopExe).Path)
@@ -49,5 +53,5 @@ try {
     [void](Wait-Until { Has-Status $app '本地服务已停止' } 12 'Desktop did not report its child exited')
     Write-Output 'PASS rapid restart and unexpected sidecar exit reflected in the window'
 } finally {
-    if (-not $app.HasExited) { [void]$app.CloseMainWindow(); [void]$app.WaitForExit(10000) }
+    if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue; [void]$app.WaitForExit(10000) }
 }

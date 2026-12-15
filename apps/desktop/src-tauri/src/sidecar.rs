@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -913,7 +914,52 @@ fn validated_path(path: PathBuf) -> Result<String, String> {
     Ok(path)
 }
 
-struct ChildProcess(Child);
+struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
+
+unsafe impl Send for JobHandle {}
+
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn assign_kill_on_close_job(child: &Child) -> Option<JobHandle> {
+    use std::mem::size_of;
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    unsafe {
+        let job = CreateJobObjectW(null(), null());
+        if job.is_null() {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(JobHandle(job))
+    }
+}
+
+struct ChildProcess(Child, #[allow(dead_code)] Option<JobHandle>);
 
 impl Drop for ChildProcess {
     fn drop(&mut self) {
@@ -967,7 +1013,8 @@ fn supervise(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| ())?;
-    let mut process = ChildProcess(process);
+    let job = assign_kill_on_close_job(&process);
+    let mut process = ChildProcess(process, job);
     let stdout = process.0.stdout.take().ok_or(())?;
     let (ready_tx, ready_rx) = mpsc::channel();
     thread::spawn(move || {

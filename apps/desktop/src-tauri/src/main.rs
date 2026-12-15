@@ -8,10 +8,61 @@ use library::{resolve_library_root, Library};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sidecar::BackendStatus;
-use std::{path::PathBuf, sync::Mutex};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+};
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Manager, RunEvent, State};
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
+
+struct AppLifecycle {
+    quitting: AtomicBool,
+}
+
+impl Default for AppLifecycle {
+    fn default() -> Self {
+        Self {
+            quitting: AtomicBool::new(false),
+        }
+    }
+}
+
+impl AppLifecycle {
+    fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::SeqCst)
+    }
+
+    fn begin_quit(&self) {
+        self.quitting.store(true, Ordering::SeqCst);
+    }
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn quit_application(app: &AppHandle) {
+    if let Some(lifecycle) = app.try_state::<AppLifecycle>() {
+        lifecycle.begin_quit();
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+    if let Some(library) = app.try_state::<Library>() {
+        library.stop();
+    }
+    app.exit(0);
+}
 
 #[tauri::command]
 fn backend_status(library: State<'_, Library>) -> BackendStatus {
@@ -30,7 +81,7 @@ fn window_control(app: AppHandle, action: String) -> Result<bool, String> {
                 window.maximize().map_err(|_| "REQUEST_FAILED")?;
             }
         }
-        "close" => window.close().map_err(|_| "REQUEST_FAILED")?,
+        "close" => window.hide().map_err(|_| "REQUEST_FAILED")?,
         "remove_decorations" => window.set_decorations(false).map_err(|_| "REQUEST_FAILED")?,
         "state" => {}
         _ => return Err("VALIDATION_FAILED".to_string()),
@@ -821,9 +872,59 @@ fn main() {
                     )?
                 }
             };
+            app.manage(AppLifecycle::default());
             app.manage(Library::start(sidecar, data_dir));
             app.manage(ImportRetry::default());
+
+            let open_item = MenuItemBuilder::with_id("open", "打开知迹").build(app)?;
+            let quit_item = MenuItemBuilder::with_id("quit", "彻底退出").build(app)?;
+            let tray_menu = MenuBuilder::new(app)
+                .items(&[&open_item, &quit_item])
+                .build()?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .tooltip("知迹")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "open" => show_main_window(app),
+                    "quit" => quit_application(app),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                    | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            tray_builder.build(app)?;
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    let quitting = window
+                        .app_handle()
+                        .try_state::<AppLifecycle>()
+                        .map(|state| state.is_quitting())
+                        .unwrap_or(false);
+                    if !quitting {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             backend_status,
@@ -868,11 +969,21 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("unable to build the Zhiji desktop application");
 
-    app.run(|app, event| {
-        if let RunEvent::Exit = event {
+    app.run(|app, event| match event {
+        RunEvent::ExitRequested { api, .. } => {
+            let quitting = app
+                .try_state::<AppLifecycle>()
+                .map(|state| state.is_quitting())
+                .unwrap_or(false);
+            if !quitting {
+                api.prevent_exit();
+            }
+        }
+        RunEvent::Exit => {
             if let Some(library) = app.try_state::<Library>() {
                 library.stop();
             }
         }
+        _ => {}
     });
 }
