@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import DesktopTopBar from './DesktopTopBar.vue'
-import WorkspaceMenu from './WorkspaceMenu.vue'
 import KnowledgeCollections from './KnowledgeCollections.vue'
 import KnowledgeAddMenu from './KnowledgeAddMenu.vue'
 import MaterialViewer from './MaterialViewer.vue'
@@ -32,7 +31,7 @@ import EntryHistory from './EntryHistory.vue'
 import FileContextMenu from './FileContextMenu.vue'
 import JournalCalendar from './JournalCalendar.vue'
 import JournalToKnowledge from './JournalToKnowledge.vue'
-import MarkdownEditor from './MarkdownEditor.vue'
+import DocumentEditorSheet from './DocumentEditorSheet.vue'
 import MemoryCandidateWorkspace from './MemoryCandidateWorkspace.vue'
 import MemorySources from './MemorySources.vue'
 import ModelSettings from './ModelSettings.vue'
@@ -419,9 +418,10 @@ const entryMenuItems = computed<EntryContextMenuItem[]>(() => {
 })
 
 const feedback = ref<Feedback | null>(null)
-const titleInput = ref<HTMLTextAreaElement | null>(null)
-const bodyEditor = ref<InstanceType<typeof MarkdownEditor> | null>(null)
+const editorSheet = ref<InstanceType<typeof DocumentEditorSheet> | null>(null)
 const memorySourcesEditor = ref<InstanceType<typeof MemorySources> | null>(null)
+const autofocusBody = ref(false)
+let autoSaveTimer: ReturnType<typeof setTimeout> | undefined
 // 与样式里的窄窗口断点保持一致：列表收为抽屉后必须能用抽屉打开。
 const compactQuery = window.matchMedia('(max-width: 880px)')
 const compact = ref(compactQuery.matches)
@@ -442,9 +442,8 @@ const navigationButton = ref<HTMLButtonElement | null>(null)
 const sidebar = ref<HTMLElement | null>(null)
 const listHidden = computed(() => navigationCollapsed.value || (homeOpen.value && !homeList.value))
 const documentScroll = ref<HTMLElement | null>(null)
-const editorMode = ref<'source' | 'rich' | 'preview'>('source')
+const editorMode = ref<'source' | 'rich' | 'preview'>('rich')
 const propertiesOpen = ref(false)
-const versionMenu = ref<InstanceType<typeof WorkspaceMenu> | null>(null)
 const dateInput = ref<HTMLInputElement | null>(null)
 const trashTitle = ref<HTMLElement | null>(null)
 const importDialogOpen = ref(false)
@@ -642,6 +641,14 @@ const isDirty = computed(() => {
   return !snapshotsEqual(snapshotDraft(draft.value), baseline.value)
 })
 
+const saveStateTone = computed<'idle' | 'saving' | 'dirty' | 'saved' | 'conflict'>(() => {
+  if (!draft.value) return 'idle'
+  if (hasConflict.value) return 'conflict'
+  if (saving.value) return 'saving'
+  if (isDirty.value) return 'dirty'
+  return draft.value.id && !isMaterialEntry.value ? 'saved' : 'idle'
+})
+
 const saveStateText = computed(() => {
   if (!draft.value) {
     return ''
@@ -649,22 +656,39 @@ const saveStateText = computed(() => {
   if (hasConflict.value) {
     return '版本冲突'
   }
+  if (saving.value) {
+    return '保存中…'
+  }
   if (isDirty.value) {
-    if (draft.value.kind !== 'memory') {
-      if (draftRecoveryState.value === 'saved') return '本机草稿已保存'
-      if (draftRecoveryState.value === 'failed') return '本机草稿保存失败'
+    if (draft.value.kind !== 'memory' && draftRecoveryState.value === 'failed') {
+      return '草稿保存失败'
     }
     return '未保存'
   }
-  return draft.value.id ? '已保存' : ''
+  return draft.value.id && !isMaterialEntry.value ? '已保存' : ''
 })
 
-// 正文上方只在需要提示（未保存或冲突）时出现，干净状态不在文档里重复“已保存”。
-const showDocumentState = computed(() => Boolean(draft.value) && (isDirty.value || hasConflict.value))
-// 只读原件在收起编辑状态时不显示底栏“已保存”，避免把浏览原件误读成一次保存。
-const showSaveStatus = computed(
-  () => Boolean(draft.value) && saveStateText.value !== '' && (!isMaterialEntry.value || isDirty.value || hasConflict.value),
-)
+const isTodayBlankJournal = computed(() => {
+  const current = draft.value
+  return Boolean(
+    current
+    && current.kind === 'journal'
+    && current.id === null
+    && current.eventDate === localToday()
+    && !current.title.trim()
+    && !current.body.trim(),
+  )
+})
+
+const recentJournalsForBlank = computed(() => {
+  const today = localToday()
+  return activeEntries.value
+    .filter(entry => entry.kind === 'journal' && entry.event_date !== today)
+    .sort((left, right) =>
+      (right.event_date || right.updated_at).localeCompare(left.event_date || left.updated_at),
+    )
+    .slice(0, 4)
+})
 
 const canSave = computed(
   () =>
@@ -1084,6 +1108,13 @@ async function confirmDiscardIfNeeded(action: string): Promise<boolean> {
   if (!isDirty.value && !hasConflict.value) {
     return true
   }
+  if (isDirty.value && !hasConflict.value && canAutoSaveDraft(current)) {
+    cancelAutoSave()
+    await saveDraft({ silent: true })
+    if (!isDirty.value && !hasConflict.value) {
+      return true
+    }
+  }
   const label = current.title.trim() ? `「${current.title.trim()}」` : '当前草稿'
   return askConfirmation(
     '丢弃修改',
@@ -1197,7 +1228,21 @@ async function navigate(id: string) {
     searchFiltersOpen.value = false
     navigationCollapsed.value = false
     await nextTick()
-    if (!draft.value && filteredEntries.value[0]) await selectEntry(filteredEntries.value[0])
+    if (id === 'journal') {
+      if (!draft.value) {
+        const today = localToday()
+        const todayJournal = filteredEntries.value.find(
+          entry => entry.kind === 'journal' && entry.event_date === today,
+        )
+        if (todayJournal) {
+          await selectEntry(todayJournal)
+        } else {
+          startNewDraft('journal', today, { focusBody: true })
+        }
+      }
+    } else if (!draft.value && filteredEntries.value[0]) {
+      await selectEntry(filteredEntries.value[0])
+    }
     if (compact.value) toggleNavigation()
     return
   }
@@ -1823,6 +1868,8 @@ function flushDraftWhenHidden(): void {
 async function openActiveEntry(id: string): Promise<void> {
   homeOpen.value = false
   const request = ++entryRequest
+  cancelAutoSave()
+  autofocusBody.value = false
   selectedId.value = id
   entryLoading.value = true
   draft.value = null
@@ -1861,6 +1908,8 @@ async function openActiveEntry(id: string): Promise<void> {
 
 async function openTrashedEntry(id: string): Promise<void> {
   const request = ++entryRequest
+  cancelAutoSave()
+  autofocusBody.value = false
   selectedId.value = id
   entryLoading.value = true
   draft.value = null
@@ -1890,7 +1939,50 @@ async function openTrashedEntry(id: string): Promise<void> {
   }
 }
 
-function startNewDraft(kind: EntryKind, journalDate?: string): void {
+function cancelAutoSave(): void {
+  if (autoSaveTimer !== undefined) {
+    clearTimeout(autoSaveTimer)
+    autoSaveTimer = undefined
+  }
+}
+
+function canAutoSaveDraft(target: Draft | null): boolean {
+  if (!target || !isReady.value || preparingRecovery.value || hasConflict.value || saving.value || memoryBusy.value) {
+    return false
+  }
+  if (target.kind === 'journal') {
+    return Boolean(target.title.trim() || target.body.trim())
+  }
+  if (target.kind === 'note') {
+    return Boolean(target.title.trim())
+  }
+  if (target.kind === 'memory') {
+    return Boolean(
+      target.title.trim()
+      && target.sources.length > 0
+      && target.nature
+      && (target.id || target.memoryType),
+    )
+  }
+  return false
+}
+
+function scheduleAutoSave(): void {
+  cancelAutoSave()
+  const target = draft.value
+  if (!target || !isDirty.value || !canAutoSaveDraft(target)) {
+    return
+  }
+  autoSaveTimer = setTimeout(() => {
+    autoSaveTimer = undefined
+    if (draft.value === target && isDirty.value && canAutoSaveDraft(target)) {
+      void saveDraft({ silent: true })
+    }
+  }, 1000)
+}
+
+function startNewDraft(kind: EntryKind, journalDate?: string, options?: { focusBody?: boolean }): void {
+  cancelAutoSave()
   cancelEntryLoad()
   view.value = 'active'
   homeOpen.value = false
@@ -1903,8 +1995,13 @@ function startNewDraft(kind: EntryKind, journalDate?: string): void {
   selectedId.value = null
   conflictMessage.value = ''
   editorError.value = ''
+  const shouldFocusBody = options?.focusBody ?? (kind === 'journal')
+  autofocusBody.value = shouldFocusBody
   editorDocumentKey.value = nextDocumentKey()
-  void nextTick(() => titleInput.value?.focus())
+  void nextTick(() => {
+    if (shouldFocusBody) editorSheet.value?.focusBody()
+    else editorSheet.value?.focusTitle()
+  })
 }
 
 async function requestNewEntry(kind: EntryKind, journalDate?: string): Promise<void> {
@@ -1976,7 +2073,7 @@ async function selectEntry(entry: EntrySummary): Promise<void> {
     navigationOpen.value = false
     navigationCollapsed.value = false
     if (compact.value) {
-      void nextTick(() => titleInput.value?.focus())
+      void nextTick(() => editorSheet.value?.focusTitle())
     }
     return
   }
@@ -2007,7 +2104,7 @@ async function selectEntry(entry: EntrySummary): Promise<void> {
   }
   await openActiveEntry(entry.id)
   if (compact.value) {
-    titleInput.value?.focus()
+    editorSheet.value?.focusTitle()
   }
 }
 
@@ -2306,9 +2403,7 @@ function openProperties(_focusDate = false): void {
 
 function closeProperties(): void {
   propertiesOpen.value = false
-  // 属性已收进“版本”菜单，关闭后回到菜单入口；无菜单时回到标题。
-  if (versionMenu.value) versionMenu.value.focusTrigger()
-  else titleInput.value?.focus()
+  editorSheet.value?.focusPropertiesTrigger()
 }
 
 function toggleProperties(): void {
@@ -2317,16 +2412,6 @@ function toggleProperties(): void {
   } else {
     openProperties()
   }
-}
-
-function focusBodyFromTitle(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) {
-    return
-  }
-  event.preventDefault()
-  if (isMaterialEntry.value) return
-  if (editorMode.value === 'preview') editorMode.value = 'source'
-  void nextTick(() => bodyEditor.value?.focus())
 }
 
 function runFileCommand(command: string): void {
@@ -2449,28 +2534,34 @@ function applySavedEntry(
   }
 }
 
-async function saveDraft(): Promise<void> {
+async function saveDraft(options?: { silent?: boolean }): Promise<void> {
+  const silent = options?.silent ?? false
+  cancelAutoSave()
   const target = draft.value
   if (!target || saving.value || memoryBusy.value) {
     return
   }
   if (!target.title.trim() && (target.kind !== 'journal' || !target.body.trim())) {
-    setFeedback(target.kind === 'journal' ? '请填写日记正文，或添加一个标题。' : '请填写标题。', 'error')
-    titleInput.value?.focus()
+    if (!silent) {
+      setFeedback(target.kind === 'journal' ? '请填写日记正文，或添加一个标题。' : '请填写标题。', 'error')
+      editorSheet.value?.focusTitle()
+    }
     return
   }
   if (!isReady.value) {
-    setFeedback('本地服务暂不可用，修改已保留在本页。', 'error')
+    if (!silent) setFeedback('本地服务暂不可用，修改已保留在本页。', 'error')
     return
   }
   if (hasConflict.value) {
-    setFeedback('请先重新加载服务器版本，再继续保存。', 'error')
+    if (!silent) setFeedback('请先重新加载服务器版本，再继续保存。', 'error')
     return
   }
   if (target.kind === 'memory' && !target.sources.length) {
-    setFeedback('请为记忆添加至少一条来源。', 'error')
-    if (compact.value && propertiesOpen.value) closeProperties()
-    void nextTick(() => memorySourcesEditor.value?.focusAdd())
+    if (!silent) {
+      setFeedback('请为记忆添加至少一条来源。', 'error')
+      if (compact.value && propertiesOpen.value) closeProperties()
+      void nextTick(() => memorySourcesEditor.value?.focusAdd())
+    }
     return
   }
   if (target.privacyFloor) {
@@ -2482,7 +2573,7 @@ async function saveDraft(): Promise<void> {
   const wasNew = target.id === null
   let folderWarning = ''
   saving.value = true
-  setFeedback('正在保存…')
+  if (!silent) setFeedback('正在保存…')
 
   try {
     let saved: Entry
@@ -2545,11 +2636,13 @@ async function saveDraft(): Promise<void> {
       }
     }
     await refreshLists()
-    const kindLabel = entryKindLabels[saved.kind]
-    setFeedback(
-      folderWarning || `${wasNew ? '已创建' : '已保存'}${kindLabel}${saved.title ? `「${saved.title}」` : '（无题）'}。`,
-      folderWarning ? 'error' : 'success',
-    )
+    if (!silent || folderWarning) {
+      const kindLabel = entryKindLabels[saved.kind]
+      setFeedback(
+        folderWarning || `${wasNew ? '已创建' : '已保存'}${kindLabel}${saved.title ? `「${saved.title}」` : '（无题）'}。`,
+        folderWarning ? 'error' : 'success',
+      )
+    }
   } catch (error) {
     if (isWorkspaceError(error, 'VERSION_CONFLICT')) {
       if (draft.value === target) {
@@ -2782,32 +2875,38 @@ const contentCommands = computed<ReadonlyArray<{ id: string; label: string; disa
   return items
 })
 
-const versionCommands = [
-  { id: 'history', label: '历史版本' },
-  { id: 'properties', label: '属性与标签' },
-] as const
-
-// 删除和遗忘不放在“版本”里，放进独立的“更多”菜单，避免用户找不到或误触。
+// “更多”菜单收录低频与管理操作：历史版本、查看 Markdown 源码、删除与遗忘。
 const moreCommands = computed<
-  ReadonlyArray<{ id: string; label: string; disabled?: boolean; danger?: boolean }>
+  ReadonlyArray<{ id: string; label: string; disabled?: boolean; danger?: boolean; separatorBefore?: boolean }>
 >(() => {
   const current = draft.value
-  if (!current?.id) return []
-  const items: { id: string; label: string; disabled?: boolean; danger?: boolean }[] = [
-    {
+  if (!current) return []
+  const items: { id: string; label: string; disabled?: boolean; danger?: boolean; separatorBefore?: boolean }[] = []
+  if (current.id) {
+    items.push({ id: 'history', label: '历史版本' })
+  }
+  if (!isMaterialEntry.value && current.kind !== 'memory') {
+    items.push({
+      id: 'toggle-source',
+      label: editorMode.value === 'source' ? '返回所见即所得' : '查看 Markdown 源码',
+    })
+  }
+  if (current.id) {
+    items.push({
       id: 'trash',
       label: '移至废纸篓…',
       danger: true,
+      separatorBefore: items.length > 0,
       disabled: !canTrash.value || trashing.value,
-    },
-  ]
-  if (current.kind === 'memory') {
-    items.push({
-      id: 'forget',
-      label: '遗忘记忆…',
-      danger: true,
-      disabled: !canTrash.value || memoryBusy.value,
     })
+    if (current.kind === 'memory') {
+      items.push({
+        id: 'forget',
+        label: '遗忘记忆…',
+        danger: true,
+        disabled: !canTrash.value || memoryBusy.value,
+      })
+    }
   }
   return items
 })
@@ -2826,15 +2925,15 @@ function runContentCommand(id: string): void {
   else if (id === 'evolution') evolutionId.value = current.id
 }
 
-function runVersionCommand(id: string): void {
-  if (id === 'properties') {
-    toggleProperties()
+function runMoreCommand(id: string): void {
+  if (id === 'history' && draft.value) {
+    showEntryHistory(draft.value)
     return
   }
-  if (id === 'history' && draft.value) showEntryHistory(draft.value)
-}
-
-function runMoreCommand(id: string): void {
+  if (id === 'toggle-source') {
+    editorMode.value = editorMode.value === 'source' ? 'rich' : 'source'
+    return
+  }
   if (id === 'trash') {
     void trashCurrent()
     return
@@ -3794,9 +3893,12 @@ watch(status, (next) => {
 })
 
 watch([
-  () => draft.value && draft.value.kind !== 'memory' ? snapshotDraft(draft.value) : null,
+  () => draft.value ? snapshotDraft(draft.value) : null,
   isDirty, hasConflict,
-], scheduleDraftRecovery)
+], () => {
+  scheduleDraftRecovery()
+  scheduleAutoSave()
+})
 
 watch(editorDocumentKey, () => {
   editorMode.value = draft.value?.kind === 'memory' ? 'source' : 'rich'
@@ -3817,6 +3919,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  cancelAutoSave()
   flushDraftRecovery()
   disposed = true
   window.removeEventListener('keydown', handleWindowKeydown)
@@ -4309,242 +4412,170 @@ onBeforeUnmount(() => {
             </aside>
 
             <div ref="documentScroll" class="document-scroll" :inert="compact && propertiesOpen">
-              <form id="entry-form" :key="editorDocumentKey" class="document-sheet" :class="{ 'journal-page': draft.kind === 'journal' }" aria-label="编辑条目" @submit.prevent="saveDraft">
-                <svg v-if="draft.kind === 'journal'" class="journal-route-art" viewBox="0 0 280 150" aria-hidden="true">
-                  <path class="journal-route-art__route" d="M16 116c29-34 52-34 77-18 24 16 43 12 66-10 20-19 44-32 71-26 18 4 31 15 42 31" />
-                  <circle cx="16" cy="116" r="4" />
-                  <circle cx="94" cy="98" r="4" />
-                  <circle cx="160" cy="88" r="4" />
-                  <circle cx="272" cy="93" r="4" />
-                  <path d="M5 132c48-10 94-14 138-9 47 5 90 4 132-8" />
-                </svg>
-                <div class="document-meta">
-                  <span>{{ isMaterialEntry && currentMaterial ? materialTypeLabels[currentMaterial.type] : entryKindLabels[draft.kind] }}</span>
-                  <span v-if="draft.kind === 'memory'">{{ draft.memoryType ? memoryTypeLabels[draft.memoryType] : '未标注类型' }}</span>
-                  <span v-if="draft.kind === 'memory' && draft.nature">{{ memoryNatureLabels[draft.nature] }}</span>
-                  <span v-if="draft.kind === 'memory' && draft.locked">已锁定</span>
-                  <button v-if="draft.eventDate" type="button" class="document-date" aria-label="更改事件日期" @click="openProperties(true)">
-                    {{ draft.eventDate }}
-                  </button>
-                  <span v-else-if="draft.createdAt">{{ formatLocalDate(draft.createdAt) }}</span>
-                  <span v-if="draft.private" class="document-private">
-                    <span class="symbol" aria-hidden="true">&#xE72E;</span>{{ privacyLabels[draft.privacyLevel === 'normal' ? 'local_only' : draft.privacyLevel] }}
-                  </span>
-                  <span v-if="privacyFloorLabel" class="document-floor" :title="`关联来源要求最低隐私等级：${privacyFloorLabel}`">
-                    来源保护：{{ privacyFloorLabel }}
-                  </span>
-                </div>
-                <textarea
-                  id="entry-title"
-                  ref="titleInput"
-                  v-model="draft.title"
-                  class="document-title"
-                  :class="{ 'document-title--material': isMaterialEntry }"
-                  rows="1"
-                  maxlength="300"
-                  autocomplete="off"
-                  spellcheck="false"
-                  :placeholder="draft.kind === 'journal' ? '标题（可选）' : '无标题'"
-                  aria-label="标题"
-                  @keydown.enter="focusBodyFromTitle"
-                ></textarea>
-                <p v-if="showDocumentState" class="document-save-state" :class="{ 'document-save-state--changed': isDirty }" role="status">
-                  {{ saveStateText }}
-                </p>
-                <div class="document-toolbar" aria-label="条目命令">
-                  <div class="document-modes" role="group" aria-label="正文显示方式">
-                    <template v-if="isMaterialEntry">
-                      <button type="button" :aria-pressed="!materialTextVisible" @click="materialTextVisible = false">
-                        <NavIcon name="journal" />原件
-                      </button>
-                      <button v-if="materialText" type="button" :aria-pressed="materialTextVisible" @click="materialTextVisible = true">
-                        提取文本
-                      </button>
-                    </template>
-                    <template v-else>
-                      <button type="button" :aria-pressed="editorMode === 'source'" @click="editorMode = 'source'"><NavIcon name="journal" />编辑</button>
-                      <button v-if="draft.kind !== 'memory'" type="button" :aria-pressed="editorMode === 'rich'" @click="editorMode = 'rich'">富文本</button>
-                      <button type="button" :aria-pressed="editorMode === 'preview'" @click="editorMode = 'preview'">预览</button>
-                    </template>
-                  </div>
-                  <div class="document-actions">
-                    <button
-                      type="button"
-                      class="command-button ask-context"
-                      :disabled="!isReady || fileTransferBusy || libraryWriteBusy"
-                      @click="openAssistant('current')"
-                    >
-                      <NavIcon name="assistant" />问问知迹
-                    </button>
-                    <WorkspaceMenu
-                      v-if="contentCommands.length"
-                      class="document-actions__menu"
-                      label="整理"
-                      :items="contentCommands"
-                      @select="runContentCommand"
-                    />
-                    <WorkspaceMenu
-                      v-if="draft.id"
-                      ref="versionMenu"
-                      class="document-actions__menu"
-                      label="版本"
-                      :items="versionCommands"
-                      @select="runVersionCommand"
-                    />
-                    <WorkspaceMenu
-                      v-if="moreCommands.length"
-                      class="document-actions__menu"
-                      label="更多"
-                      :items="moreCommands"
-                      @select="runMoreCommand"
-                    />
-                    <button
-                      type="submit"
-                      form="entry-form"
-                      class="button button--primary"
-                      :disabled="!canSave"
-                      :aria-busy="saving"
-                      title="Ctrl+S"
-                    >
-                      保存
-                    </button>
-                  </div>
-                </div>
-                <section
-                  v-if="draft.kind === 'note' && draft.sourceReferences.length"
-                  class="entry-sources"
-                  aria-labelledby="entry-sources-heading"
-                >
-                  <header class="entry-sources__heading">
-                    <h2 id="entry-sources-heading">来源</h2>
-                    <span>转存问答或对话时保留的资料片段</span>
-                  </header>
-                  <ul class="entry-sources__list">
-                    <li
-                      v-for="(source, index) in draft.sourceReferences"
-                      :key="`${source.entry_id}-${source.version ?? 'legacy'}-${index}`"
-                      class="entry-source"
-                    >
-                      <div class="entry-source__meta">
-                        <span v-if="source.recorded_at">{{ formatLocalDate(source.recorded_at) }}</span>
-                        <span v-if="source.version !== null">第 {{ source.version }} 版</span>
-                        <span class="entry-source__status" :class="`entry-source__status--${source.status}`">
-                          {{ sourceStatusLabels[source.status] }}
-                        </span>
+              <DocumentEditorSheet
+                ref="editorSheet"
+                :document-key="editorDocumentKey"
+                :draft="draft"
+                :editor-mode="editorMode"
+                :is-material-entry="isMaterialEntry"
+                :current-material="currentMaterial"
+                :material-text="materialText"
+                :material-text-visible="materialTextVisible"
+                :current-folder-path="currentFolderPath"
+                :save-state-text="saveStateText"
+                :save-state-tone="saveStateTone"
+                :properties-open="propertiesOpen"
+                :privacy-floor-label="privacyFloorLabel"
+                :is-ready="isReady"
+                :busy="fileTransferBusy || libraryWriteBusy"
+                :content-commands="contentCommands"
+                :more-commands="moreCommands"
+                :entry-kind-labels="entryKindLabels"
+                :material-type-labels="materialTypeLabels"
+                :memory-type-labels="memoryTypeLabels"
+                :memory-nature-labels="memoryNatureLabels"
+                :privacy-labels="privacyLabels"
+                :autofocus-body="autofocusBody"
+                :is-today-blank="isTodayBlankJournal"
+                :recent-journals="recentJournalsForBlank"
+                @save="saveDraft()"
+                @update:title="draft.title = $event"
+                @update:body="draft.body = $event"
+                @update:tags-text="draft.tagsText = $event"
+                @update:material-text-visible="materialTextVisible = $event"
+                @update:editor-mode="editorMode = $event"
+                @open-properties="openProperties($event)"
+                @toggle-properties="toggleProperties"
+                @ask-current="openAssistant('current')"
+                @content-command="runContentCommand"
+                @more-command="runMoreCommand"
+                @import-material="importMaterialCopy"
+                @open-recent-journal="selectEntry"
+              >
+                <template #above-editor>
+                  <section
+                    v-if="draft.kind === 'note' && draft.sourceReferences.length"
+                    class="entry-sources"
+                    aria-labelledby="entry-sources-heading"
+                  >
+                    <header class="entry-sources__heading">
+                      <h2 id="entry-sources-heading">来源</h2>
+                      <span>转存问答或对话时保留的资料片段</span>
+                    </header>
+                    <ul class="entry-sources__list">
+                      <li
+                        v-for="(source, index) in draft.sourceReferences"
+                        :key="`${source.entry_id}-${source.version ?? 'legacy'}-${index}`"
+                        class="entry-source"
+                      >
+                        <div class="entry-source__meta">
+                          <span v-if="source.recorded_at">{{ formatLocalDate(source.recorded_at) }}</span>
+                          <span v-if="source.version !== null">第 {{ source.version }} 版</span>
+                          <span class="entry-source__status" :class="`entry-source__status--${source.status}`">
+                            {{ sourceStatusLabels[source.status] }}
+                          </span>
+                        </div>
+                        <button
+                          v-if="sourceCanOpen(source)"
+                          type="button"
+                          class="entry-source__title"
+                          @click="openQuestionSource(source)"
+                        >{{ source.title }}</button>
+                        <span v-else class="entry-source__title">{{ source.title }}</span>
+                        <p v-if="source.excerpt" class="entry-source__excerpt">
+                          <span v-if="source.status === 'changed'" class="entry-source__excerpt-label">保存时片段：</span>
+                          {{ source.excerpt }}
+                        </p>
+                        <p v-if="source.status === 'changed'" class="entry-source__hint">原文已更新，请打开现行原文核对。</p>
+                        <p v-else-if="source.status === 'unavailable'" class="entry-source__hint">来源已移至废纸篓，旧片段仍保留在此。</p>
+                        <p v-else-if="source.status === 'forgotten'" class="entry-source__hint">来源片段已遗忘，不再显示内容。</p>
+                        <p v-else-if="source.status === 'legacy'" class="entry-source__hint">旧版转存仅记录来源条目，不包含版本和片段。</p>
+                      </li>
+                    </ul>
+                  </section>
+                  <MemorySources
+                    v-if="draft.kind === 'memory'"
+                    :key="editorDocumentKey"
+                    ref="memorySourcesEditor"
+                    v-model="draft.sources"
+                    :entries="activeEntries"
+                    :disabled="saving || memoryBusy"
+                    @open-source="openMemorySource"
+                  />
+                </template>
+
+                <template #below-editor>
+                  <section
+                    v-if="activePage === 'knowledge' && currentOrganizationResult?.result"
+                    class="entry-organization-suggestion"
+                    aria-labelledby="organization-suggestion-title"
+                  >
+                    <header>
+                      <div>
+                        <p class="kicker">Suggested</p>
+                        <h2 id="organization-suggestion-title">资料整理建议</h2>
                       </div>
-                      <button
-                        v-if="sourceCanOpen(source)"
-                        type="button"
-                        class="entry-source__title"
-                        @click="openQuestionSource(source)"
-                      >{{ source.title }}</button>
-                      <span v-else class="entry-source__title">{{ source.title }}</span>
-                      <p v-if="source.excerpt" class="entry-source__excerpt">
-                        <span v-if="source.status === 'changed'" class="entry-source__excerpt-label">保存时片段：</span>
-                        {{ source.excerpt }}
-                      </p>
-                      <p v-if="source.status === 'changed'" class="entry-source__hint">原文已更新，请打开现行原文核对。</p>
-                      <p v-else-if="source.status === 'unavailable'" class="entry-source__hint">来源已移至废纸篓，旧片段仍保留在此。</p>
-                      <p v-else-if="source.status === 'forgotten'" class="entry-source__hint">来源片段已遗忘，不再显示内容。</p>
-                      <p v-else-if="source.status === 'legacy'" class="entry-source__hint">旧版转存仅记录来源条目，不包含版本和片段。</p>
-                    </li>
-                  </ul>
-                </section>
-                <MemorySources
-                  v-if="draft.kind === 'memory'"
-                  :key="editorDocumentKey"
-                  ref="memorySourcesEditor"
-                  v-model="draft.sources"
-                  :entries="activeEntries"
-                  :disabled="saving || memoryBusy"
-                  @open-source="openMemorySource"
-                />
-                <MaterialViewer
-                  v-if="isMaterialEntry && currentMaterial && !materialTextVisible"
-                  :key="`material-${editorDocumentKey}`"
-                  :material="currentMaterial"
-                  :title="draft.title"
-                  :extracted-text="materialText"
-                  :folder-path="currentFolderPath"
-                  @import-material="importMaterialCopy"
-                />
-                <MarkdownEditor
-                  v-else
-                  :key="editorDocumentKey"
-                  ref="bodyEditor"
-                  v-model="draft.body"
-                  :mode="isMaterialEntry ? 'preview' : editorMode"
-                />
-                <section
-                  v-if="activePage === 'knowledge' && currentOrganizationResult?.result"
-                  class="entry-organization-suggestion"
-                  aria-labelledby="organization-suggestion-title"
-                >
-                  <header>
-                    <div>
-                      <p class="kicker">Suggested</p>
-                      <h2 id="organization-suggestion-title">资料整理建议</h2>
+                      <span>第 {{ currentOrganizationResult.source_version }} 版</span>
+                    </header>
+                    <p>{{ currentOrganizationResult.result.summary }}</p>
+                    <div class="entry-organization-suggestion__meta">
+                      <span v-if="currentOrganizationResult.result.category">建议资料文件夹 · {{ currentOrganizationResult.result.category }}</span>
+                      <span v-for="tag in currentOrganizationResult.result.tags.slice(0, 6)" :key="tag"># {{ tag }}</span>
                     </div>
-                    <span>第 {{ currentOrganizationResult.source_version }} 版</span>
-                  </header>
-                  <p>{{ currentOrganizationResult.result.summary }}</p>
-                  <div class="entry-organization-suggestion__meta">
-                    <span v-if="currentOrganizationResult.result.category">建议资料文件夹 · {{ currentOrganizationResult.result.category }}</span>
-                    <span v-for="tag in currentOrganizationResult.result.tags.slice(0, 6)" :key="tag"># {{ tag }}</span>
-                  </div>
-                  <p v-if="currentOrganizationResult.current_version !== currentOrganizationResult.source_version" class="entry-organization-suggestion__warning">
-                    原文已有更新，请核对后再决定是否采用这条建议。
-                  </p>
-                  <button type="button" @click="openAutomaticOrganization">查看并审核整理结果</button>
-                </section>
-                <section
-                  v-if="draft.kind === 'note' && draft.knowledgeCopy"
-                  class="knowledge-copy-source"
-                  aria-labelledby="knowledge-copy-source-title"
-                >
-                  <div>
-                    <p class="kicker">Independent copy</p>
-                    <h2 id="knowledge-copy-source-title">来自日记「{{ draft.knowledgeCopy.source_title || '无题' }}」</h2>
-                    <p>
-                      这是独立快照，日记原文未被移动。副本标签和资料文件夹独立管理。
+                    <p v-if="currentOrganizationResult.current_version !== currentOrganizationResult.source_version" class="entry-organization-suggestion__warning">
+                      原文已有更新，请核对后再决定是否采用这条建议。
                     </p>
-                  </div>
-                  <div class="knowledge-copy-source__actions">
-                    <span class="knowledge-copy-source__status" :class="`is-${draft.knowledgeCopy.status}`">
-                      {{
-                        draft.knowledgeCopy.status === 'changed'
-                          ? `来源已更新到第 ${draft.knowledgeCopy.current_version} 版`
-                          : draft.knowledgeCopy.status === 'unavailable'
-                            ? '来源日记暂不可用'
-                            : '与来源版本一致'
-                      }}
-                    </span>
-                    <button
-                      type="button"
-                      class="command-button"
-                      :disabled="draft.knowledgeCopy.status === 'unavailable'"
-                      @click="openQuestionSource({ entry_id: draft.knowledgeCopy.source_entry_id, version: draft.knowledgeCopy.source_version })"
-                    >查看来源</button>
-                    <button
-                      v-if="draft.knowledgeCopy.status === 'changed'"
-                      type="button"
-                      class="button"
-                      :disabled="saving || isDirty || !isReady"
-                      @click="refreshCurrentKnowledgeCopy"
-                    >更新副本…</button>
-                  </div>
-                </section>
-                <EntryAttachments
-                  v-if="draft.id && draft.kind !== 'memory' && !isMaterialEntry"
-                  :key="draft.id"
-                  ref="entryAttachments"
-                  :entry-id="draft.id"
-                  :ready="isReady"
-                  @busy="attachmentBusy = $event"
-                  @append="draft.body += $event"
-                  @confirm-remove="removeEntryAttachment"
-                />
-              </form>
+                    <button type="button" @click="openAutomaticOrganization">查看并审核整理结果</button>
+                  </section>
+                  <section
+                    v-if="draft.kind === 'note' && draft.knowledgeCopy"
+                    class="knowledge-copy-source"
+                    aria-labelledby="knowledge-copy-source-title"
+                  >
+                    <div>
+                      <p class="kicker">Independent copy</p>
+                      <h2 id="knowledge-copy-source-title">来自日记「{{ draft.knowledgeCopy.source_title || '无题' }}」</h2>
+                      <p>
+                        这是独立快照，日记原文未被移动。副本标签和资料文件夹独立管理。
+                      </p>
+                    </div>
+                    <div class="knowledge-copy-source__actions">
+                      <span class="knowledge-copy-source__status" :class="`is-${draft.knowledgeCopy.status}`">
+                        {{
+                          draft.knowledgeCopy.status === 'changed'
+                            ? `来源已更新到第 ${draft.knowledgeCopy.current_version} 版`
+                            : draft.knowledgeCopy.status === 'unavailable'
+                              ? '来源日记暂不可用'
+                              : '与来源版本一致'
+                        }}
+                      </span>
+                      <button
+                        type="button"
+                        class="command-button"
+                        :disabled="draft.knowledgeCopy.status === 'unavailable'"
+                        @click="openQuestionSource({ entry_id: draft.knowledgeCopy.source_entry_id, version: draft.knowledgeCopy.source_version })"
+                      >查看来源</button>
+                      <button
+                        v-if="draft.knowledgeCopy.status === 'changed'"
+                        type="button"
+                        class="button"
+                        :disabled="saving || isDirty || !isReady"
+                        @click="refreshCurrentKnowledgeCopy"
+                      >更新副本…</button>
+                    </div>
+                  </section>
+                  <EntryAttachments
+                    v-if="draft.id && draft.kind !== 'memory' && !isMaterialEntry"
+                    :key="draft.id"
+                    ref="entryAttachments"
+                    :entry-id="draft.id"
+                    :ready="isReady"
+                    @busy="attachmentBusy = $event"
+                    @append="draft.body += $event"
+                    @confirm-remove="removeEntryAttachment"
+                  />
+                </template>
+              </DocumentEditorSheet>
             </div>
 
             <aside v-if="activePage === 'journal' && !propertiesOpen" class="journal-context" aria-label="当前记录的关联内容">
@@ -4891,7 +4922,6 @@ onBeforeUnmount(() => {
         :title="feedback?.text"
         role="status"
       >{{ feedback?.text }}</span>
-      <span v-if="showSaveStatus" class="save-status" :class="{ 'save-status--changed': isDirty }">{{ saveStateText }}</span>
     </footer>
 
     <dialog

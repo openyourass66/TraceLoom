@@ -805,16 +805,17 @@ kbd {
   pointer-events: none;
 }
 .workspace--journal .document-sheet.journal-page > * { position: relative; z-index: 1; }
-/* 工具栏里的下拉菜单需要盖过后面的正文编辑器，不能被后序同层内容压住。 */
-.workspace--journal .document-sheet.journal-page > .document-toolbar { z-index: 3; }
+/* 吸顶工具栏需要盖过后面的正文编辑器，不能被后序同层内容压住。 */
+.workspace--journal .document-sheet.journal-page > .document-toolbar { position: sticky; top: 0; z-index: 10; }
+.workspace--journal .document-sheet.journal-page > .journal-route-art,
 .journal-route-art {
   position: absolute;
   z-index: 0 !important;
   right: 26px;
-  bottom: 38px;
-  width: min(42%, 280px);
+  bottom: 24px;
+  width: min(34%, 220px);
   color: var(--warm);
-  opacity: .15;
+  opacity: .12;
   pointer-events: none;
 }
 .journal-route-art path {
@@ -831,16 +832,17 @@ kbd {
 }
 .journal-route-art circle { fill: var(--paper); stroke: currentColor; stroke-width: 1; }
 .workspace--journal .document-sheet .document-title {
-  max-width: 13em;
-  font: 500 clamp(30px, 3.5vw, 42px)/1.24 var(--serif);
-  letter-spacing: .035em;
+  max-width: 15em;
+  font: 500 clamp(26px, 3vw, 36px)/1.28 var(--serif);
+  letter-spacing: .03em;
 }
 .workspace--journal .document-sheet :is(.cm-scroller, .ProseMirror, .markdown-preview) {
   max-width: 42em;
   color: color-mix(in srgb, var(--text) 94%, transparent);
-  font: 16px/1.95 var(--serif);
+  font: 16px/1.9 var(--serif);
 }
-.workspace--journal .document-toolbar { margin-top: 4px; border-bottom: 1px solid var(--line); }
+.workspace--journal .document-toolbar { margin-top: 2px; }
+.document-scroll { scroll-padding-top: 56px; }
 .document-save-state { margin: 2px 0 0; color: var(--faint); font-size: 11px; letter-spacing: .04em; }
 .document-save-state--changed { color: var(--warm); font-weight: 650; }
 .document-actions__menu { margin-inline: 1px; }
@@ -1169,8 +1171,8 @@ kbd {
   pointer-events: none;
 }
 .workspace--knowledge .document-sheet:not(.journal-page) > * { position: relative; z-index: 1; }
-.workspace--knowledge .document-sheet:not(.journal-page) > .document-toolbar { z-index: 3; }
-.workspace--knowledge .document-toolbar { margin: 0 0 28px; padding: 0 0 12px; border-bottom: 1px solid var(--line); }
+.workspace--knowledge .document-sheet:not(.journal-page) > .document-toolbar { position: sticky; top: 0; z-index: 10; }
+.workspace--knowledge .document-toolbar { margin: 0 -10px 20px; padding: 5px 10px; background: color-mix(in srgb, var(--bg) 93%, transparent); }
 .workspace--knowledge .document-title { max-width: 14em; font: 500 clamp(32px, 4vw, 48px)/1.2 var(--serif); }
 .workspace--knowledge .document-title.document-title--material { max-width: 24em; font: 500 clamp(22px, 2.6vw, 30px)/1.35 var(--serif); }
 .workspace--knowledge .markdown-editor,

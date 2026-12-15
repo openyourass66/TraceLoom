@@ -11,11 +11,17 @@ import {
   ref,
   watch,
 } from 'vue'
+import type { RichFormatAction } from './RichTextEditor.vue'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   modelValue: string
   mode: 'source' | 'rich' | 'preview'
-}>()
+  placeholder?: string
+  autofocus?: boolean
+}>(), {
+  placeholder: '开始输入正文…',
+  autofocus: false,
+})
 
 const emit = defineEmits<{
   'update:modelValue': [value: string]
@@ -38,7 +44,7 @@ md.renderer.rules.link_close = () => ''
 
 const editorHost = ref<HTMLDivElement | null>(null)
 const RichTextEditor = defineAsyncComponent(() => import('./RichTextEditor.vue'))
-const richEditor = ref<{ focus: () => void } | null>(null)
+const richEditor = ref<{ focus: () => void; format: (action: RichFormatAction) => void } | null>(null)
 let view: EditorView | null = null
 let applyingExternal = false
 
@@ -52,7 +58,13 @@ function focus(): void {
   view?.focus()
 }
 
-defineExpose({ focus })
+function format(action: RichFormatAction): void {
+  if (props.mode === 'rich') {
+    richEditor.value?.format(action)
+  }
+}
+
+defineExpose({ focus, format })
 
 watch(
   () => props.mode,
@@ -120,6 +132,9 @@ onMounted(() => {
     ],
     parent: editorHost.value,
   })
+  if (props.autofocus && props.mode === 'source') {
+    view.focus()
+  }
 })
 
 onBeforeUnmount(() => {
@@ -131,7 +146,14 @@ onBeforeUnmount(() => {
 <template>
   <div class="markdown-editor">
     <div v-show="mode === 'source'" ref="editorHost" class="markdown-source"></div>
-    <RichTextEditor v-if="mode === 'rich'" ref="richEditor" :model-value="modelValue" @update:model-value="emit('update:modelValue', $event)" />
+    <RichTextEditor
+      v-if="mode === 'rich'"
+      ref="richEditor"
+      :model-value="modelValue"
+      :placeholder="placeholder"
+      :autofocus="autofocus"
+      @update:model-value="emit('update:modelValue', $event)"
+    />
     <div v-if="mode === 'preview'" class="markdown-preview" role="region" aria-label="Markdown 预览">
       <div v-if="previewHtml" class="md-preview" v-html="previewHtml"></div>
       <p v-else class="empty-preview">正文为空</p>

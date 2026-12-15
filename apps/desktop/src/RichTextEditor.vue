@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { defaultValueCtx, Editor, editorViewCtx, preserveSourceCtx, rootAttrsCtx, rootCtx } from '@milkdown/kit/core'
 import { history } from '@milkdown/kit/plugin/history'
 import { listener, listenerConfigCtx, listenerCtx } from '@milkdown/kit/plugin/listener'
@@ -18,28 +18,121 @@ import { gfm } from '@milkdown/kit/preset/gfm'
 import { callCommand, getMarkdown, setMarkdown } from '@milkdown/kit/utils'
 import '@milkdown/kit/prose/view/style/prosemirror.css'
 import '@milkdown/kit/prose/tables/style/tables.css'
+import NavIcon from './NavIcon.vue'
 
-const props = defineProps<{ modelValue: string }>()
-const emit = defineEmits<{ 'update:modelValue': [string] }>()
+export type RichFormatAction =
+  | 'heading'
+  | 'bold'
+  | 'italic'
+  | 'code'
+  | 'bullet'
+  | 'ordered'
+  | 'quote'
+
+const props = withDefaults(defineProps<{
+  modelValue: string
+  placeholder?: string
+  autofocus?: boolean
+}>(), {
+  placeholder: '开始输入正文…',
+  autofocus: false,
+})
+
+const emit = defineEmits<{
+  'update:modelValue': [string]
+  'ready': []
+}>()
+
+const container = ref<HTMLDivElement | null>(null)
 const host = ref<HTMLDivElement | null>(null)
 const ready = ref(false)
 const error = ref('')
+const bubble = ref<{ visible: boolean; x: number; y: number }>({ visible: false, x: 0, y: 0 })
+
 let editor: Editor | null = null
 let disposed = false
 let replacing = false
 
-const toolbar = [
-  { label: '二级标题', run: callCommand(wrapInHeadingCommand.key, 2) },
-  { label: '加粗', run: callCommand(toggleStrongCommand.key) },
-  { label: '斜体', run: callCommand(toggleEmphasisCommand.key) },
-  { label: '代码', run: callCommand(toggleInlineCodeCommand.key) },
-  { label: '无序列表', run: callCommand(toggleBulletListCommand.key) },
-  { label: '有序列表', run: callCommand(toggleOrderedListCommand.key) },
-  { label: '引用', run: callCommand(toggleBlockquoteCommand.key) },
+const isEmpty = computed(() => props.modelValue.trim() === '')
+
+const formatCommands: Record<RichFormatAction, ReturnType<typeof callCommand>> = {
+  heading: callCommand(wrapInHeadingCommand.key, 2),
+  bold: callCommand(toggleStrongCommand.key),
+  italic: callCommand(toggleEmphasisCommand.key),
+  code: callCommand(toggleInlineCodeCommand.key),
+  bullet: callCommand(toggleBulletListCommand.key),
+  ordered: callCommand(toggleOrderedListCommand.key),
+  quote: callCommand(toggleBlockquoteCommand.key),
+}
+
+const bubbleItems: ReadonlyArray<{ action: RichFormatAction; icon: string; label: string }> = [
+  { action: 'bold', icon: 'bold', label: '加粗' },
+  { action: 'italic', icon: 'italic', label: '斜体' },
+  { action: 'code', icon: 'code', label: '行内代码' },
+  { action: 'heading', icon: 'heading', label: '二级标题' },
+  { action: 'quote', icon: 'quote', label: '引用' },
+  { action: 'bullet', icon: 'list-bullet', label: '无序列表' },
 ]
 
 function focus(): void {
   if (ready.value) editor?.action((ctx) => ctx.get(editorViewCtx).focus())
+}
+
+function format(action: RichFormatAction): void {
+  if (!ready.value || !editor) return
+  editor.action(formatCommands[action])
+  focus()
+  window.requestAnimationFrame(updateSelectionBubble)
+}
+
+function hideBubble(): void {
+  if (bubble.value.visible) {
+    bubble.value = { visible: false, x: 0, y: 0 }
+  }
+}
+
+function updateSelectionBubble(): void {
+  if (!ready.value || !host.value || !container.value) {
+    hideBubble()
+    return
+  }
+  const selection = window.getSelection()
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+    hideBubble()
+    return
+  }
+  const text = selection.toString().trim()
+  if (!text) {
+    hideBubble()
+    return
+  }
+  const anchorNode = selection.anchorNode
+  const focusNode = selection.focusNode
+  if (!anchorNode || !focusNode || !host.value.contains(anchorNode) || !host.value.contains(focusNode)) {
+    hideBubble()
+    return
+  }
+  const range = selection.getRangeAt(0)
+  const rect = range.getBoundingClientRect()
+  if (rect.width === 0 && rect.height === 0) {
+    hideBubble()
+    return
+  }
+  const hostRect = container.value.getBoundingClientRect()
+  const rawX = rect.left + rect.width / 2 - hostRect.left
+  const clampedX = Math.max(108, Math.min(hostRect.width - 108, rawX))
+  const topOffset = rect.top - hostRect.top - 42
+  bubble.value = {
+    visible: true,
+    x: clampedX,
+    y: Math.max(-6, topOffset),
+  }
+}
+
+function handleEditorKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && bubble.value.visible) {
+    hideBubble()
+  }
 }
 
 function keepLinkInEditor(event: MouseEvent): void {
@@ -59,9 +152,10 @@ watch(() => props.modelValue, (value) => {
 onMounted(async () => {
   const root = host.value
   if (!root) return
+  document.addEventListener('selectionchange', updateSelectionBubble)
   const instance = Editor.make().config((ctx) => {
     ctx.set(rootCtx, root)
-    ctx.set(rootAttrsCtx, { 'aria-label': '富文本编辑区' })
+    ctx.set(rootAttrsCtx, { 'aria-label': '正文编辑区' })
     ctx.set(defaultValueCtx, props.modelValue)
     ctx.set(preserveSourceCtx, true)
     ctx.update(imageSchema.ctx.key, (schema) => (imageContext) => {
@@ -98,45 +192,171 @@ onMounted(async () => {
     editor.action((ctx) => {
       const dom = ctx.get(editorViewCtx).dom
       dom.setAttribute('role', 'textbox')
-      dom.setAttribute('aria-label', '富文本正文')
+      dom.setAttribute('aria-label', '正文')
       dom.setAttribute('aria-multiline', 'true')
       dom.setAttribute('spellcheck', 'false')
     })
     ready.value = true
+    emit('ready')
+    if (props.autofocus) {
+      window.requestAnimationFrame(() => {
+        if (!disposed) focus()
+      })
+    }
   } catch {
-    if (!disposed) error.value = '无法打开富文本编辑器。请切回 Markdown 编辑。'
+    if (!disposed) error.value = '无法打开正文编辑器。可在「更多」中切换到 Markdown 源码编辑。'
     await instance.destroy()
   }
 })
 
 onBeforeUnmount(() => {
   disposed = true
+  document.removeEventListener('selectionchange', updateSelectionBubble)
   void editor?.destroy()
   editor = null
 })
 
-defineExpose({ focus })
+defineExpose({ focus, format })
 </script>
 
 <template>
-  <div class="rich-text-editor">
-    <div v-if="ready" class="rich-toolbar" role="group" aria-label="富文本格式">
-      <button v-for="item in toolbar" :key="item.label" type="button" class="button" @mousedown.prevent @click="editor?.action(item.run); focus()">
-        {{ item.label }}
+  <div
+    ref="container"
+    class="rich-text-editor"
+    :class="{ 'is-empty': isEmpty && ready }"
+    :data-placeholder="placeholder"
+    @keydown="handleEditorKeydown"
+    @focusout="hideBubble"
+  >
+    <div
+      v-if="bubble.visible && ready"
+      class="selection-bubble"
+      role="toolbar"
+      aria-label="选中文字格式"
+      :style="{ left: `${bubble.x}px`, top: `${bubble.y}px` }"
+    >
+      <button
+        v-for="item in bubbleItems"
+        :key="item.action"
+        type="button"
+        class="selection-bubble__btn"
+        :aria-label="item.label"
+        :title="item.label"
+        @mousedown.prevent
+        @click="format(item.action)"
+      >
+        <NavIcon :name="item.icon" />
       </button>
     </div>
-    <p v-if="error" role="alert">{{ error }}</p>
-    <p v-else-if="!ready" role="status">正在打开富文本编辑器…</p>
-    <div ref="host" @click.capture="keepLinkInEditor" @auxclick.capture="keepLinkInEditor"></div>
+    <p v-if="error" class="rich-text-editor__status" role="alert">{{ error }}</p>
+    <p v-else-if="!ready" class="rich-text-editor__status" role="status">正在载入正文…</p>
+    <div
+      ref="host"
+      class="rich-text-editor__host"
+      @click.capture="keepLinkInEditor"
+      @auxclick.capture="keepLinkInEditor"
+      @mouseup="updateSelectionBubble"
+      @keyup="updateSelectionBubble"
+    ></div>
   </div>
 </template>
 
 <style scoped>
-.rich-toolbar { display: flex; flex-wrap: wrap; gap: .3rem; padding: .25rem 0 .75rem; }
-.rich-toolbar button { font-size: .85rem; }
-.rich-text-editor :deep(.ProseMirror) { line-height: 1.65; min-height: 13rem; overflow-wrap: anywhere; outline-offset: 5px; }
-.rich-text-editor :deep(pre) { overflow: auto; padding: .65rem .8rem; background: var(--sidebar); }
-.rich-text-editor :deep(blockquote) { margin-inline: 0; border-inline-start: 3px solid var(--line); padding-inline-start: .8rem; }
-.rich-text-editor :deep(th), .rich-text-editor :deep(td) { border: 1px solid var(--line); padding: .3rem; }
-.rich-text-editor :deep([data-markdown-image]) { color: var(--muted); }
+.rich-text-editor {
+  position: relative;
+}
+
+.rich-text-editor__status {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.rich-text-editor.is-empty::before {
+  position: absolute;
+  top: 0;
+  left: 0;
+  color: var(--faint, var(--muted));
+  opacity: 0.72;
+  pointer-events: none;
+  content: attr(data-placeholder);
+  font: inherit;
+}
+
+.selection-bubble {
+  position: absolute;
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  border-radius: 9px;
+  background: var(--paper, var(--surface));
+  box-shadow: var(--shadow-md, 0 8px 24px rgba(0, 0, 0, 0.14));
+  transform: translateX(-50%);
+}
+
+.selection-bubble__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.selection-bubble__btn:hover {
+  background: var(--hover);
+  color: var(--accent);
+}
+
+.selection-bubble__btn :deep(svg) {
+  width: 15px;
+  height: 15px;
+}
+
+.rich-text-editor :deep(.ProseMirror) {
+  line-height: 1.85;
+  min-height: 15rem;
+  overflow-wrap: anywhere;
+  outline: none;
+}
+
+.rich-text-editor :deep(.ProseMirror:focus) {
+  outline: none;
+}
+
+.rich-text-editor :deep(.ProseMirror > :first-child) {
+  margin-top: 0;
+}
+
+.rich-text-editor :deep(pre) {
+  overflow: auto;
+  padding: 0.65rem 0.85rem;
+  border-radius: 8px;
+  background: var(--sidebar);
+}
+
+.rich-text-editor :deep(blockquote) {
+  margin-inline: 0;
+  border-inline-start: 3px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  padding-inline-start: 0.9rem;
+  color: var(--muted);
+}
+
+.rich-text-editor :deep(th),
+.rich-text-editor :deep(td) {
+  border: 1px solid var(--line);
+  padding: 0.35rem 0.5rem;
+}
+
+.rich-text-editor :deep([data-markdown-image]) {
+  color: var(--muted);
+}
 </style>
