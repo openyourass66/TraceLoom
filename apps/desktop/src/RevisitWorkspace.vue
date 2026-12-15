@@ -27,6 +27,7 @@ const props = defineProps<{
   ready: boolean
   currentEntry: EntrySummary | null
   initialTab?: RevisitTab
+  inline?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -185,6 +186,10 @@ function selectTab(tab: RevisitTab): void {
 }
 
 function close(): void {
+  if (props.inline) {
+    emit('close')
+    return
+  }
   dialog.value?.close()
 }
 
@@ -193,12 +198,12 @@ function handleClose(): void {
 }
 
 function openEntry(id: string): void {
-  dialog.value?.close()
+  if (!props.inline) dialog.value?.close()
   emit('openEntry', id)
 }
 
 function openDetailed(action: 'memoryReview' | 'timeline' | 'graph' | 'reports' | 'newMemory'): void {
-  dialog.value?.close()
+  if (!props.inline) dialog.value?.close()
   if (action === 'memoryReview') emit('memoryReview')
   else if (action === 'timeline') emit('timeline')
   else if (action === 'graph') emit('graph')
@@ -207,29 +212,36 @@ function openDetailed(action: 'memoryReview' | 'timeline' | 'graph' | 'reports' 
 }
 
 watch(timeKind, () => loadTimeline())
+watch(() => props.initialTab, (tab) => {
+  if (tab && tab !== activeTab.value) {
+    activeTab.value = tab
+    loadTab(tab)
+  }
+})
 watch(() => props.currentEntry?.id, () => {
   if (activeTab.value === 'relations') void loadRelations()
 })
 
 onMounted(() => {
-  if (dialog.value && !dialog.value.open) dialog.value.showModal()
+  if (!props.inline && dialog.value && !dialog.value.open) dialog.value.showModal()
   loadTab(activeTab.value)
   void loadPending()
 })
 </script>
 
 <template>
-  <Teleport to="body">
-    <dialog
+  <Teleport to="body" :disabled="inline">
+    <component
+      :is="inline ? 'section' : 'dialog'"
       ref="dialog"
-      class="confirmation-dialog revisit-dialog"
+      :class="inline ? 'revisit-inline' : 'confirmation-dialog revisit-dialog'"
       aria-labelledby="revisit-title"
       @close="handleClose"
     >
       <header class="dialog__header">
         <h2 id="revisit-title">回望</h2>
         <span class="revisit-subtitle">时间、记忆、关系与回顾</span>
-        <button type="button" class="button" @click="close">关闭</button>
+        <button type="button" class="button" @click="close">{{ inline ? '返回日记' : '关闭' }}</button>
       </header>
 
       <div class="revisit-layout">
@@ -368,7 +380,7 @@ onMounted(() => {
           <button type="button" class="revisit-detail-link" @click="openDetailed('reports')">打开完整回顾与范围筛选</button>
         </section>
       </div>
-    </dialog>
+    </component>
   </Teleport>
 </template>
 
@@ -516,5 +528,21 @@ onMounted(() => {
   .revisit-tabs button { flex: none; }
   .revisit-content { padding: 20px 16px 30px; }
   .revisit-memory-grid { grid-template-columns: 1fr; }
+}
+.revisit-inline {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: var(--paper, var(--surface));
+}
+.revisit-inline .dialog__header {
+  flex: none;
+  border-bottom: 1px solid var(--line);
+}
+.revisit-inline .revisit-layout {
+  flex: 1;
+  min-height: 0;
 }
 </style>

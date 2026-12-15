@@ -342,6 +342,8 @@ const graphOrigin = ref<NamedEndpoint | null>(null)
 const relationshipTarget = ref<{ entry: NamedEndpoint | null; entityId?: string } | null>(null)
 const timelineOpen = ref(false)
 const revisitOpen = ref(false)
+const journalSubView = ref<'journal' | 'revisit'>('journal')
+const selectedEmptyDate = ref<string | null>(null)
 const revisitInitialTab = ref<'time' | 'memory' | 'relations' | 'review'>('time')
 const revisitReturnFocus = ref<HTMLElement | null>(null)
 const journalCalendarOpen = ref(false)
@@ -550,11 +552,56 @@ const trashedGroups = computed(() => [
     entries: trashedEntries.value.filter(entry => entry.kind === 'note'),
   },
 ].filter(group => group.entries.length > 0))
-const entryListGroups = computed<Array<{ id: string; label: string; entries: DisplayEntry[] }>>(() =>
-  view.value === 'trash'
-    ? trashedGroups.value
-    : [{ id: 'all', label: '', entries: filteredEntries.value }],
-)
+function formatJournalGroupLabel(dateStr: string): string {
+  const today = localToday()
+  if (dateStr === today) {
+    const [, m, d] = dateStr.split('-').map(Number)
+    return `今天 · ${m}月${d}日`
+  }
+  const [ty, tm, td] = today.split('-').map(Number)
+  const yesterdayDate = new Date(ty, tm - 1, td - 1)
+  const yesterday = `${yesterdayDate.getFullYear()}-${String(yesterdayDate.getMonth() + 1).padStart(2, '0')}-${String(yesterdayDate.getDate()).padStart(2, '0')}`
+  if (dateStr === yesterday) {
+    const [, m, d] = dateStr.split('-').map(Number)
+    return `昨天 · ${m}月${d}日`
+  }
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr)
+  if (!match) return dateStr
+  const [, y, m, d] = match
+  const parsed = new Date(Number(y), Number(m) - 1, Number(d))
+  const weekday = new Intl.DateTimeFormat('zh-CN', { weekday: 'short' }).format(parsed)
+  return Number(y) === ty
+    ? `${Number(m)}月${Number(d)}日 ${weekday}`
+    : `${y}年${Number(m)}月${Number(d)}日`
+}
+
+function entryDateKey(entry: DisplayEntry): string {
+  if (entry.event_date) return entry.event_date
+  const date = new Date(entry.created_at)
+  if (Number.isNaN(date.getTime())) return ''
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
+const entryListGroups = computed<Array<{ id: string; label: string; entries: DisplayEntry[] }>>(() => {
+  if (view.value === 'trash') return trashedGroups.value
+  if (view.value === 'active' && activePage.value === 'journal' && !showingSearch.value) {
+    const map = new Map<string, DisplayEntry[]>()
+    for (const entry of filteredEntries.value) {
+      const key = entryDateKey(entry) || 'undated'
+      const list = map.get(key)
+      if (list) list.push(entry)
+      else map.set(key, [entry])
+    }
+    return [...map.entries()]
+      .sort(([a], [b]) => b.localeCompare(a))
+      .map(([dateKey, entries]) => ({
+        id: dateKey,
+        label: dateKey === 'undated' ? '未标注日期' : formatJournalGroupLabel(dateKey),
+        entries,
+      }))
+  }
+  return [{ id: 'all', label: '', entries: filteredEntries.value }]
+})
 
 const recallReasonLabels: Record<string, string> = {
   direct: '直接命中',
@@ -1216,6 +1263,8 @@ async function navigate(id: string) {
       clearEditor()
     }
     homeOpen.value = false
+    selectedEmptyDate.value = null
+    journalSubView.value = 'journal'
     browsingFilters.value = false
     kindFilter.value = id
     organizationView.value = 'active'
@@ -1401,28 +1450,36 @@ async function openRevisit(
       ? document.activeElement
       : null
   if (!(await leaveWorkspacePage())) return
+  if (view.value === 'trash') await switchView('active')
   revisitReturnFocus.value = trigger
   revisitInitialTab.value = viewName
-  revisitOpen.value = true
+  homeOpen.value = false
+  kindFilter.value = 'journal'
+  journalSubView.value = 'revisit'
+  revisitOpen.value = false
 }
 
 function closeRevisit() {
   revisitOpen.value = false
+  journalSubView.value = 'journal'
+  if (!draft.value && !selectedEmptyDate.value && activePage.value === 'journal') {
+    const today = localToday()
+    const todayJournal = filteredEntries.value.find(
+      entry => entry.kind === 'journal' && entry.event_date === today,
+    )
+    if (todayJournal) void selectEntry(todayJournal)
+    else startNewDraft('journal', today, { focusBody: true })
+  }
   const target = revisitReturnFocus.value
   revisitReturnFocus.value = null
   void nextTick(() => {
-    window.setTimeout(() => {
-      const replacement = document.querySelector<HTMLElement>(
-        `[data-revisit-trigger="${revisitInitialTab.value}"]`,
-      )
-      const focusTarget = replacement ?? (target?.isConnected ? target : null)
-      focusTarget?.focus()
-    }, 350)
+    target?.isConnected && target.focus()
   })
 }
 
 async function openEntryFromRevisit(id: string) {
   revisitOpen.value = false
+  journalSubView.value = 'journal'
   await nextTick()
   await openRelatedEntry(id)
 }
@@ -1986,6 +2043,8 @@ function startNewDraft(kind: EntryKind, journalDate?: string, options?: { focusB
   cancelEntryLoad()
   view.value = 'active'
   homeOpen.value = false
+  selectedEmptyDate.value = null
+  if (kind === 'journal') journalSubView.value = 'journal'
   const next = emptyDraft(kind)
   if (kind === 'journal' && journalDate) next.eventDate = journalDate
   draft.value = next
@@ -2025,6 +2084,34 @@ async function resumeJournal(): Promise<void> {
   await requestNewEntry('journal')
 }
 
+async function selectCalendarDate(date: string): Promise<void> {
+  if (!isReady.value) return
+  journalSubView.value = 'journal'
+  const matches = activeEntries.value
+    .filter(entry => entry.kind === 'journal' && entry.event_date === date)
+    .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+  if (matches.length) {
+    selectedEmptyDate.value = null
+    await selectEntry(matches[0])
+    void nextTick(() => {
+      const groupEl = sidebar.value?.querySelector<HTMLElement>(`[data-journal-date="${date}"]`)
+      groupEl?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+    })
+    return
+  }
+  if (date === localToday()) {
+    selectedEmptyDate.value = null
+    await requestNewEntry('journal', date)
+    return
+  }
+  if (!(await confirmDiscardIfNeeded('查看其他日期'))) return
+  clearEditor()
+  homeOpen.value = false
+  kindFilter.value = 'journal'
+  selectedEmptyDate.value = date
+  navigationOpen.value = false
+}
+
 async function openCalendarJournal(entry: EntrySummary): Promise<void> {
   journalCalendarOpen.value = false
   await nextTick()
@@ -2060,6 +2147,8 @@ async function selectEntry(entry: EntrySummary): Promise<void> {
   if (view.value !== 'active' || !isReady.value) {
     return
   }
+  selectedEmptyDate.value = null
+  if (entry.kind === 'journal') journalSubView.value = 'journal'
   if (assistantOpen.value) closeAssistant()
   if (draft.value?.id === entry.id) {
     homeOpen.value = false
@@ -4025,7 +4114,26 @@ onBeforeUnmount(() => {
         @keydown="handleLibraryKeys"
       >
         <div class="library-heading">
-          <h1>{{ view === 'trash' ? '回收站' : kindFilter === 'all' ? '资料库' : pageLabels[kindFilter] }}</h1>
+          <div
+            v-if="view === 'active' && activePage === 'journal'"
+            class="journal-space-tabs"
+            role="tablist"
+            aria-label="日记空间视图"
+          >
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="journalSubView === 'journal'"
+              @click="closeRevisit()"
+            >日记</button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="journalSubView === 'revisit'"
+              @click="openRevisit(revisitInitialTab, $event)"
+            >回望</button>
+          </div>
+          <h1 v-else>{{ view === 'trash' ? '回收站' : kindFilter === 'all' ? '资料库' : pageLabels[kindFilter] }}</h1>
           <button
             v-if="view === 'trash'"
             type="button"
@@ -4038,22 +4146,23 @@ onBeforeUnmount(() => {
             v-else
             type="button"
             class="command-button library-add"
-             :title="kindFilter === 'journal' ? '新建日记' : kindFilter === 'memory' ? '新建记忆' : '新建笔记'"
+            :title="kindFilter === 'journal' ? '新建日记' : kindFilter === 'memory' ? '新建记忆' : '新建笔记'"
             @click="requestNewEntry(kindFilter === 'all' ? 'note' : kindFilter)"
           >
             <span class="symbol" aria-hidden="true">&#xE710;</span>
           </button>
         </div>
 
-        <JournalCalendar v-if="view === 'active' && kindFilter === 'journal' && !showingSearch" inline
-          :today="localToday()" :active-date="draft?.eventDate" :entries="activeEntries"
-          @open-entry="selectEntry" @write-journal="writeCalendarJournal" />
-        <nav v-if="!homeOpen && view === 'active' && activePage === 'journal'" class="journal-revisit-nav" aria-label="日记回望">
-          <button type="button" data-revisit-trigger="time" @click="openRevisit('time', $event)"><NavIcon name="timeline" /><span>时间</span></button>
-          <button type="button" data-revisit-trigger="memory" :aria-pressed="kindFilter === 'memory'" @click="openRevisit('memory', $event)"><NavIcon name="memory" /><span>记忆</span></button>
-          <button type="button" data-revisit-trigger="relations" @click="openRevisit('relations', $event)"><NavIcon name="graph" /><span>关系</span></button>
-          <button type="button" data-revisit-trigger="review" @click="openRevisit('review', $event)"><NavIcon name="reports" /><span>回顾</span></button>
-        </nav>
+        <JournalCalendar
+          v-if="view === 'active' && kindFilter === 'journal' && !showingSearch"
+          inline
+          :today="localToday()"
+          :active-date="selectedEmptyDate || draft?.eventDate"
+          :entries="activeEntries"
+          @select-date="selectCalendarDate"
+          @open-entry="selectEntry"
+          @write-journal="writeCalendarJournal"
+        />
         <div v-if="view === 'active' && kindFilter === 'memory'" class="section-actions">
           <button type="button" class="button" :disabled="!isReady" @click="navigate('review')">待审核记忆</button>
           <button type="button" class="button" @click="requestNewEntry('memory')">新建记忆</button>
@@ -4063,8 +4172,15 @@ onBeforeUnmount(() => {
             <button v-for="tab in shelfTabs" :key="tab.id" type="button" class="button"
               :aria-pressed="organizationView === tab.id" @click="organizationView = tab.id">{{ tab.label }}</button>
           </template>
-          <button class="command-button" type="button" :aria-expanded="browsingFilters"
-            @click="browsingFilters = !browsingFilters"><NavIcon name="search" />筛选</button>
+          <button
+            class="command-button"
+            :class="{ 'search-filter-toggle--active': hasSearchFilters || Boolean(searchText) }"
+            type="button"
+            :aria-expanded="browsingFilters"
+            @click="browsingFilters = !browsingFilters; searchFiltersOpen = browsingFilters"
+          >
+            <NavIcon name="search" />筛选
+          </button>
         </div>
         <div v-show="browsingFilters || homeOpen" v-if="view === 'active'" class="library-search">
           <form class="search-box" role="search" aria-label="搜索资料库" @submit.prevent="runSearch()">
@@ -4075,8 +4191,8 @@ onBeforeUnmount(() => {
               type="search"
               maxlength="256"
               autocomplete="off"
-              placeholder="搜索标题或正文"
-              aria-label="搜索标题或正文"
+              placeholder="按关键词过滤列表"
+              aria-label="按关键词过滤列表"
               aria-keyshortcuts="Ctrl+F"
               @keydown="handleSearchKeys"
             />
@@ -4084,16 +4200,6 @@ onBeforeUnmount(() => {
               <span class="symbol" aria-hidden="true">&#xE711;</span>
             </button>
           </form>
-          <button
-            type="button"
-            class="command-button search-filter-toggle"
-            :class="{ 'search-filter-toggle--active': hasSearchFilters }"
-            :aria-expanded="searchFiltersOpen"
-            :aria-controls="searchFiltersOpen ? 'search-filters' : undefined"
-            @click="searchFiltersOpen = !searchFiltersOpen"
-          >
-            筛选
-          </button>
         </div>
 
         <p
@@ -4175,7 +4281,12 @@ onBeforeUnmount(() => {
             {{ view === 'trash' ? '废纸篓为空' : kindFilter === 'all' ? '暂无条目' : '此类型暂无条目' }}
           </p>
 
-          <section v-for="group in entryListGroups" :key="group.id" class="entry-list-group">
+          <section
+            v-for="group in entryListGroups"
+            :key="group.id"
+            class="entry-list-group"
+            :data-journal-date="view === 'active' && activePage === 'journal' ? group.id : undefined"
+          >
             <header v-if="view === 'trash'" class="entry-list-group__head">
               <h2 class="entry-list-group__title">{{ group.label }} · {{ group.entries.length }}</h2>
               <div class="entry-list-group__actions">
@@ -4192,6 +4303,13 @@ onBeforeUnmount(() => {
                 >永久删除</button>
               </div>
             </header>
+            <header
+              v-else-if="view === 'active' && activePage === 'journal' && group.label"
+              class="journal-date-group__head"
+            >
+              <span>{{ group.label }}</span>
+              <small v-if="group.entries.length > 1">{{ group.entries.length }} 篇</small>
+            </header>
             <ul class="entry-list">
             <li
               v-for="entry in group.entries"
@@ -4202,6 +4320,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="entry-open"
+                :class="{ 'entry-open--journal': view === 'active' && activePage === 'journal' }"
                 :aria-current="selectedId === entry.id ? 'true' : undefined"
                 :aria-haspopup="entryMenuAvailable(entry) ? 'menu' : undefined"
                 :aria-keyshortcuts="entryMenuAvailable(entry) ? 'Shift+F10' : undefined"
@@ -4210,7 +4329,7 @@ onBeforeUnmount(() => {
                 @click="view === 'active' ? selectEntry(entry) : selectTrashedEntry(entry)"
                 @keydown="handleEntryMenuKeydown($event, entry)"
               >
-                <span class="entry-glyph" :class="entry.kind">
+                <span v-if="!(view === 'active' && activePage === 'journal')" class="entry-glyph" :class="entry.kind">
                   <img
                     v-if="entry.material?.type === 'image' && entry.material.state !== 'missing'"
                     :src="materialContentUrl(entry.id)"
@@ -4220,20 +4339,31 @@ onBeforeUnmount(() => {
                   <NavIcon v-else :name="entry.kind" />
                 </span>
                 <span class="entry-text">
-                  <span class="entry-title">{{ entryDisplayTitle(entry) }}</span>
-                  <span class="entry-detail">
-                    <span>{{ entry.material ? materialTypeLabels[entry.material.type] : entry.memory_type ? memoryTypeLabels[entry.memory_type] + '记忆' : entryKindLabels[entry.kind] }}</span>
-                    <span v-if="entry.annotation" class="entry-annotation">{{ entry.annotation }}</span>
-                    <span v-if="view === 'trash' && entry.deleted_at">删除于 {{ formatLocalDate(entry.deleted_at) }}</span>
-                    <span v-if="entry.material?.storage === 'linked'">{{ entry.material.state === 'missing' ? '原件失效' : '外部文件' }}</span>
-                    <span v-if="searchText && entry.recall_reason && (searchRelated || searchSemantic)" class="entry-recall">{{ entry.recall_reason === 'source' && entry.kind === 'memory' ? '原文命中' : recallReasonLabels[entry.recall_reason] }}</span>
-                    <span>{{ entry.event_date || formatLocalDate(entry.created_at) }}</span>
+                  <span class="entry-title-row">
+                    <span class="entry-title">{{ entryDisplayTitle(entry) }}</span>
                     <span v-if="entry.private" class="entry-private">
                       <span class="symbol" aria-hidden="true">&#xE72E;</span>
                       <span class="visually-hidden">私密</span>
                     </span>
                   </span>
-                  <span v-if="entry.snippet" class="entry-snippet">{{ entry.snippet }}</span>
+                  <template v-if="view === 'active' && activePage === 'journal'">
+                    <span v-if="entry.snippet || entry.excerpt" class="entry-excerpt">{{ entry.snippet || entry.excerpt }}</span>
+                    <span v-if="entry.word_count || (searchText && entry.recall_reason && (searchRelated || searchSemantic))" class="entry-detail">
+                      <span v-if="entry.word_count">{{ entry.word_count }} 字</span>
+                      <span v-if="searchText && entry.recall_reason && (searchRelated || searchSemantic)" class="entry-recall">{{ entry.recall_reason === 'source' && entry.kind === 'memory' ? '原文命中' : recallReasonLabels[entry.recall_reason] }}</span>
+                    </span>
+                  </template>
+                  <template v-else>
+                    <span class="entry-detail">
+                      <span>{{ entry.material ? materialTypeLabels[entry.material.type] : entry.memory_type ? memoryTypeLabels[entry.memory_type] + '记忆' : entryKindLabels[entry.kind] }}</span>
+                      <span v-if="entry.annotation" class="entry-annotation">{{ entry.annotation }}</span>
+                      <span v-if="view === 'trash' && entry.deleted_at">删除于 {{ formatLocalDate(entry.deleted_at) }}</span>
+                      <span v-if="entry.material?.storage === 'linked'">{{ entry.material.state === 'missing' ? '原件失效' : '外部文件' }}</span>
+                      <span v-if="searchText && entry.recall_reason && (searchRelated || searchSemantic)" class="entry-recall">{{ entry.recall_reason === 'source' && entry.kind === 'memory' ? '原文命中' : recallReasonLabels[entry.recall_reason] }}</span>
+                      <span>{{ entry.event_date || formatLocalDate(entry.created_at) }}</span>
+                    </span>
+                    <span v-if="entry.snippet" class="entry-snippet">{{ entry.snippet }}</span>
+                  </template>
                 </span>
               </button>
             </li>
@@ -4293,6 +4423,21 @@ onBeforeUnmount(() => {
         >
           <ReviewReports v-if="!standaloneReport" ref="reports" :entries="recentEntries" :ready="isReady" @open-entry="selectEntry" />
         </WorkspaceHome>
+        <RevisitWorkspace
+          v-else-if="view === 'active' && activePage === 'journal' && journalSubView === 'revisit'"
+          inline
+          :entries="activeEntries"
+          :ready="isReady"
+          :current-entry="currentEntrySummary"
+          :initial-tab="revisitInitialTab"
+          @close="closeRevisit"
+          @open-entry="openEntryFromRevisit"
+          @memory-review="openMemoryReviewFromRevisit"
+          @timeline="openTimelineFromRevisit"
+          @graph="openGraphFromRevisit"
+          @reports="openReportsFromRevisit"
+          @new-memory="newMemoryFromRevisit"
+        />
         <div v-else-if="entryLoading" class="pane-message" role="status" aria-busy="true">
           正在打开条目…
         </div>
@@ -4300,6 +4445,17 @@ onBeforeUnmount(() => {
           <p>{{ editorError }}</p>
           <button type="button" class="button" :disabled="!isReady" @click="view === 'active' ? retryActiveEntry() : retryTrashedEntry()">
             重试
+          </button>
+        </div>
+        <div
+          v-else-if="view === 'active' && activePage === 'journal' && selectedEmptyDate && !draft"
+          class="pane-message pane-message--empty journal-empty-date"
+        >
+          <p class="journal-empty-date__day">{{ selectedEmptyDate }}</p>
+          <h2>这天还没有写日记</h2>
+          <p>可以在这里补写这天的记录，或从左侧日历选择其他日期。</p>
+          <button type="button" class="button button--primary" @click="requestNewEntry('journal', selectedEmptyDate)">
+            补写这天的日记
           </button>
         </div>
 
@@ -4580,12 +4736,10 @@ onBeforeUnmount(() => {
 
             <aside v-if="activePage === 'journal' && !propertiesOpen" class="journal-context" aria-label="当前记录的关联内容">
               <header class="journal-context__heading">
-                <div><p class="kicker">Nearby</p><h2>与这篇有关</h2></div>
-                <button type="button" data-revisit-trigger="memory" @click="openRevisit('memory', $event)">回望</button>
+                <div><h2>与这篇有关</h2></div>
               </header>
 
               <section class="journal-context__card">
-                <p class="kicker">Context</p>
                 <h3>{{ draft.kind === 'memory' ? '这段记忆从原文中来' : '继续问这篇记录' }}</h3>
                 <p>{{ draft.tagsText ? `当前标签：${draft.tagsText}` : '还没有标签。添加标签后，相关记录会在这里更容易被找到。' }}</p>
                 <button type="button" @click="openAssistant('current')">问问知迹</button>
@@ -4611,12 +4765,6 @@ onBeforeUnmount(() => {
                 <strong>{{ memoryPendingCount }}</strong>
                 <small>查看原文与来源</small>
               </button>
-
-              <nav class="journal-context__links" aria-label="日记回望">
-                <button type="button" data-revisit-trigger="time" @click="openRevisit('time', $event)"><NavIcon name="timeline" />时间线</button>
-                <button type="button" data-revisit-trigger="relations" @click="openRevisit('relations', $event)"><NavIcon name="graph" />关系</button>
-                <button type="button" data-revisit-trigger="review" @click="openRevisit('review', $event)"><NavIcon name="reports" />回顾</button>
-              </nav>
 
               <section class="journal-context__related" aria-labelledby="journal-related-title">
                 <header><h3 id="journal-related-title">相关记录</h3><span>{{ journalRelatedEntries.length }} 条</span></header>
@@ -4747,21 +4895,6 @@ onBeforeUnmount(() => {
       v-if="timelineOpen"
       @close="timelineOpen = false"
       @open-entry="openTimelineEntry"
-    />
-
-    <RevisitWorkspace
-      v-if="revisitOpen"
-      :entries="activeEntries"
-      :ready="isReady"
-      :current-entry="currentEntrySummary"
-      :initial-tab="revisitInitialTab"
-      @close="closeRevisit"
-      @open-entry="openEntryFromRevisit"
-      @memory-review="openMemoryReviewFromRevisit"
-      @timeline="openTimelineFromRevisit"
-      @graph="openGraphFromRevisit"
-      @reports="openReportsFromRevisit"
-      @new-memory="newMemoryFromRevisit"
     />
 
     <JournalCalendar

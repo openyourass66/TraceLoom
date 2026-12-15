@@ -265,6 +265,8 @@ export interface EntrySummary {
   updated_at: string
   deleted_at: string | null
   version: number
+  excerpt?: string
+  word_count?: number
 }
 
 export type MaterialType =

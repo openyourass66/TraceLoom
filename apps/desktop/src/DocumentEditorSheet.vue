@@ -87,9 +87,6 @@ const emit = defineEmits<{
 const titleInput = ref<HTMLTextAreaElement | null>(null)
 const bodyEditor = ref<InstanceType<typeof MarkdownEditor> | null>(null)
 const propertiesBtn = ref<HTMLButtonElement | null>(null)
-const tagInputOpen = ref(false)
-const tagInputValue = ref('')
-const tagInputEl = ref<HTMLInputElement | null>(null)
 
 const formatButtons: ReadonlyArray<{ action: RichFormatAction; icon: string; label: string }> = [
   { action: 'heading', icon: 'heading', label: '二级标题' },
@@ -155,46 +152,9 @@ function applyFormat(action: RichFormatAction): void {
   bodyEditor.value?.format(action)
 }
 
-function openTagInput(): void {
-  tagInputOpen.value = true
-  void nextTick(() => tagInputEl.value?.focus())
-}
-
-function commitTagInput(closeAfter = false): void {
-  const incoming = tagInputValue.value
-    .split(/[,，、\n]/)
-    .map(item => item.trim().replace(/^#+/, '').trim())
-    .filter(Boolean)
-  if (incoming.length) {
-    const next = [...parsedTags.value]
-    for (const tag of incoming) {
-      if (!next.includes(tag)) next.push(tag)
-    }
-    emit('update:tagsText', next.join(', '))
-  }
-  tagInputValue.value = ''
-  if (closeAfter) tagInputOpen.value = false
-}
-
 function removeTag(tag: string): void {
   const next = parsedTags.value.filter(item => item !== tag)
   emit('update:tagsText', next.join(', '))
-}
-
-function handleTagKeydown(event: KeyboardEvent): void {
-  if (event.isComposing) return
-  if (event.key === 'Enter' || event.key === ',' || event.key === '，') {
-    event.preventDefault()
-    if (!tagInputValue.value.trim()) {
-      tagInputOpen.value = false
-      return
-    }
-    commitTagInput(false)
-  } else if (event.key === 'Escape') {
-    event.preventDefault()
-    tagInputValue.value = ''
-    tagInputOpen.value = false
-  }
 }
 
 defineExpose({
@@ -275,7 +235,7 @@ defineExpose({
       @keydown.enter="focusBodyFromTitle"
     ></textarea>
 
-    <div class="document-tags" aria-label="条目标签">
+    <div v-if="parsedTags.length" class="document-tags" aria-label="条目标签">
       <span v-for="tag in parsedTags" :key="tag" class="document-tag-chip">
         <span>#{{ tag }}</span>
         <button
@@ -287,27 +247,6 @@ defineExpose({
           <NavIcon name="x" />
         </button>
       </span>
-      <input
-        v-if="tagInputOpen"
-        ref="tagInputEl"
-        v-model="tagInputValue"
-        type="text"
-        class="document-tag-input"
-        maxlength="48"
-        placeholder="输入标签，回车确认"
-        aria-label="新增标签"
-        @keydown="handleTagKeydown"
-        @blur="commitTagInput(true)"
-      />
-      <button
-        v-else
-        type="button"
-        class="document-tag-add"
-        @click="openTagInput"
-      >
-        <NavIcon name="plus" />
-        <span>添加标签</span>
-      </button>
     </div>
 
     <div class="document-toolbar document-toolbar--sticky" aria-label="条目工具栏">

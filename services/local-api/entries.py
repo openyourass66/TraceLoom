@@ -744,6 +744,17 @@ def _dump_tags(tags: list[str]) -> str:
     return json.dumps(tags, ensure_ascii=False, separators=(",", ":"))
 
 
+def _body_excerpt(head: str | None) -> str:
+    if not head:
+        return ""
+    for line in head.splitlines():
+        cleaned = re.sub(r"^\s{0,3}(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+\.\s+)", "", line).strip()
+        cleaned = re.sub(r"[`*_~]+", "", cleaned).strip()
+        if cleaned:
+            return cleaned[:80]
+    return ""
+
+
 def row_to_entry(row: sqlite3.Row) -> dict[str, Any]:
     entry = {
         "id": row["id"],
@@ -764,6 +775,10 @@ def row_to_entry(row: sqlite3.Row) -> dict[str, Any]:
         entry["memory_type"] = row["memory_type"]
     if "body" in row.keys():
         entry["body"] = row["body"]
+    if "body_head" in row.keys():
+        entry["excerpt"] = _body_excerpt(row["body_head"])
+    if "word_count" in row.keys():
+        entry["word_count"] = int(row["word_count"] or 0)
     return entry
 
 
@@ -1165,8 +1180,14 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
     def list_entries(deleted: bool = False, summary: bool = True) -> list[dict[str, Any]]:
         condition = "deleted_at IS NOT NULL" if deleted else "deleted_at IS NULL"
         columns = ENTRY_SUMMARY_COLUMNS if summary else ENTRY_COLUMNS
+        extra = (
+            ", substr(body, 1, 320) AS body_head, "
+            "length(replace(replace(replace(replace(body, ' ', ''), char(10), ''), char(13), ''), char(9), '')) AS word_count"
+            if summary
+            else ""
+        )
         statement = (
-            f"SELECT {columns}, (SELECT memory_type FROM memory_types WHERE entry_id = entries.id) AS memory_type "
+            f"SELECT {columns}{extra}, (SELECT memory_type FROM memory_types WHERE entry_id = entries.id) AS memory_type "
             f"FROM entries WHERE {condition} AND {VISIBLE_ENTRY} "
             "ORDER BY updated_at DESC, id ASC"
         )
