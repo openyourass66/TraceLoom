@@ -57,60 +57,62 @@ function navTitle(active: number, archived: number): string {
 
 <template>
   <header class="desktop-topbar" aria-label="知迹主导航" data-tauri-drag-region>
-    <div class="topbar-leading">
-      <button
-        type="button"
-        class="brand-entry"
-        aria-label="返回知迹首页"
-        :aria-current="active === 'home' ? 'page' : undefined"
-        @click="emit('home')"
-      >
-        <span class="brand-entry__stamp" aria-hidden="true"><NavIcon name="mountain" /></span>
-        <span class="brand-entry__copy">
-          <strong>知迹</strong>
-          <small>把日子与所知放在一起</small>
-        </span>
-      </button>
-      <button
-        v-if="listToggle"
-        type="button"
-        class="list-toggle"
-        :disabled="disabled"
-        :aria-label="listOpen ? '关闭条目列表' : '打开条目列表'"
-        :title="listOpen ? '关闭条目列表' : '打开条目列表'"
-        :aria-expanded="listOpen"
-        @click="emit('list')"
-      >
-        <NavIcon name="panel" />
-      </button>
-    </div>
+    <div class="topbar-left" data-tauri-drag-region>
+      <div class="topbar-leading">
+        <button
+          type="button"
+          class="brand-entry"
+          aria-label="返回知迹首页"
+          :aria-current="active === 'home' ? 'page' : undefined"
+          @click="emit('home')"
+        >
+          <span class="brand-entry__stamp" aria-hidden="true"><NavIcon name="mountain" /></span>
+          <span class="brand-entry__copy">
+            <strong>知迹</strong>
+            <small>把日子与所知放在一起</small>
+          </span>
+        </button>
+        <button
+          v-if="listToggle"
+          type="button"
+          class="list-toggle"
+          :disabled="disabled"
+          :aria-label="listOpen ? '关闭条目列表' : '打开条目列表'"
+          :title="listOpen ? '关闭条目列表' : '打开条目列表'"
+          :aria-expanded="listOpen"
+          @click="emit('list')"
+        >
+          <NavIcon name="panel" />
+        </button>
+      </div>
 
-    <nav class="content-navigation" aria-label="内容空间">
-      <button
-        type="button"
-        :aria-current="active === 'journal' ? 'page' : undefined"
-        :title="navTitle(counts.journal, counts.archivedJournal ?? 0)"
-        :aria-label="`日记，${navTitle(counts.journal, counts.archivedJournal ?? 0)}`"
-        :disabled="disabled"
-        @click="emit('journal')"
-      >
-        <NavIcon name="journal" />
-        <span>日记</span>
-        <small>{{ counts.journal }}</small>
-      </button>
-      <button
-        type="button"
-        :aria-current="active === 'knowledge' ? 'page' : undefined"
-        :title="navTitle(counts.knowledge, counts.archivedNote ?? 0)"
-        :aria-label="`知识库，${navTitle(counts.knowledge, counts.archivedNote ?? 0)}`"
-        :disabled="disabled"
-        @click="emit('knowledge')"
-      >
-        <NavIcon name="note" />
-        <span>知识库</span>
-        <small>{{ counts.knowledge }}</small>
-      </button>
-    </nav>
+      <nav class="content-navigation" aria-label="内容空间">
+        <button
+          type="button"
+          :aria-current="active === 'journal' ? 'page' : undefined"
+          :title="navTitle(counts.journal, counts.archivedJournal ?? 0)"
+          :aria-label="`日记，${navTitle(counts.journal, counts.archivedJournal ?? 0)}`"
+          :disabled="disabled"
+          @click="emit('journal')"
+        >
+          <NavIcon name="journal" />
+          <span>日记</span>
+          <small>{{ counts.journal }}</small>
+        </button>
+        <button
+          type="button"
+          :aria-current="active === 'knowledge' ? 'page' : undefined"
+          :title="navTitle(counts.knowledge, counts.archivedNote ?? 0)"
+          :aria-label="`知识库，${navTitle(counts.knowledge, counts.archivedNote ?? 0)}`"
+          :disabled="disabled"
+          @click="emit('knowledge')"
+        >
+          <NavIcon name="note" />
+          <span>知识库</span>
+          <small>{{ counts.knowledge }}</small>
+        </button>
+      </nav>
+    </div>
 
     <GlobalSearch
       ref="search"
@@ -121,24 +123,26 @@ function navTitle(active: number, archived: number): string {
       @ask="emit('ask', $event)"
     />
 
-    <div class="desktop-topbar__actions">
-      <WorkspaceMenu
-        class="quick-create"
-        label="记一笔"
-        :items="quickItems"
-        @select="emit('quick', $event)"
-      />
-      <button
-        type="button"
-        class="settings-entry"
-        aria-label="设置"
-        title="设置"
-        :disabled="disabled"
-        @click="emit('settings')"
-      >
-        <NavIcon name="settings" />
-      </button>
+    <div class="topbar-right" data-tauri-drag-region>
+      <div class="desktop-topbar__actions">
+        <WorkspaceMenu
+          class="quick-create"
+          label="记一笔"
+          :items="quickItems"
+          @select="emit('quick', $event)"
+        />
+        <button
+          type="button"
+          class="settings-entry"
+          aria-label="设置"
+          title="设置"
+          :disabled="disabled"
+          @click="emit('settings')"
+        >
+          <NavIcon name="settings" />
+        </button>
+      </div>
+      <WindowControls />
     </div>
-    <WindowControls />
   </header>
 </template>
