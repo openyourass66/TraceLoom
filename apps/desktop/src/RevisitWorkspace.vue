@@ -270,7 +270,6 @@ onMounted(() => {
 
         <section v-if="activeTab === 'time'" class="revisit-content" role="tabpanel">
           <header class="revisit-intro">
-            <p class="kicker">Time</p>
             <h3>沿事件日期往回看</h3>
             <p>显式事件日期优先；没有事件日期时，以记录日期回退并标明来源。</p>
           </header>
@@ -299,7 +298,6 @@ onMounted(() => {
 
         <section v-else-if="activeTab === 'memory'" class="revisit-content" role="tabpanel">
           <header class="revisit-intro">
-            <p class="kicker">Memory</p>
             <h3>留下并延续的长期记忆</h3>
             <p>已保存记忆按事件日期排列；候选、冲突、锁定和遗忘仍由原有审核流程处理。</p>
           </header>
@@ -323,7 +321,6 @@ onMounted(() => {
 
         <section v-else-if="activeTab === 'relations'" class="revisit-content" role="tabpanel">
           <header class="revisit-intro">
-            <p class="kicker">Connections</p>
             <h3>当前记录与人物、主题和资料相连</h3>
             <p>{{ currentNamed ? `正在查看「${currentNamed.label}」的一层关系。` : '从一条日记或资料打开回望，可直接查看它的关系。' }}</p>
           </header>
@@ -350,7 +347,6 @@ onMounted(() => {
 
         <section v-else class="revisit-content" role="tabpanel">
           <header class="revisit-intro">
-            <p class="kicker">Weekly note</p>
             <h3>本周回望</h3>
             <p>{{ reportRange.from }} 至 {{ reportRange.to }} · 依据已授权的整理结果和现有原文。</p>
           </header>

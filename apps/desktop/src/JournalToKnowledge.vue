@@ -71,7 +71,6 @@ onMounted(async () => {
     >
       <header class="dialog__header">
         <div>
-          <p class="kicker">Knowledge snapshot</p>
           <h2 id="journal-copy-title">收进知识库</h2>
         </div>
         <button type="button" class="button" :disabled="busy" @click="dialog?.close()">关闭</button>

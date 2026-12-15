@@ -577,17 +577,19 @@ kbd {
 .appearance-menu__footer p { margin: 4px 0 0; color: var(--faint); font-size: 11px; line-height: 1.5; }
 
 .quick-create .workspace-menu__trigger {
-  min-height: 38px;
-  padding: 7px 13px;
-  border: 1px solid var(--accent);
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
   border-radius: 9px;
-  background: var(--accent);
-  color: var(--on-accent);
-  font-weight: 650;
-  box-shadow: 0 4px 12px color-mix(in srgb, var(--accent) 16%, transparent);
+  background: color-mix(in srgb, var(--paper, var(--surface)) 92%, transparent);
+  color: var(--accent);
+  font-weight: 600;
 }
 .quick-create .workspace-menu__trigger:hover,
-.quick-create .workspace-menu__trigger[aria-expanded="true"] { background: var(--accent-hover); }
+.quick-create .workspace-menu__trigger[aria-expanded="true"] {
+  border-color: var(--accent);
+  background: var(--active);
+}
 .settings-entry {
   display: inline-grid;
   width: 38px;
@@ -671,6 +673,7 @@ kbd {
 .workspace.workspace--collapsed { grid-template-columns: minmax(0, 1fr); }
 .workspace.workspace--journal { grid-template-columns: minmax(248px, 18.5%) minmax(620px, 81.5%); }
 .workspace.workspace--knowledge { grid-template-columns: minmax(224px, 17.5%) minmax(292px, 23.5%) minmax(0, 59%); }
+.workspace.workspace--knowledge.workspace--knowledge-empty { grid-template-columns: minmax(224px, 19%) minmax(0, 81%); }
 .workspace--journal .library,
 .workspace--knowledge .library { padding-inline: 0; background: color-mix(in srgb, var(--panel) 88%, transparent); }
 .workspace--journal .library {
@@ -892,7 +895,8 @@ kbd {
     color-mix(in srgb, var(--bg) 84%, transparent);
   animation: view-enter 220ms cubic-bezier(.2, .8, .2, 1) both;
 }
-.workspace--journal .document-main { display: grid; grid-template-columns: minmax(0, 77.2%) minmax(230px, 22.8%); }
+.workspace--journal .document-main { display: grid; grid-template-columns: minmax(0, 1fr); }
+.workspace--journal .document-main.document-main--with-context { grid-template-columns: minmax(0, 77.2%) minmax(230px, 22.8%); }
 .workspace--journal .document-scroll {
   padding: 24px 18px 38px;
   background:

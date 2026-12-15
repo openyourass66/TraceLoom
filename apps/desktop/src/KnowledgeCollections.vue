@@ -137,7 +137,6 @@ const tags = computed(() => {
   <aside class="knowledge-collections" aria-label="知识库资料文件夹">
     <header class="knowledge-collections__header">
       <div>
-        <p class="kicker">Library</p>
         <h1>知识库</h1>
       </div>
       <button type="button" class="collection-add-button" :disabled="!ready || busy" @click="emit('addMaterial')">

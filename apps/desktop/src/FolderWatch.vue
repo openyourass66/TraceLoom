@@ -113,7 +113,6 @@ onMounted(() => { void refresh() })
     >
       <header class="dialog__header">
         <div>
-          <p class="kicker">Sources</p>
           <h2 id="sources-title">资料源</h2>
         </div>
         <button type="button" class="button" @click="dialog?.close()">关闭</button>

@@ -46,7 +46,6 @@ function choose(action: 'files' | 'folder' | 'watch' | 'web' | 'clipboard' | 'ch
     >
       <header class="dialog__header">
         <div>
-          <p class="kicker">Collect</p>
           <h2 id="knowledge-add-title">添加资料</h2>
         </div>
         <button type="button" class="button" @click="dialog?.close()">关闭</button>

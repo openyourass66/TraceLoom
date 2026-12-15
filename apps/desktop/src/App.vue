@@ -447,6 +447,7 @@ const listHidden = computed(() => navigationCollapsed.value || (homeOpen.value &
 const documentScroll = ref<HTMLElement | null>(null)
 const editorMode = ref<'source' | 'rich' | 'preview'>('rich')
 const propertiesOpen = ref(false)
+const journalContextOpen = ref(false)
 const dateInput = ref<HTMLInputElement | null>(null)
 const trashTitle = ref<HTMLElement | null>(null)
 const importDialogOpen = ref(false)
@@ -538,9 +539,6 @@ const isMaterialEntry = computed(() =>
 
 const materialText = computed(() => draft.value?.body?.trim() ?? '')
 
-const shelfTabs = [
-  { id: 'active', label: '全部' }, { id: 'favorite', label: '收藏' }, { id: 'archived', label: '归档' },
-] as const
 const trashedGroups = computed(() => [
   {
     id: 'journal',
@@ -638,6 +636,19 @@ const journalRelatedEntries = computed(() => {
     .map(item => item.entry)
 })
 
+const journalContextCount = computed(() => {
+  if (!draft.value || activePage.value !== 'journal') return 0
+  return journalRelatedEntries.value.length + draft.value.knowledgeCopies.length + ((memoryPendingCount.value ?? 0) > 0 ? 1 : 0)
+})
+
+const knowledgeEmpty = computed(() =>
+  !homeOpen.value
+  && view.value === 'active'
+  && activePage.value === 'knowledge'
+  && !knowledgeEntries.value.length
+  && !showingSearch.value
+  && !activeKnowledgeSource.value,
+)
 const assistantContextTitle = computed(() => {
   const current = draft.value
   if (!current) return ''
@@ -2515,7 +2526,17 @@ function toggleProperties(): void {
   if (propertiesOpen.value) {
     closeProperties()
   } else {
+    journalContextOpen.value = false
     openProperties()
+  }
+}
+
+function toggleJournalContext(): void {
+  if (journalContextOpen.value) {
+    journalContextOpen.value = false
+  } else {
+    if (propertiesOpen.value) propertiesOpen.value = false
+    journalContextOpen.value = true
   }
 }
 
@@ -4077,6 +4098,7 @@ onBeforeUnmount(() => {
         'workspace--collapsed': !compact && listHidden,
         'workspace--journal': !homeOpen && activePage === 'journal',
         'workspace--knowledge': !homeOpen && activePage === 'knowledge',
+        'workspace--knowledge-empty': knowledgeEmpty,
       }"
       :inert="!!workspacePage || railOpen || libraryActionBusy || backupBusy || encryptLibraryBusy || preparingRecovery || importDialogOpen"
     >
@@ -4122,6 +4144,7 @@ onBeforeUnmount(() => {
       />
 
       <aside
+        v-show="!knowledgeEmpty"
         id="library"
         ref="sidebar"
         class="library"
@@ -4184,11 +4207,7 @@ onBeforeUnmount(() => {
           <button type="button" class="button" @click="requestNewEntry('memory')">新建记忆</button>
         </div>
         <div v-if="view === 'active' && !homeOpen" class="section-actions shelf-controls">
-          <template v-if="activePage === 'knowledge'">
-            <button v-for="tab in shelfTabs" :key="tab.id" type="button" class="button"
-              :aria-pressed="organizationView === tab.id" @click="organizationView = tab.id">{{ tab.label }}</button>
-          </template>
-          <template v-else-if="activePage === 'journal' && !showingSearch">
+          <template v-if="activePage === 'journal' && !showingSearch">
             <button
               type="button"
               class="command-button journal-new-day-btn"
@@ -4510,7 +4529,7 @@ onBeforeUnmount(() => {
             <button type="button" class="button" :disabled="!isReady" @click="reloadAfterConflict">重新加载</button>
           </div>
 
-          <div class="document-main">
+          <div class="document-main" :class="{ 'document-main--with-context': activePage === 'journal' && journalContextOpen && !propertiesOpen }">
             <aside v-if="propertiesOpen" id="entry-properties" class="properties" aria-labelledby="properties-heading">
               <header class="properties-heading">
                 <h2 id="properties-heading">条目属性</h2>
@@ -4626,6 +4645,9 @@ onBeforeUnmount(() => {
                 :save-state-text="saveStateText"
                 :save-state-tone="saveStateTone"
                 :properties-open="propertiesOpen"
+                :show-context-toggle="activePage === 'journal'"
+                :context-open="journalContextOpen"
+                :context-count="journalContextCount"
                 :privacy-floor-label="privacyFloorLabel"
                 :is-ready="isReady"
                 :busy="fileTransferBusy || libraryWriteBusy"
@@ -4647,6 +4669,7 @@ onBeforeUnmount(() => {
                 @update:editor-mode="editorMode = $event"
                 @open-properties="openProperties($event)"
                 @toggle-properties="toggleProperties"
+                @toggle-context="toggleJournalContext"
                 @ask-current="openAssistant('current')"
                 @content-command="runContentCommand"
                 @more-command="runMoreCommand"
@@ -4713,7 +4736,6 @@ onBeforeUnmount(() => {
                   >
                     <header>
                       <div>
-                        <p class="kicker">Suggested</p>
                         <h2 id="organization-suggestion-title">资料整理建议</h2>
                       </div>
                       <span>第 {{ currentOrganizationResult.source_version }} 版</span>
@@ -4734,7 +4756,6 @@ onBeforeUnmount(() => {
                     aria-labelledby="knowledge-copy-source-title"
                   >
                     <div>
-                      <p class="kicker">Independent copy</p>
                       <h2 id="knowledge-copy-source-title">来自日记「{{ draft.knowledgeCopy.source_title || '无题' }}」</h2>
                       <p>
                         这是独立快照，日记原文未被移动。副本标签和资料文件夹独立管理。
@@ -4779,9 +4800,10 @@ onBeforeUnmount(() => {
               </DocumentEditorSheet>
             </div>
 
-            <aside v-if="activePage === 'journal' && !propertiesOpen" class="journal-context" aria-label="当前记录的关联内容">
+            <aside v-if="activePage === 'journal' && journalContextOpen && !propertiesOpen" class="journal-context" aria-label="当前记录的关联内容">
               <header class="journal-context__heading">
                 <div><h2>与这篇有关</h2></div>
+                <button type="button" aria-label="关闭关联面板" @click="journalContextOpen = false">收起</button>
               </header>
 
               <section class="journal-context__card">

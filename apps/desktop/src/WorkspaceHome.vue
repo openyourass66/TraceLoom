@@ -71,6 +71,14 @@ const pendingHeadline = computed(() => {
 })
 const recentKnowledge = computed(() => props.entries.filter(entry => entry.kind === 'note').slice(0, 4))
 const recentJournals = computed(() => props.entries.filter(entry => entry.kind === 'journal').slice(0, 4))
+const hasAnyMetrics = computed(() =>
+  counts.value.journal + counts.value.note + counts.value.memory + archivedCount.value + pendingCount.value > 0,
+)
+const recentFeed = computed(() => {
+  const resumeId = props.resumeEntry?.id
+  const list = resumeId ? props.entries.filter(entry => entry.id !== resumeId) : props.entries
+  return list.slice(0, 6)
+})
 
 function shortDate(value: string): string {
   const date = new Date(value)
@@ -136,7 +144,6 @@ onBeforeUnmount(() => {
         <div class="home-hero__copy">
           <p class="home-hero__stamp">
             <span class="home-hero__date">{{ dateLabel }}</span>
-            <span class="kicker">Today</span>
           </p>
           <h1 id="home-title"><span class="home-hero__greeting">{{ greeting }}，</span><span class="home-hero__phrase">把今天留在这里。</span></h1>
           <p>写下此刻，收好读过的资料。知迹会在需要的时候，把相关的日子和线索重新带到你面前。</p>
@@ -152,7 +159,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
-        <div class="home-metrics" aria-label="资料库真实统计">
+        <div v-if="hasAnyMetrics" class="home-metrics" aria-label="资料库真实统计">
           <div class="home-metric"><strong>{{ counts.journal }}</strong><span>生活日记</span></div>
           <div class="home-metric"><strong>{{ counts.note }}</strong><span>知识资料</span></div>
           <div class="home-metric"><strong>{{ counts.memory }}</strong><span>长期记忆</span></div>
@@ -169,7 +176,6 @@ onBeforeUnmount(() => {
         class="home-resume"
         @click="emit('openEntry', resumeEntry)"
       >
-        <span class="home-resume__kicker kicker">Continue</span>
         <span class="home-resume__copy">
           <strong>{{ entryDisplayTitle(resumeEntry) }}</strong>
           <small>{{ entryTypeLabel(resumeEntry) }} · {{ shortDate(resumeEntry.updated_at) }}</small>
@@ -187,11 +193,11 @@ onBeforeUnmount(() => {
       <div v-else class="home-grid">
         <section class="home-panel home-recent-panel" aria-labelledby="home-recent-title">
           <header class="home-panel__heading">
-            <div><p class="kicker">Recent</p><h2 id="home-recent-title">最近记录</h2></div>
+            <div><h2 id="home-recent-title">最近记录</h2></div>
             <button type="button" @click="emit('timeline')">查看时间线</button>
           </header>
-          <ol v-if="entries.length" class="home-recent-list">
-            <li v-for="entry in entries.slice(0, 6)" :key="entry.id">
+          <ol v-if="recentFeed.length" class="home-recent-list">
+            <li v-for="entry in recentFeed" :key="entry.id">
               <button type="button" class="home-recent-row" @click="emit('openEntry', entry)">
                 <span class="home-recent-row__date">
                   <strong>{{ dayNumber(entry.event_date || entry.updated_at) }}</strong>
@@ -214,14 +220,13 @@ onBeforeUnmount(() => {
 
         <section class="home-review-card" aria-labelledby="home-weekly-title">
           <img src="./art/annual.webp" alt="" />
-          <p class="kicker">This week</p>
           <h2 id="home-weekly-title">本周回望</h2>
           <slot />
         </section>
 
         <section class="home-panel home-library-panel" aria-labelledby="home-library-title">
           <header class="home-panel__heading">
-            <div><p class="kicker">Library</p><h2 id="home-library-title">最近收进知识库</h2></div>
+            <div><h2 id="home-library-title">最近收进知识库</h2></div>
             <button type="button" @click="emit('organize')">整理资料</button>
           </header>
           <ul v-if="recentKnowledge.length" class="home-source-list">
@@ -253,7 +258,7 @@ onBeforeUnmount(() => {
 
         <section class="home-panel home-pending" aria-labelledby="home-pending-title">
           <div class="home-pending__head">
-            <div><p class="kicker">Review</p><h2 id="home-pending-title">待你确认</h2></div>
+            <div><h2 id="home-pending-title">待你确认</h2></div>
             <span>{{ loaded ? pendingCount : '—' }} 条</span>
           </div>
           <p v-if="reviewError" role="alert">待确认内容读取失败。<button type="button" @click="refreshReviews">重试</button></p>
@@ -275,7 +280,7 @@ onBeforeUnmount(() => {
 
         <section class="home-panel home-quick-panel" aria-labelledby="home-quick-title">
           <header class="home-panel__heading">
-            <div><p class="kicker">Continue</p><h2 id="home-quick-title">继续往前</h2></div>
+            <div><h2 id="home-quick-title">继续往前</h2></div>
           </header>
           <div class="home-actions home-actions--grid">
             <button type="button" class="home-action" @click="emit('timeline')"><NavIcon name="timeline" />时间线</button>

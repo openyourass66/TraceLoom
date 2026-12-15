@@ -53,6 +53,9 @@ const props = defineProps<{
   saveStateText: string
   saveStateTone: 'idle' | 'saving' | 'dirty' | 'saved' | 'conflict'
   propertiesOpen: boolean
+  showContextToggle?: boolean
+  contextOpen?: boolean
+  contextCount?: number
   privacyFloorLabel: string
   isReady: boolean
   busy: boolean
@@ -77,6 +80,7 @@ const emit = defineEmits<{
   'update:editorMode': ['source' | 'rich' | 'preview']
   'openProperties': [focusDate?: boolean]
   'toggleProperties': []
+  'toggleContext': []
   'askCurrent': []
   'contentCommand': [string]
   'moreCommand': [string]
@@ -297,6 +301,18 @@ defineExpose({
           :items="contentCommands"
           @select="emit('contentCommand', $event)"
         />
+        <button
+          v-if="showContextToggle"
+          type="button"
+          class="command-button document-actions__props"
+          :aria-pressed="contextOpen"
+          title="查看与这篇有关的内容"
+          @click="emit('toggleContext')"
+        >
+          <NavIcon name="graph" />
+          <span>关联</span>
+          <span v-if="contextCount && contextCount > 0" class="document-actions__badge">{{ contextCount }}</span>
+        </button>
         <button
           ref="propertiesBtn"
           type="button"
@@ -571,6 +587,21 @@ defineExpose({
 .document-actions__props :deep(svg) {
   width: 13px;
   height: 13px;
+}
+
+.document-actions__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
 }
 
 .today-recent {
