@@ -637,7 +637,9 @@ onBeforeUnmount(() => {
 }
 
 .settings-content__inner {
+  width: 100%;
   max-width: 780px;
+  margin-inline: auto;
   display: grid;
   gap: 16px;
 }
