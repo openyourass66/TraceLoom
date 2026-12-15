@@ -41,12 +41,11 @@ const modelName = (task: string): string => {
 
 const money = (value: number | null | undefined): string => {
   const amount = (value ?? 0) / 1_000_000
-  if (amount === 0) return '$0.00'
-  // A single short call costs fractions of a cent; keep it visible.
+  if (amount === 0) return '¥0.00'
   if (amount < 0.01) {
-    return `$${amount.toFixed(6).replace(/0+$/, '').replace(/\.$/, '')}`
+    return `¥${amount.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')}`
   }
-  return `$${amount.toFixed(2)}`
+  return `¥${amount.toFixed(2)}`
 }
 
 const monthly = computed(() => {

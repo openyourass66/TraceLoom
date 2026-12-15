@@ -115,7 +115,7 @@ function save(): void {
   const input = localProfile ? 0 : price(value.input)
   const output = localProfile ? 0 : price(value.output)
   if (input === null || output === null || input > 1_000_000 || output > 1_000_000) {
-    error.value = '请填写已确认的美元单价，每百万 Token 最多保留三位小数。'
+    error.value = '请填写已确认的单价（元／百万 Token），最多保留三位小数。'
     return
   }
   void perform(async () => {
@@ -245,8 +245,8 @@ onMounted(() => {
         <input v-model="form.key" type="password" autocomplete="new-password" :required="!selected" maxlength="2560"
           :placeholder="selected ? '沿用已保存密钥时留空' : ''" />
       </label>
-      <label v-if="!local">输入单价（美元／百万 Token） <input v-model="form.input" required inputmode="decimal" /></label>
-      <label v-if="!local">输出单价（美元／百万 Token） <input v-model="form.output" required inputmode="decimal" /></label>
+      <label v-if="!local">输入单价（元／百万 Token） <input v-model="form.input" required inputmode="decimal" /></label>
+      <label v-if="!local">输出单价（元／百万 Token） <input v-model="form.output" required inputmode="decimal" /></label>
       <p v-if="local">本地模型不使用 API 密钥，输入和输出单价固定为 0。任务分配、发送确认和审计记录仍会保留。</p>
       <label>服务商输入上限（Token）
         <input v-model.number="form.inputLimit" type="number" required min="2048" max="10000000" />
@@ -330,8 +330,8 @@ onMounted(() => {
             <input v-model="form.key" type="password" autocomplete="new-password" :required="!selected" maxlength="2560"
               :placeholder="selected ? '沿用已保存密钥时留空' : ''" />
           </label>
-          <label v-if="!local">输入单价（美元／百万 Token） <input v-model="form.input" required inputmode="decimal" /></label>
-          <label v-if="!local">输出单价（美元／百万 Token） <input v-model="form.output" required inputmode="decimal" /></label>
+          <label v-if="!local">输入单价（元／百万 Token） <input v-model="form.input" required inputmode="decimal" /></label>
+          <label v-if="!local">输出单价（元／百万 Token） <input v-model="form.output" required inputmode="decimal" /></label>
           <p v-if="local">本地模型不使用 API 密钥，输入和输出单价固定为 0。任务分配、发送确认和审计记录仍会保留。</p>
           <label>服务商输入上限（Token）
             <input v-model.number="form.inputLimit" type="number" required min="2048" max="10000000" />

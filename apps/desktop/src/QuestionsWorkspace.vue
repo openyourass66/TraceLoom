@@ -124,7 +124,7 @@ function formatUsd(value: number): string {
   const usd = value / USD_MICRO_UNIT
   return new Intl.NumberFormat('zh-CN', {
     style: 'currency',
-    currency: 'USD',
+    currency: 'CNY',
     currencyDisplay: 'narrowSymbol',
     minimumFractionDigits: 2,
     maximumFractionDigits: 6,
@@ -186,11 +186,11 @@ function describeQuestionError(
     SUMMARY_SOURCE_UNAVAILABLE: '原文已不可用，请重新查找资料。',
     SUMMARY_SOURCE_EMPTY: '没有可供问答使用的原文内容。',
     SUMMARY_BUDGET_EXCEEDED: '可用额度不足，请在「文件 → 模型设置 → 预算与费用」核对每日和本月限额，然后重新查找资料。',
-    SUMMARY_BUDGET_INVALID: '美元预算必须保留两位小数，且不超过 10,000 美元。',
+    SUMMARY_BUDGET_INVALID: '预算必须保留两位小数，且不超过 10,000 元。',
     SUMMARY_PREVIEW_EXPIRED: '问答预览已失效，请重新查找资料。',
     SUMMARY_BUSY: '这次问答请求已提交，请刷新用量后重试。',
-    SUMMARY_UNCERTAIN: '云端请求状态待核对，本次预留继续占用月度美元额度。',
-    SUMMARY_USAGE_UNAVAILABLE: '无法读取美元额度账本，请稍后重试。',
+    SUMMARY_UNCERTAIN: '云端请求状态待核对，本次预留继续占用月度额度。',
+    SUMMARY_USAGE_UNAVAILABLE: '无法读取预算账本，请稍后重试。',
     SUMMARY_CLOUD_CONFIG_UNAVAILABLE: '所选模型配置不可用。请检查模型设置或 CC Switch 后再重新查找资料。',
     SUMMARY_CLOUD_CONFIG_CHANGED: '所选模型配置已变更，请重新查找资料并确认。',
     SUMMARY_CLOUD_AUTH: '服务商鉴权失败，请检查模型配置与 API 密钥。',
@@ -201,9 +201,9 @@ function describeQuestionError(
     SUMMARY_FAILED: '问答失败，请重新查找资料。',
   }
   const fallback: Record<'status' | 'preview' | 'budget' | 'generate', string> = {
-    status: '无法读取美元额度状态，请重试。',
+    status: '无法读取预算状态，请重试。',
     preview: '无法查找资料，请重试。',
-    budget: '无法保存月度美元预算，请重试。',
+    budget: '无法保存月度预算，请重试。',
     generate: '问答请求失败，请重新查找资料。',
   }
   return messages[text] ?? fallback[stage]
@@ -312,7 +312,7 @@ async function saveBudget(): Promise<void> {
     usage.value = next
     limitInput.value = formatUsdInput(next.monthly_limit)
     statusError.value = ''
-    budgetNotice.value = '已保存本月美元预算。'
+    budgetNotice.value = '已保存本月预算。'
   } catch (error) {
     if (ticket === budgetRequest) {
       budgetError.value = describeQuestionError(error, 'budget')
@@ -546,15 +546,15 @@ onBeforeUnmount(() => {
 
         <section class="questions-budget" aria-labelledby="questions-budget-title">
           <h3 id="questions-budget-title">云端预算</h3>
-          <p class="questions-hint">与摘要共享同一个云端美元账本，每个自然月单独设定。</p>
+          <p class="questions-hint">与摘要共享同一个云端预算账本，每个自然月单独设定。</p>
 
-          <p v-if="statusLoading" class="questions-status" role="status">正在读取美元额度状态…</p>
+          <p v-if="statusLoading" class="questions-status" role="status">正在读取预算状态…</p>
           <div v-else-if="statusError" class="questions-error" role="alert">
             <p>{{ statusError }}</p>
             <button type="button" class="button" :disabled="busy" @click="loadStatus">重试读取状态</button>
           </div>
 
-          <dl v-if="usage" class="questions-usage" aria-label="当月美元额度">
+          <dl v-if="usage" class="questions-usage" aria-label="当月预算额度">
             <div>
               <dt>当月</dt>
               <dd>{{ usage.month }}</dd>
@@ -578,7 +578,7 @@ onBeforeUnmount(() => {
           </dl>
 
           <form class="questions-budget-form" @submit.prevent="saveBudget">
-            <label for="questions-monthly-limit">月度美元预算</label>
+            <label for="questions-monthly-limit">月度预算（元）</label>
             <div class="questions-budget-row">
               <input
                 id="questions-monthly-limit"
@@ -595,7 +595,7 @@ onBeforeUnmount(() => {
               />
               <button type="submit" class="button" :disabled="busy">保存预算</button>
             </div>
-            <p class="questions-hint">0 到 10,000 美元，最多两位小数，默认为零美元。</p>
+            <p class="questions-hint">0 到 10,000 元，最多两位小数，默认为 0 元。</p>
             <p v-if="budgetPending" class="questions-hint" role="status">请保存调整后的预算。</p>
             <p v-if="limitError" class="questions-error-text" role="alert">{{ limitError }}</p>
             <p v-if="budgetError" class="questions-error-text" role="alert">{{ budgetError }}</p>

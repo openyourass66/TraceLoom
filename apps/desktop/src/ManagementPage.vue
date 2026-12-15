@@ -135,7 +135,7 @@ const panels: Record<'settings' | 'import', ReadonlyArray<PanelDef>> = {
       id: 'models',
       group: '智能与 AI',
       title: '模型与预算',
-      description: '管理模型服务配置、按任务分配默认与备用模型，控制每月和每日美元限额。',
+      description: '管理模型服务配置、按任务分配默认与备用模型，控制每月和每日预算限额（元）。',
       icon: 'settings',
       actions: [],
     },

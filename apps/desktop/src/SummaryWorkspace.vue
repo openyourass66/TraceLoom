@@ -94,7 +94,7 @@ function formatUsd(value: number): string {
   const usd = value / USD_MICRO_UNIT
   return new Intl.NumberFormat('zh-CN', {
     style: 'currency',
-    currency: 'USD',
+    currency: 'CNY',
     currencyDisplay: 'narrowSymbol',
     minimumFractionDigits: 2,
     maximumFractionDigits: 6,
@@ -155,14 +155,14 @@ function describeSummaryError(
       ? '可用额度不足，请在「文件 → 模型设置 → 预算与费用」核对每日和本月限额，然后重新预览。'
       : '本月可用演练点不足，请调整额度后重新预览。',
     SUMMARY_BUDGET_INVALID: cloud
-      ? '美元预算必须保留两位小数，且不超过 10,000 美元。'
+      ? '预算必须保留两位小数，且不超过 10,000 元。'
       : '请输入 0 到 1,000,000 之间的整数。',
     SUMMARY_PREVIEW_EXPIRED: '摘要预览已失效，请重新预览。',
     SUMMARY_BUSY: cloud ? '这次云端预览已提交，请刷新用量后重新预览。' : '这次预览已提交，请刷新用量后重新预览。',
     SUMMARY_UNCERTAIN: cloud
-      ? '云端请求状态待核对，本次预留继续占用月度美元额度。'
+      ? '云端请求状态待核对，本次预留继续占用月度额度。'
       : '模拟请求状态待核对，本次预留点数继续占用月度额度。',
-    SUMMARY_USAGE_UNAVAILABLE: cloud ? '无法读取美元额度账本，请稍后重试。' : '无法读取演练账本，请稍后重试。',
+    SUMMARY_USAGE_UNAVAILABLE: cloud ? '无法读取预算账本，请稍后重试。' : '无法读取演练账本，请稍后重试。',
     SUMMARY_CLOUD_CONFIG_UNAVAILABLE: '所选模型配置不可用。请检查模型设置或 CC Switch 后再重新预览。',
     SUMMARY_CLOUD_CONFIG_CHANGED: '所选模型配置已变更，请重新预览并确认。',
     SUMMARY_CLOUD_AUTH: '服务商鉴权失败，请检查模型配置与 API 密钥。',
@@ -173,9 +173,9 @@ function describeSummaryError(
     SUMMARY_FAILED: cloud ? '云端摘要失败，请重新预览。' : '摘要生成失败，请重新预览。',
   }
   const fallback = {
-    status: cloud ? '无法读取美元额度状态，请重试。' : '无法读取演练点状态，请重试。',
+    status: cloud ? '无法读取预算状态，请重试。' : '无法读取演练点状态，请重试。',
     preview: cloud ? '无法生成云端摘要预览，请重试。' : '无法生成摘要预览，请重试。',
-    budget: cloud ? '无法保存月度美元预算，请重试。' : '无法保存月度演练点，请重试。',
+    budget: cloud ? '无法保存月度预算，请重试。' : '无法保存月度演练点，请重试。',
     generate: cloud ? '云端摘要失败，请重新预览。' : '摘要生成失败，请重新预览。',
   }
   return messages[workspaceErrorText(error).trim()] ?? fallback[stage]
@@ -274,7 +274,7 @@ async function saveBudget(): Promise<void> {
     usage.value = next
     limitInput.value = formatBudgetInput(next.monthly_limit, targetMode)
     statusError.value = ''
-    budgetNotice.value = targetMode === 'deepseek' ? '已保存本月美元预算。' : '已保存本月额度。'
+    budgetNotice.value = targetMode === 'deepseek' ? '已保存本月预算。' : '已保存本月额度。'
   } catch (error) {
     if (ticket === budgetRequest && targetMode === mode.value) {
       budgetError.value = describeSummaryError(error, 'budget', targetMode)
@@ -443,14 +443,14 @@ onBeforeUnmount(() => {
         </p>
 
         <p v-if="statusLoading" class="summary-status" role="status">
-          正在读取{{ isCloud ? '美元额度' : '演练点' }}状态…
+          正在读取{{ isCloud ? '预算' : '演练点' }}状态…
         </p>
         <div v-else-if="statusError" class="summary-error" role="alert">
           <p>{{ statusError }}</p>
           <button type="button" class="button" :disabled="busy" @click="loadStatus()">重试读取状态</button>
         </div>
 
-        <dl v-if="usage" class="summary-usage" :aria-label="isCloud ? '当月美元额度' : '当月演练点'">
+        <dl v-if="usage" class="summary-usage" :aria-label="isCloud ? '当月预算额度' : '当月演练点'">
           <div>
             <dt>当月</dt>
             <dd>{{ usage.month }}</dd>
@@ -474,7 +474,7 @@ onBeforeUnmount(() => {
         </dl>
 
         <form class="summary-budget" @submit.prevent="saveBudget">
-          <label for="summary-monthly-limit">{{ isCloud ? '月度美元预算' : '月度演练点上限' }}</label>
+          <label for="summary-monthly-limit">{{ isCloud ? '月度预算（元）' : '月度演练点上限' }}</label>
           <div class="summary-budget__row">
             <input
               id="summary-monthly-limit"
@@ -493,7 +493,7 @@ onBeforeUnmount(() => {
             <button type="submit" class="button" :disabled="busy">{{ isCloud ? '保存预算' : '保存额度' }}</button>
           </div>
           <p v-if="isCloud" id="summary-limit-hint" class="summary-hint">
-            每个自然月单独设定预算，默认为零美元。
+            每个自然月单独设定预算，默认为 0 元。
           </p>
           <p v-else id="summary-limit-hint" class="summary-hint">
             0 到 1,000,000 的整数，仅约束本地模拟请求。默认额度为零。

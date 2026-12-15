@@ -129,7 +129,7 @@ function formatUsd(value: number): string {
   const usd = value / USD_MICRO_UNIT
   return new Intl.NumberFormat('zh-CN', {
     style: 'currency',
-    currency: 'USD',
+    currency: 'CNY',
     currencyDisplay: 'narrowSymbol',
     minimumFractionDigits: 2,
     maximumFractionDigits: 6,
@@ -333,10 +333,10 @@ function describeCandidateError(
     CANDIDATE_INVALID_RANGE: '选段范围无效，或超过 2,000 个字符，请重新选择原文。',
     CANDIDATE_INVALID_RESPONSE: '服务商返回了无法识别的候选格式，请重新预览。',
     SUMMARY_BUDGET_EXCEEDED: '可用额度不足，请在「文件 → 模型设置 → 预算与费用」核对每日和本月限额，然后重新预览。',
-    SUMMARY_BUDGET_INVALID: '美元预算必须保留两位小数，且不超过 10,000 美元。',
+    SUMMARY_BUDGET_INVALID: '预算必须保留两位小数，且不超过 10,000 元。',
     SUMMARY_BUSY: '这次云端预览已提交，请刷新用量后重新预览。',
-    SUMMARY_UNCERTAIN: '云端请求状态待核对，本次预留继续占用月度美元额度。',
-    SUMMARY_USAGE_UNAVAILABLE: '无法读取美元额度账本，请稍后重试。',
+    SUMMARY_UNCERTAIN: '云端请求状态待核对，本次预留继续占用月度额度。',
+    SUMMARY_USAGE_UNAVAILABLE: '无法读取预算账本，请稍后重试。',
     SUMMARY_CLOUD_CONFIG_UNAVAILABLE: '所选模型配置不可用。请检查模型设置或 CC Switch 后再重新预览。',
     SUMMARY_CLOUD_CONFIG_CHANGED: '所选模型配置已变更，请重新预览并确认。',
     SUMMARY_CLOUD_AUTH: '服务商鉴权失败，请检查模型配置与 API 密钥。',
@@ -345,9 +345,9 @@ function describeCandidateError(
     CLOUD_AUDIT_UNAVAILABLE: '无法写入本机发送记录，请检查资料库后重试。',
   }
   const fallback: Record<'status' | 'preview' | 'budget' | 'generate', string> = {
-    status: '无法读取美元额度状态，请重试。',
+    status: '无法读取预算状态，请重试。',
     preview: '无法生成记忆候选预览，请重试。',
-    budget: '无法保存月度美元预算，请重试。',
+    budget: '无法保存月度预算，请重试。',
     generate: '记忆候选生成失败，请重新预览。',
   }
   return messages[workspaceErrorText(error).trim()] ?? fallback[stage]
@@ -467,7 +467,7 @@ async function saveBudget(): Promise<void> {
     usage.value = next
     limitInput.value = formatUsdInput(next.monthly_limit)
     statusError.value = ''
-    budgetNotice.value = '已保存本月美元预算。'
+    budgetNotice.value = '已保存本月预算。'
   } catch (error) {
     if (ticket === budgetRequest) {
       budgetError.value = describeCandidateError(error, 'budget')
@@ -638,15 +638,15 @@ onBeforeUnmount(() => {
           <h3 id="candidate-budget-title">云端预算</h3>
           <ModelPicker v-model="profileId" task="memory_candidate" :disabled="busy" />
           <RedactionToggle v-model="redact" :disabled="busy" />
-          <p class="candidate-hint">与摘要共享同一个云端美元账本，每个自然月单独设定。</p>
+          <p class="candidate-hint">与摘要共享同一个云端预算账本，每个自然月单独设定。</p>
 
-          <p v-if="statusLoading" class="candidate-status" role="status">正在读取美元额度状态…</p>
+          <p v-if="statusLoading" class="candidate-status" role="status">正在读取预算状态…</p>
           <div v-else-if="statusError" class="candidate-error" role="alert">
             <p>{{ statusError }}</p>
             <button type="button" class="button" :disabled="busy" @click="loadStatus">重试读取状态</button>
           </div>
 
-          <dl v-if="usage" class="candidate-usage" aria-label="当月美元额度">
+          <dl v-if="usage" class="candidate-usage" aria-label="当月预算额度">
             <div>
               <dt>当月</dt>
               <dd>{{ usage.month }}</dd>
@@ -670,7 +670,7 @@ onBeforeUnmount(() => {
           </dl>
 
           <form class="candidate-budget-form" @submit.prevent="saveBudget">
-            <label for="candidate-monthly-limit">月度美元预算</label>
+            <label for="candidate-monthly-limit">月度预算（元）</label>
             <div class="candidate-budget-row">
               <input
                 id="candidate-monthly-limit"
@@ -687,7 +687,7 @@ onBeforeUnmount(() => {
               />
               <button type="submit" class="button" :disabled="busy">保存预算</button>
             </div>
-            <p class="candidate-hint">0 到 10,000 美元，最多两位小数，默认为零美元。</p>
+            <p class="candidate-hint">0 到 10,000 元，最多两位小数，默认为 0 元。</p>
             <p v-if="budgetPending" class="candidate-hint" role="status">请保存调整后的预算。</p>
             <p v-if="limitError" class="candidate-error-text" role="alert">{{ limitError }}</p>
             <p v-if="budgetError" class="candidate-error-text" role="alert">{{ budgetError }}</p>
