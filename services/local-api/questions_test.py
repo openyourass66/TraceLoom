@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import date
 from inspect import signature
 import json
 from pathlib import Path
@@ -581,6 +582,67 @@ def verify_save_note(root: Path):
     print("PASS a forgotten source range hides its saved excerpt while keeping the reference row", flush=True)
 
 
+def verify_time_and_fallback_retrieval(root: Path):
+    workspace = open_workspace(root / "时间与兜底检索库")
+    entry_router = create_entry_router(workspace)
+    write_entry = operation(entry_router, "/entries")
+
+    def journal(event_date, title, body, **fields):
+        return write_entry(EntryCreate(
+            kind="journal", event_date=event_date, title=title, body=body, **fields,
+        ))
+
+    today = date(2026, 12, 15)
+    old_journal = journal("2026-12-01", "十二月初", "321321")
+    recent_coffee = journal("2026-12-10", "手冲记录", "早上试了耶加雪菲咖啡，酸甜平衡。")
+    recent_plain = journal("2026-12-14", "3213213", "3213213")
+    private_recent = journal("2026-12-15", "私密心情", "今天很累不想说话。", private=True)
+    journal("2026-12-15", "空白日记", "   ")
+
+    # 1. Pure relative-time review question picks public entries within the last 7 days.
+    weekly = find_question_sources(
+        workspace, "最近一周我在关注什么？", kind="journal", today=today,
+    )
+    assert [item["entry_id"] for item in weekly] == [recent_plain["id"], recent_coffee["id"]], weekly
+    assert all(item["entry_id"] != private_recent["id"] for item in weekly)
+    assert all(item["entry_id"] != old_journal["id"] for item in weekly)
+
+    # 2. Time + topic narrows within the time window first.
+    weekly_coffee = find_question_sources(
+        workspace, "最近一周我关于咖啡写了什么？", kind="journal", today=today,
+    )
+    assert [item["entry_id"] for item in weekly_coffee] == [recent_coffee["id"]], weekly_coffee
+
+    # 3. Empty date window (today has only private + blank entries) falls back to recent public entries.
+    today_fallback = find_question_sources(
+        workspace, "今天写了什么？", kind="journal", today=today,
+    )
+    assert [item["entry_id"] for item in today_fallback] == [
+        recent_plain["id"], recent_coffee["id"], old_journal["id"],
+    ], today_fallback
+
+    # 4. Open-ended non-time question with no lexical hit falls back to recent public entries.
+    open_ended = find_question_sources(
+        workspace, "我以前有过哪些相似想法？", kind="journal", today=today,
+    )
+    assert [item["entry_id"] for item in open_ended] == [
+        recent_plain["id"], recent_coffee["id"], old_journal["id"],
+    ], open_ended
+
+    # 5. Explicit keywords stay strict and return empty when nothing matches.
+    strict_empty = find_question_sources(
+        workspace, "最近一周我在关注什么？", keywords="火星表面采矿", kind="journal", today=today,
+    )
+    assert strict_empty == [], strict_empty
+
+    # 6. Empty scope (no public notes exist) still returns empty.
+    empty_notes = find_question_sources(
+        workspace, "最近一周我在关注什么？", kind="note", today=today,
+    )
+    assert empty_notes == [], empty_notes
+    print("PASS relative-time window retrieval, topic narrowing, recent fallback and strict keywords", flush=True)
+
+
 def verify_sidecar(command, root):
     with backend(command, root / "桌面接口资料库") as port:
         call(port, "POST", "/questions/preview", {"question": "报价"}, expect=401, authorized=False)
@@ -606,5 +668,6 @@ if __name__ == "__main__":
         root = Path(directory)
         verify_transport()
         verify_workflow(root)
+        verify_time_and_fallback_retrieval(root)
         verify_save_note(root)
         verify_sidecar(command, root)

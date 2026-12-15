@@ -460,19 +460,33 @@ function previewBlocker(current: ChatPreview, currentMode: ChatMode): string {
   return ''
 }
 
-async function currentContentBlockMessage(currentScope: AssistantScope): Promise<string> {
-  if (currentScope !== 'current' || !props.currentContentId) return SOURCE_BLOCK_MESSAGE
-  try {
-    const entry = await getEntry(props.currentContentId)
-    if (!entry.body.trim()) {
-      const label = props.currentContentKind === 'journal' ? '当前日记' : '当前内容'
-      return `${label}还没有正文，无法作为引用来源。请先补充并保存正文，或切换到「仅对话」后重试。`
+async function sourceBlockMessage(
+  currentScope: AssistantScope,
+  activeKeywords: string,
+): Promise<string> {
+  if (activeKeywords) {
+    return '没有找到包含该检索关键词的普通来源，请调整或清空关键词后重试。'
+  }
+  if (currentScope === 'current' && props.currentContentId) {
+    try {
+      const entry = await getEntry(props.currentContentId)
+      if (!entry.body.trim()) {
+        const label = props.currentContentKind === 'journal' ? '当前日记' : '当前内容'
+        return `${label}还没有正文，无法作为引用来源。请先补充并保存正文，或切换到「仅对话」后重试。`
+      }
+      if (entry.private) {
+        return '当前内容是私人内容，资料库对话只使用普通来源。请切换到「仅对话」或调整隐私等级后重试。'
+      }
+    } catch {
+      // Keep the generic retrieval message when the current entry cannot be read.
     }
-    if (entry.private) {
-      return '当前内容是私人内容，资料库对话只使用普通来源。请切换到「仅对话」或调整隐私等级后重试。'
-    }
-  } catch {
-    // Keep the generic retrieval message when the current entry cannot be read.
+    return SOURCE_BLOCK_MESSAGE
+  }
+  if (currentScope === 'journal') {
+    return '还没有可供引用的普通日记（私人日记和空正文不会参与资料库问答），请先写一篇公开日记，或切换到「仅对话」。'
+  }
+  if (currentScope === 'knowledge') {
+    return '知识库里还没有可供引用的普通资料，请先新建笔记或导入资料，或切换到「全部日记」或「仅对话」。'
   }
   return SOURCE_BLOCK_MESSAGE
 }
@@ -532,9 +546,10 @@ async function sendQuestion(): Promise<void> {
       if (preview.preview_id) void chatCancel(preview.preview_id).catch(() => undefined)
       return
     }
+    const activeKeywords = currentMode === 'library' ? keywords.value.trim() : ''
     let blocker = previewBlocker(preview, currentMode)
     if (blocker === SOURCE_BLOCK_MESSAGE) {
-      blocker = await currentContentBlockMessage(currentScope)
+      blocker = await sourceBlockMessage(currentScope, activeKeywords)
       if (ticket !== sendRequest) {
         if (preview.preview_id) void chatCancel(preview.preview_id).catch(() => undefined)
         return
@@ -550,7 +565,7 @@ async function sendQuestion(): Promise<void> {
       : []
     if (currentMode === 'library' && !sourceIds.length) {
       void chatCancel(preview.preview_id).catch(() => undefined)
-      sendError.value = '没有找到可供引用的普通来源，请调整问题或检索关键词后重试。'
+      sendError.value = await sourceBlockMessage(currentScope, activeKeywords)
       return
     }
     activePreviewId = preview.preview_id
