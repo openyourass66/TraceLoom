@@ -76,6 +76,8 @@ function pickDate(date: string): void {
   }
 }
 
+const season = computed(() => '冬春夏秋'[Math.floor(Number(month.value.slice(5)) % 12 / 3)])
+
 watch(() => props.activeDate, date => {
   if (!date) return
   selected.value = date
@@ -94,7 +96,8 @@ onMounted(() => { if (!props.inline) dialog.value?.showModal() })
       aria-label="日记日历"
       @close="emit('close')"
     >
-      <header v-if="!inline" class="dialog__header">
+      <div v-if="inline" class="journal-landscape">{{ season }}日手记</div>
+      <header v-else class="dialog__header">
         <h2 id="calendar-title">日记日历</h2>
         <button type="button" class="button" @click="dialog?.close()">关闭</button>
       </header>
@@ -161,6 +164,20 @@ onMounted(() => { if (!props.inline) dialog.value?.showModal() })
   flex: none;
   padding: 10px 12px 8px;
   border-bottom: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+}
+.journal-landscape {
+  width: 100%;
+  height: 64px;
+  margin-bottom: 8px;
+  padding: 8px 12px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  color: #39291e;
+  letter-spacing: 0.22em;
+  font: 500 13px/1.2 var(--serif);
+  background: url('./art/journal.webp') center / cover;
+  border-radius: 10px;
 }
 .journal-inset .dialog__body { padding: 0; }
 .journal-inset .calendar-navigation { gap: 2px; margin-bottom: 6px; }
