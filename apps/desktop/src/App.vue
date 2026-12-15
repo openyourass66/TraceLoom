@@ -343,6 +343,7 @@ const relationshipTarget = ref<{ entry: NamedEndpoint | null; entityId?: string 
 const timelineOpen = ref(false)
 const revisitOpen = ref(false)
 const journalSubView = ref<'journal' | 'revisit'>('journal')
+const journalSelectedDate = ref<string | null>(localToday())
 const selectedEmptyDate = ref<string | null>(null)
 const revisitInitialTab = ref<'time' | 'memory' | 'relations' | 'review'>('time')
 const revisitReturnFocus = ref<HTMLElement | null>(null)
@@ -585,6 +586,15 @@ function entryDateKey(entry: DisplayEntry): string {
 const entryListGroups = computed<Array<{ id: string; label: string; entries: DisplayEntry[] }>>(() => {
   if (view.value === 'trash') return trashedGroups.value
   if (view.value === 'active' && activePage.value === 'journal' && !showingSearch.value) {
+    if (journalSelectedDate.value) {
+      const targetDate = journalSelectedDate.value
+      const dayEntries = filteredEntries.value.filter(entry => entryDateKey(entry) === targetDate)
+      return [{
+        id: targetDate,
+        label: formatJournalGroupLabel(targetDate),
+        entries: dayEntries,
+      }]
+    }
     const map = new Map<string, DisplayEntry[]>()
     for (const entry of filteredEntries.value) {
       const key = entryDateKey(entry) || 'undated'
@@ -1278,8 +1288,9 @@ async function navigate(id: string) {
     navigationCollapsed.value = false
     await nextTick()
     if (id === 'journal') {
+      const today = localToday()
+      journalSelectedDate.value = today
       if (!draft.value) {
-        const today = localToday()
         const todayJournal = filteredEntries.value.find(
           entry => entry.kind === 'journal' && entry.event_date === today,
         )
@@ -2044,9 +2055,12 @@ function startNewDraft(kind: EntryKind, journalDate?: string, options?: { focusB
   view.value = 'active'
   homeOpen.value = false
   selectedEmptyDate.value = null
-  if (kind === 'journal') journalSubView.value = 'journal'
   const next = emptyDraft(kind)
   if (kind === 'journal' && journalDate) next.eventDate = journalDate
+  if (kind === 'journal') {
+    journalSubView.value = 'journal'
+    journalSelectedDate.value = next.eventDate || localToday()
+  }
   draft.value = next
   baseline.value = snapshotDraft(next)
   editorMode.value = kind === 'memory' ? 'source' : 'rich'
@@ -2087,16 +2101,13 @@ async function resumeJournal(): Promise<void> {
 async function selectCalendarDate(date: string): Promise<void> {
   if (!isReady.value) return
   journalSubView.value = 'journal'
+  journalSelectedDate.value = date
   const matches = activeEntries.value
     .filter(entry => entry.kind === 'journal' && entry.event_date === date)
     .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
   if (matches.length) {
     selectedEmptyDate.value = null
     await selectEntry(matches[0])
-    void nextTick(() => {
-      const groupEl = sidebar.value?.querySelector<HTMLElement>(`[data-journal-date="${date}"]`)
-      groupEl?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
-    })
     return
   }
   if (date === localToday()) {
@@ -2148,7 +2159,12 @@ async function selectEntry(entry: EntrySummary): Promise<void> {
     return
   }
   selectedEmptyDate.value = null
-  if (entry.kind === 'journal') journalSubView.value = 'journal'
+  if (entry.kind === 'journal') {
+    journalSubView.value = 'journal'
+    if (entry.event_date && journalSelectedDate.value !== null) {
+      journalSelectedDate.value = entry.event_date
+    }
+  }
   if (assistantOpen.value) closeAssistant()
   if (draft.value?.id === entry.id) {
     homeOpen.value = false
@@ -4146,8 +4162,8 @@ onBeforeUnmount(() => {
             v-else
             type="button"
             class="command-button library-add"
-            :title="kindFilter === 'journal' ? '新建日记' : kindFilter === 'memory' ? '新建记忆' : '新建笔记'"
-            @click="requestNewEntry(kindFilter === 'all' ? 'note' : kindFilter)"
+            :title="kindFilter === 'journal' ? `写一篇 ${journalSelectedDate || localToday()} 的日记` : kindFilter === 'memory' ? '新建记忆' : '新建笔记'"
+            @click="requestNewEntry(kindFilter === 'all' ? 'note' : kindFilter, kindFilter === 'journal' ? (journalSelectedDate || localToday()) : undefined)"
           >
             <span class="symbol" aria-hidden="true">&#xE710;</span>
           </button>
@@ -4157,7 +4173,7 @@ onBeforeUnmount(() => {
           v-if="view === 'active' && kindFilter === 'journal' && !showingSearch"
           inline
           :today="localToday()"
-          :active-date="selectedEmptyDate || draft?.eventDate"
+          :active-date="journalSelectedDate || selectedEmptyDate || draft?.eventDate"
           :entries="activeEntries"
           @select-date="selectCalendarDate"
           @open-entry="selectEntry"
@@ -4171,6 +4187,27 @@ onBeforeUnmount(() => {
           <template v-if="activePage === 'knowledge'">
             <button v-for="tab in shelfTabs" :key="tab.id" type="button" class="button"
               :aria-pressed="organizationView === tab.id" @click="organizationView = tab.id">{{ tab.label }}</button>
+          </template>
+          <template v-else-if="activePage === 'journal' && !showingSearch">
+            <button
+              type="button"
+              class="command-button journal-new-day-btn"
+              @click="requestNewEntry('journal', journalSelectedDate || localToday())"
+            >
+              <NavIcon name="plus" />写新日记
+            </button>
+            <button
+              v-if="journalSelectedDate"
+              type="button"
+              class="command-button"
+              @click="journalSelectedDate = null"
+            >全部日期</button>
+            <button
+              v-else
+              type="button"
+              class="command-button"
+              @click="selectCalendarDate(localToday())"
+            >只看今天</button>
           </template>
           <button
             class="command-button"
@@ -4231,16 +4268,18 @@ onBeforeUnmount(() => {
 
         <div class="library-rows" :aria-busy="showingSearch ? searchBusy : listLoading">
           <div v-if="view === 'active' && searchFiltersOpen && (browsingFilters || homeOpen)" id="search-filters" class="search-filters">
-            <label for="search-date-from">事件日期起</label>
+            <label for="search-date-from">日期起</label>
             <input id="search-date-from" v-model="searchDateFrom" type="date" />
-            <label for="search-date-to">事件日期止</label>
+            <label for="search-date-to">日期止</label>
             <input id="search-date-to" v-model="searchDateTo" type="date" />
-            <label for="search-tag">标签</label>
-            <input id="search-tag" v-model="searchTag" type="text" maxlength="64" autocomplete="off" />
-            <label for="search-related">包含关联资料</label>
-            <input id="search-related" v-model="searchRelated" type="checkbox" style="width: 16px; min-height: 16px; margin: 0" />
-            <label for="search-semantic">本地语义检索</label>
-            <input id="search-semantic" v-model="searchSemantic" type="checkbox" style="width: 16px; min-height: 16px; margin: 0" />
+            <template v-if="activePage !== 'journal'">
+              <label for="search-tag">标签</label>
+              <input id="search-tag" v-model="searchTag" type="text" maxlength="64" autocomplete="off" />
+              <label for="search-related">包含关联资料</label>
+              <input id="search-related" v-model="searchRelated" type="checkbox" style="width: 16px; min-height: 16px; margin: 0" />
+              <label for="search-semantic">本地语义检索</label>
+              <input id="search-semantic" v-model="searchSemantic" type="checkbox" style="width: 16px; min-height: 16px; margin: 0" />
+            </template>
             <button v-if="hasSearchFilters" type="button" class="command-button search-reset" @click="resetSearchFilters">清除筛选</button>
           </div>
           <template v-if="showingSearch">
@@ -4308,9 +4347,15 @@ onBeforeUnmount(() => {
               class="journal-date-group__head"
             >
               <span>{{ group.label }}</span>
-              <small v-if="group.entries.length > 1">{{ group.entries.length }} 篇</small>
+              <small>{{ group.entries.length }} 篇</small>
             </header>
-            <ul class="entry-list">
+            <p
+              v-if="view === 'active' && activePage === 'journal' && !showingSearch && !group.entries.length"
+              class="library-message journal-day-empty"
+            >
+              这天还没有日记。
+            </p>
+            <ul v-else class="entry-list">
             <li
               v-for="entry in group.entries"
               :key="entry.id"

@@ -679,6 +679,40 @@ kbd {
   overflow: hidden;
   padding-bottom: 0;
 }
+.workspace--journal .library .library-heading {
+  display: flex !important;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  padding: 8px 12px 2px;
+}
+.workspace--journal .shelf-controls {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 12px;
+}
+.workspace--journal .shelf-controls .journal-new-day-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--accent);
+  font-weight: 500;
+}
+.workspace--journal .shelf-controls .journal-new-day-btn svg {
+  width: 13px;
+  height: 13px;
+}
+.workspace--journal .shelf-controls > :last-child {
+  margin-left: auto;
+}
+.journal-day-empty {
+  padding: 12px 14px;
+  font-size: 12px;
+  color: var(--muted);
+}
 .workspace--journal .library-rows {
   flex: 1;
   min-height: 0;

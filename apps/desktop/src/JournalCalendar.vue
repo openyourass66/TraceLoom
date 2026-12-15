@@ -167,17 +167,17 @@ onMounted(() => { if (!props.inline) dialog.value?.showModal() })
 }
 .journal-landscape {
   width: 100%;
-  height: 64px;
-  margin-bottom: 8px;
-  padding: 8px 12px;
+  height: 112px;
+  margin-bottom: 10px;
+  padding: 10px 14px;
   display: flex;
   align-items: flex-end;
   justify-content: flex-end;
   color: #39291e;
-  letter-spacing: 0.22em;
-  font: 500 13px/1.2 var(--serif);
+  letter-spacing: 0.24em;
+  font: 500 14px/1.2 var(--serif);
   background: url('./art/journal.webp') center / cover;
-  border-radius: 10px;
+  border-radius: 11px;
 }
 .journal-inset .dialog__body { padding: 0; }
 .journal-inset .calendar-navigation { gap: 2px; margin-bottom: 6px; }
