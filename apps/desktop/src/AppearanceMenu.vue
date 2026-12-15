@@ -34,6 +34,7 @@ const reduceMotion = ref(false)
 const systemDark = ref(false)
 const storageFailed = ref(false)
 let media: MediaQueryList | null = null
+let syncingExternal = false
 
 function isPalette(value: unknown): value is Palette {
   return palettes.some(option => option.value === value)
@@ -126,8 +127,19 @@ const currentPaletteLabel = () => palettes.find(option => option.value === palet
 
 watch([palette, mode, reduceMotion], () => {
   applyAppearance()
+  if (syncingExternal) return
   savePreference()
+  window.dispatchEvent(new Event('zhiji:appearance-changed'))
 })
+
+function onAppearanceChanged(): void {
+  syncingExternal = true
+  readPreference()
+  applyAppearance()
+  void nextTick(() => {
+    syncingExternal = false
+  })
+}
 
 watch(open, isOpen => {
   if (isOpen) {
@@ -140,6 +152,7 @@ watch(open, isOpen => {
 })
 
 onMounted(() => {
+  syncingExternal = true
   readPreference()
   if (typeof window.matchMedia === 'function') {
     media = window.matchMedia('(prefers-color-scheme: dark)')
@@ -147,11 +160,16 @@ onMounted(() => {
     media.addEventListener('change', handleSystemThemeChange)
   }
   applyAppearance()
+  void nextTick(() => {
+    syncingExternal = false
+  })
+  window.addEventListener('zhiji:appearance-changed', onAppearanceChanged)
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onDocumentPointerDown, true)
   window.removeEventListener('blur', onWindowBlur)
+  window.removeEventListener('zhiji:appearance-changed', onAppearanceChanged)
   media?.removeEventListener('change', handleSystemThemeChange)
 })
 </script>

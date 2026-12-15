@@ -2,6 +2,9 @@
 import { onMounted, ref } from 'vue'
 import { getCloudAudit, getCloudRequest, type CloudAuditRecord } from './workspace'
 
+const props = withDefaults(defineProps<{ embedded?: boolean }>(), {
+  embedded: false,
+})
 const emit = defineEmits<{ close: [] }>()
 const dialog = ref<HTMLDialogElement | null>(null)
 const records = ref<CloudAuditRecord[]>([])
@@ -50,13 +53,32 @@ async function show(record: CloudAuditRecord): Promise<void> {
 }
 
 onMounted(() => {
-  dialog.value?.showModal()
+  if (!props.embedded) dialog.value?.showModal()
   void load()
 })
 </script>
 
 <template>
-  <Teleport to="body">
+  <div v-if="embedded" class="audit-body audit-body--embedded" :aria-busy="busy">
+    <p v-if="error" role="alert">{{ error }}</p>
+    <p v-if="!records.length && !busy && !error" class="audit-empty">此资料库暂无云端发送记录。</p>
+    <ul v-if="records.length" class="audit-list">
+      <li v-for="record in records" :key="record.id">
+        <div>
+          <strong>{{ workflows[record.workflow] || record.workflow }}</strong>
+          <p>{{ time.format(new Date(record.sent_at)) }} · {{ record.provider }} · {{ record.model }} · {{ statuses[record.status] }}<span v-if="record.is_private"> · 私密</span></p>
+        </div>
+        <button type="button" class="button" :disabled="busy" @click="show(record)">查看请求</button>
+      </li>
+    </ul>
+    <button v-if="nextOffset !== null && !busy" type="button" class="button" @click="load">{{ error && !records.length ? '重试' : '加载更多' }}</button>
+    <section v-if="opened" class="audit-request" aria-label="实际请求内容">
+      <h3>实际请求内容</h3>
+      <p>{{ opened.endpoint }} · {{ time.format(new Date(opened.sent_at)) }}</p>
+      <pre>{{ opened.request_body }}</pre>
+    </section>
+  </div>
+  <Teleport v-else to="body">
     <dialog ref="dialog" class="confirmation-dialog audit-dialog" aria-labelledby="audit-title" @close="emit('close')">
       <header class="dialog__header">
         <h2 id="audit-title">云端发送记录</h2>
@@ -88,6 +110,8 @@ onMounted(() => {
 <style scoped>
 .audit-dialog { width: min(49rem, calc(100% - 2rem)); }
 .audit-body { max-height: 72vh; overflow: auto; }
+.audit-body--embedded { max-height: none; overflow: visible; }
+.audit-empty { margin: 0; color: var(--muted); font-size: 13px; }
 .audit-list { list-style: none; margin: 0; padding: 0; }
 .audit-list li { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .4rem; border-bottom: 1px solid var(--line); padding-block: .55rem; }
 .audit-list p, .audit-request p { margin: .25rem 0; color: var(--muted); overflow-wrap: anywhere; }

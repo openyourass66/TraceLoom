@@ -4073,8 +4073,17 @@ onBeforeUnmount(() => {
       @settings="navigate('settings')"
       @list="toggleNavigation"
     />
-    <ManagementPage v-if="management" :key="management" :page="management" :commands="fileCommands"
-      :inert="railOpen || libraryActionBusy || backupBusy || encryptLibraryBusy || importDialogOpen" @run="runFileCommand" />
+    <ManagementPage
+      v-if="management"
+      :key="management"
+      :page="management"
+      :commands="fileCommands"
+      :entries="activeEntries"
+      :library-path="libraryPath"
+      :is-ready="isReady"
+      :inert="railOpen || libraryActionBusy || backupBusy || encryptLibraryBusy || importDialogOpen"
+      @run="runFileCommand"
+    />
     <div
       v-show="!management"
       class="workspace"

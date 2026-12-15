@@ -6,6 +6,9 @@ import {
   type ModelProfile, type ModelProvider, type ModelTask,
 } from './workspace'
 
+const props = withDefaults(defineProps<{ embedded?: boolean }>(), {
+  embedded: false,
+})
 const emit = defineEmits<{ close: [] }>()
 const dialog = ref<HTMLDialogElement | null>(null)
 const profiles = ref<ModelProfile[]>([])
@@ -167,13 +170,101 @@ function close(): void {
 }
 
 onMounted(() => {
-  dialog.value?.showModal()
+  if (!props.embedded) dialog.value?.showModal()
   void perform(reload)
 })
 </script>
 
 <template>
-  <Teleport to="body">
+  <div v-if="embedded" class="models-body models-body--embedded">
+    <p v-if="error" class="settings-alert" role="alert">{{ error }}</p>
+    <p v-if="message" class="settings-notice" role="status">{{ message }}</p>
+    <template v-if="!editing">
+      <section class="models-card" aria-labelledby="model-profiles-title">
+        <div class="model-row">
+          <div>
+            <h3 id="model-profiles-title">模型配置</h3>
+            <small class="models-sub">测试连接仅向所选端点请求模型列表；本地模型不会发送 API 密钥。</small>
+          </div>
+          <button type="button" class="button button--primary" :disabled="busy" @click="configure()">添加模型</button>
+        </div>
+        <p v-if="!profiles.length" class="models-empty">默认可使用 CC Switch 中已有的 DeepSeek 配置。</p>
+        <ul v-else class="model-profiles">
+          <li v-for="profile in profiles" :key="profile.id" class="model-row">
+            <div><strong>{{ profile.name }}</strong><small>{{ profile.provider }} · {{ profile.model }}</small></div>
+            <button type="button" class="button" :disabled="busy" @click="configure(profile)">编辑</button>
+            <button type="button" class="button" :disabled="busy" @click="check(profile)">测试连接</button>
+          </li>
+        </ul>
+      </section>
+      <section class="models-card" aria-labelledby="model-defaults-title">
+        <h3 id="model-defaults-title">按任务使用的默认模型</h3>
+        <div class="models-select-list">
+          <label v-for="item in requests" :key="item.task" class="model-row">
+            <span>{{ item.title }}</span>
+            <select :value="assignments[item.task] || 'cc-switch'" :disabled="busy" @change="changeAssignment(item.task, $event)">
+              <option value="cc-switch">{{ item.task === 'organization' ? '在自动整理中选择' : 'CC Switch · DeepSeek' }}</option>
+              <option v-for="profile in profiles" :key="profile.id" :value="profile.id">{{ profile.name }}</option>
+            </select>
+          </label>
+        </div>
+      </section>
+      <section class="models-card" aria-labelledby="model-fallbacks-title">
+        <h3 id="model-fallbacks-title">备用模型</h3>
+        <small class="models-sub">失败后可手动切换。请重新预览并确认发送，系统不会自动重发。</small>
+        <div class="models-select-list">
+          <label v-for="item in requests.filter(row => row.task !== 'organization')" :key="item.task" class="model-row">
+            <span>{{ item.title }}</span>
+            <select :value="fallbacks[item.task] || 'cc-switch'" :disabled="busy"
+              @change="changeAssignment(item.task, $event, true)">
+              <option value="cc-switch">不设置</option>
+              <option v-for="profile in profiles.filter(p => p.id !== assignments[item.task])"
+                :key="profile.id" :value="profile.id">{{ profile.name }}</option>
+            </select>
+          </label>
+        </div>
+      </section>
+      <section class="models-card models-card--budget">
+        <UsageBudget :default-open="true" />
+      </section>
+    </template>
+    <form v-else class="models-card model-fields" @submit.prevent="save">
+      <h3>{{ selected ? '编辑模型配置' : '添加模型配置' }}</h3>
+      <label>显示名称 <input v-model="form.name" required maxlength="80" /></label>
+      <label>服务商
+        <select v-model="form.provider" @change="providerChanged">
+          <option>GPT</option><option>DeepSeek</option><option>兼容 API</option><option>本地模型</option>
+        </select>
+      </label>
+      <label>模型名称 <input v-model="form.model" required maxlength="200" spellcheck="false" /></label>
+      <label>Responses API 地址
+        <input v-model="form.endpoint" type="url" required maxlength="400" :readonly="!changeEndpoint" spellcheck="false" />
+        <small v-if="local">只接受 http://127.0.0.1:端口/v1/responses。使用本机 HTTP 直连，不发送密钥，也不会访问云端。</small>
+      </label>
+      <label v-if="!local">API 密钥
+        <input v-model="form.key" type="password" autocomplete="new-password" :required="!selected" maxlength="2560"
+          :placeholder="selected ? '沿用已保存密钥时留空' : ''" />
+      </label>
+      <label v-if="!local">输入单价（美元／百万 Token） <input v-model="form.input" required inputmode="decimal" /></label>
+      <label v-if="!local">输出单价（美元／百万 Token） <input v-model="form.output" required inputmode="decimal" /></label>
+      <p v-if="local">本地模型不使用 API 密钥，输入和输出单价固定为 0。任务分配、发送确认和审计记录仍会保留。</p>
+      <label>服务商输入上限（Token）
+        <input v-model.number="form.inputLimit" type="number" required min="2048" max="10000000" />
+      </label>
+      <p v-if="!local" class="models-sub">根据服务商的输入上限和单价预留预算。密钥保存在 Windows 凭据管理器。</p>
+      <div class="model-row">
+        <button type="submit" class="button button--primary" :disabled="busy || deleting">保存</button>
+        <button type="button" class="button" :disabled="busy" @click="form.key = ''; editing = false">返回</button>
+        <button v-if="selected && !deleting" type="button" class="button" :disabled="busy" @click="deleting = true">删除…</button>
+        <template v-if="deleting">
+          <span>删除此配置及其密钥？</span>
+          <button type="button" class="button" :disabled="busy" @click="remove">确认删除</button>
+          <button type="button" class="button" :disabled="busy" @click="deleting = false">取消删除</button>
+        </template>
+      </div>
+    </form>
+  </div>
+  <Teleport v-else to="body">
     <dialog ref="dialog" class="confirmation-dialog models-dialog" aria-labelledby="models-title"
       @cancel="busy && $event.preventDefault()" @close="emit('close')">
       <header class="dialog__header">
@@ -273,5 +364,36 @@ onMounted(() => {
 .model-profiles li { border-bottom: 1px solid var(--line); padding-block: .5rem; }
 .model-fields { display: grid; gap: .55rem; }
 .model-fields label { display: grid; gap: .2rem; }
-.model-fields input { width: 100%; min-width: 0; }
+.models-body--embedded {
+  max-height: none;
+  overflow: visible;
+  display: grid;
+  gap: 14px;
+}
+.models-body--embedded section + section { margin-top: 0; }
+.models-card {
+  display: grid;
+  gap: 10px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--paper, var(--surface));
+}
+.models-card h3 { margin: 0; font-size: 14px; }
+.models-sub { color: var(--muted); font-size: 12px; margin: 2px 0 0; display: block; }
+.models-empty { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+.models-select-list { display: grid; gap: 10px; }
+.models-select-list select {
+  min-width: 12rem;
+  max-width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+}
+.models-card--budget :deep(.usage-budget) { margin-top: 0; border-top: 0; padding-top: 0; }
+.settings-alert { margin: 0; padding: 10px 12px; border-radius: 8px; background: color-mix(in srgb, var(--danger, #c43e3e) 10%, transparent); color: var(--danger, #c43e3e); font-size: 12px; }
+.settings-notice { margin: 0; padding: 10px 12px; border-radius: 8px; background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--accent); font-size: 12px; }
+.model-fields input, .model-fields select { width: 100%; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); }
 </style>

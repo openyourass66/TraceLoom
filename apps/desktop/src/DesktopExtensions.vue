@@ -3,7 +3,13 @@ import { computed, onMounted, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { isWorkspaceError, type EntrySummary, type ImportOutcome } from './workspace'
 
-const props = defineProps<{ page: 'chat_import' | 'offsite' | 'access'; entries: EntrySummary[] }>()
+const props = withDefaults(defineProps<{
+  page: 'chat_import' | 'offsite' | 'access'
+  entries: EntrySummary[]
+  embedded?: boolean
+}>(), {
+  embedded: false,
+})
 const emit = defineEmits<{ close: []; imported: [] }>()
 const dialog = ref<HTMLDialogElement>()
 const title = { chat_import: '导入聊天记录', offsite: '异地加密备份', access: '开放接口' }
@@ -71,13 +77,56 @@ async function perform(action: string) {
 }
 
 onMounted(() => {
-  dialog.value?.showModal()
+  if (!props.embedded) dialog.value?.showModal()
   if (props.page === 'access') void perform('access_status')
 })
 </script>
 
 <template>
-  <Teleport to="body">
+  <div v-if="embedded && page === 'access'" class="extension-body extension-body--embedded">
+    <p class="extension-desc">仅本机只读。持有令牌的程序可查询所选普通条目的正文、历史版本时间和条目间关系。编辑后该条目失效。授权一小时，切库或退出后失效。</p>
+    <template v-if="status?.enabled">
+      <div class="extension-status-banner">
+        <strong>{{ status.client }}</strong>
+        <span>授权 {{ status.count }} 条 · 已查询 {{ status.calls }} 次 · 剩余约 {{ Math.ceil(status.seconds / 60) }} 分钟</span>
+      </div>
+      <template v-if="grant">
+        <label class="extension-field">REST POST<input readonly :value="grant.base + '/v1/query'"></label>
+        <label class="extension-field">MCP Streamable HTTP<input readonly :value="grant.base + '/mcp'"></label>
+        <label class="extension-field">Bearer 令牌（仅本次显示）<input readonly :value="grant.token" @focus="($event.target as HTMLInputElement).select()"></label>
+      </template>
+      <div class="extension-actions">
+        <button type="button" class="button" :disabled="busy" @click="perform('revoke')">立即撤销</button>
+        <button type="button" class="button" :disabled="busy" @click="perform('access_status')">刷新授权状态</button>
+      </div>
+    </template>
+    <template v-else-if="status">
+      <div class="extension-inputs">
+        <label class="extension-field">客户端名称
+          <input v-model="client" placeholder="例如：本地脚本、外部助手" maxlength="60">
+        </label>
+        <label class="extension-field">筛选普通条目
+          <input v-model="query" placeholder="按标题筛选可授权的普通条目">
+        </label>
+      </div>
+      <div class="grant-list grant-list--embedded">
+        <label v-for="item in filtered" :key="item.id"><input v-model="selected" type="checkbox" :value="item.id"
+          :disabled="!selected.includes(item.id) && selected.length >= 50"> {{ item.title || '无标题' }} · v{{ item.version }}</label>
+        <p v-if="!filtered.length" class="extension-empty">没有可授权的匹配条目。</p>
+      </div>
+      <div class="extension-actions">
+        <button type="button" class="button button--primary" :disabled="busy || !client.trim() || !selected.length" @click="perform('grant')">授权所选 {{ selected.length }} 条并生成令牌</button>
+        <button type="button" class="button" :disabled="busy" @click="perform('access_status')">刷新授权状态</button>
+      </div>
+    </template>
+    <div v-else class="extension-actions">
+      <button type="button" class="button" :disabled="busy" @click="perform('access_status')">读取授权状态</button>
+    </div>
+    <p v-if="busy" class="extension-hint" role="status">正在处理…</p>
+    <p v-if="message" class="extension-notice" role="status">{{ message }}</p>
+    <p v-if="error" class="extension-error" role="alert">{{ error }}</p>
+  </div>
+  <Teleport v-else to="body">
     <dialog ref="dialog" class="confirmation-dialog" aria-labelledby="extension-title"
       @cancel="busy && $event.preventDefault()" @close="emit('close')">
       <header class="dialog__header">
@@ -143,4 +192,16 @@ onMounted(() => {
 .extension-body input:not([type=checkbox]), select { display: block; width: 100%; padding: .45rem; color: inherit; background: inherit; border: 1px solid currentColor; border-radius: 5px; }
 .grant-list { max-height: 25vh; overflow: auto; }
 .grant-list label { display: block; padding: .3rem; }
+.extension-body--embedded { max-height: none; overflow: visible; gap: 12px; }
+.extension-body--embedded input:not([type=checkbox]), .extension-body--embedded select { border-color: var(--line); border-radius: 8px; background: var(--surface); padding: 7px 10px; }
+.extension-desc { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.extension-inputs { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.extension-field { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+.extension-status-banner { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; padding: 10px 12px; border-radius: 8px; background: color-mix(in srgb, var(--accent) 10%, transparent); font-size: 13px; }
+.grant-list--embedded { max-height: 220px; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; background: var(--surface); }
+.extension-empty { margin: 6px; color: var(--muted); font-size: 12px; }
+.extension-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.extension-hint { margin: 0; color: var(--muted); font-size: 12px; }
+.extension-notice { margin: 0; color: var(--accent); font-size: 12px; }
+.extension-error { margin: 0; color: var(--danger, #c43e3e); font-size: 12px; }
 </style>

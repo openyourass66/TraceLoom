@@ -1,10 +1,14 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   summaryBudget,
   summaryStatus,
   type SummaryUsage,
 } from './workspace'
+
+const props = withDefaults(defineProps<{ defaultOpen?: boolean }>(), {
+  defaultOpen: false,
+})
 
 const USD_MICRO_UNIT = 1_000_000
 const USD_CENTS_IN_MICROS = 10_000
@@ -174,6 +178,12 @@ function toggle(event: Event): void {
   if (details.open && usage.value === null && !loading.value) void refresh()
 }
 
+onMounted(() => {
+  if (props.defaultOpen && usage.value === null && !loading.value) {
+    void refresh()
+  }
+})
+
 onBeforeUnmount(() => {
   loadRequest += 1
   saveRequest += 1
@@ -181,7 +191,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <details class="usage-budget" @toggle="toggle">
+  <details class="usage-budget" :open="defaultOpen || undefined" @toggle="toggle">
     <summary>预算与费用</summary>
     <div class="usage-budget__body">
       <p v-if="loading && !usage" class="usage-budget__hint" role="status">
