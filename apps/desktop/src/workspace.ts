@@ -1,7 +1,14 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 
 export type EntryKind = 'note' | 'journal' | 'memory'
-export type ModelTask = 'summary' | 'question' | 'memory_candidate' | 'organization' | 'review'
+export type ModelTask =
+  | 'summary'
+  | 'question'
+  | 'memory_candidate'
+  | 'organization'
+  | 'review'
+  | 'extraction'
+  | 'duplicate_check'
 export type ModelProvider = 'GPT' | 'DeepSeek' | '兼容 API' | '本地模型'
 
 export interface ModelProfile {
@@ -286,6 +293,106 @@ export function previewReportInsights(data: ReportInsightQuery): Promise<ReportI
 export function generateReportInsights(data: { preview_id: string }): Promise<ReportInsightResult> {
   return invoke<ReportInsightResult>('workspace_auto_organization', {
     action: 'report-insights-generate',
+    data,
+  })
+}
+
+export interface StructureEvent {
+  date: string
+  text: string
+}
+
+export interface StructurePreview {
+  preview_id: string | null
+  entry_id: string
+  version: number
+  title: string
+  excerpt: string
+  provider: string
+  model: string
+  endpoint: string
+  estimated_points: number
+  usage: SummaryUsage | null
+  configured: boolean
+}
+
+export interface StructureResult {
+  title: string
+  version: number
+  people: string[]
+  events: StructureEvent[]
+  places: string[]
+  tasks: string[]
+  usage: SummaryUsage | null
+}
+
+export function previewStructure(data: {
+  entry_id: string
+  profile_id?: string
+  redact?: boolean
+}): Promise<StructurePreview> {
+  return invoke<StructurePreview>('workspace_auto_organization', {
+    action: 'extraction-preview',
+    data,
+  })
+}
+
+export function generateStructure(data: { preview_id: string }): Promise<StructureResult> {
+  return invoke<StructureResult>('workspace_auto_organization', {
+    action: 'extraction-generate',
+    data,
+  })
+}
+
+export interface DuplicateCandidate {
+  entry_id: string
+  title: string
+  excerpt: string
+}
+
+export interface DuplicatePreview {
+  preview_id: string | null
+  entry_id: string
+  version: number
+  title: string
+  excerpt: string
+  candidates: DuplicateCandidate[]
+  provider: string
+  model: string
+  endpoint: string
+  estimated_points: number
+  usage: SummaryUsage | null
+  configured: boolean
+}
+
+export interface DuplicateItem {
+  entry_id: string
+  title: string
+  level: 'exact' | 'near'
+  reason: string
+}
+
+export interface DuplicateResult {
+  duplicates: DuplicateItem[]
+  candidates: number
+  version: number
+  usage: SummaryUsage | null
+}
+
+export function previewDuplicates(data: {
+  entry_id: string
+  profile_id?: string
+  redact?: boolean
+}): Promise<DuplicatePreview> {
+  return invoke<DuplicatePreview>('workspace_auto_organization', {
+    action: 'duplicates-preview',
+    data,
+  })
+}
+
+export function generateDuplicates(data: { preview_id: string }): Promise<DuplicateResult> {
+  return invoke<DuplicateResult>('workspace_auto_organization', {
+    action: 'duplicates-generate',
     data,
   })
 }

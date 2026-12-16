@@ -39,6 +39,8 @@ import ModelSettings from './ModelSettings.vue'
 import OrganizationWorkspace from './OrganizationWorkspace.vue'
 import RelationshipsWorkspace from './RelationshipsWorkspace.vue'
 import SummaryWorkspace from './SummaryWorkspace.vue'
+import StructureExtraction from './StructureExtraction.vue'
+import DuplicateCheck from './DuplicateCheck.vue'
 import TimelineWorkspace from './TimelineWorkspace.vue'
 import WorkspaceHome from './WorkspaceHome.vue'
 import MemoryReview from './MemoryReview.vue'
@@ -375,6 +377,8 @@ const backupScheduleOpen = ref(false)
 const backupPasswordMode = ref<'create' | 'restore' | null>(null)
 const summaryTarget = ref<{ entryId: string; version: number; privacyLevel: PrivacyLevel } | null>(null)
 const memoryCandidateTarget = ref<{ entryId: string; version: number; privacyLevel: PrivacyLevel } | null>(null)
+const structureTarget = ref<{ entryId: string; version: number } | null>(null)
+const duplicateTarget = ref<{ entryId: string; version: number } | null>(null)
 const trashing = ref(false)
 const restoringId = ref<string | null>(null)
 const importBusy = ref(false)
@@ -831,6 +835,18 @@ const summaryUnavailableReason = computed(() => workflowUnavailableReason('摘�
 
 const memoryCandidateUnavailableReason = computed(() =>
   workflowUnavailableReason('记忆候选') || (draft.value?.privacyLevel === 'local_only' ? '高度私密条目仅允许本机处理。' : ''),
+)
+
+const structureUnavailableReason = computed(
+  () =>
+    workflowUnavailableReason('结构化提取') ||
+    (draft.value?.privacyLevel !== 'normal' ? '私密或高度私密条目暂不支持结构化提取。' : ''),
+)
+
+const duplicateUnavailableReason = computed(
+  () =>
+    workflowUnavailableReason('资料查重') ||
+    (draft.value?.privacyLevel !== 'normal' ? '私密或高度私密条目暂不支持资料查重。' : ''),
 )
 
 const fileCommands = computed(() => [
@@ -2876,6 +2892,8 @@ function openTimelineWorkspace(): void {
   }
   summaryTarget.value = null
   memoryCandidateTarget.value = null
+  structureTarget.value = null
+  duplicateTarget.value = null
   timelineOpen.value = true
 }
 
@@ -2906,6 +2924,8 @@ function openSummaryWorkspace(): void {
   }
   timelineOpen.value = false
   memoryCandidateTarget.value = null
+  structureTarget.value = null
+  duplicateTarget.value = null
   summaryTarget.value = { entryId: current.id, version: current.version, privacyLevel: current.privacyLevel }
 }
 
@@ -2920,7 +2940,40 @@ function openMemoryCandidateWorkspace(): void {
   }
   timelineOpen.value = false
   summaryTarget.value = null
+  structureTarget.value = null
+  duplicateTarget.value = null
   memoryCandidateTarget.value = { entryId: current.id, version: current.version, privacyLevel: current.privacyLevel }
+}
+
+function openStructureExtraction(): void {
+  const current = draft.value
+  if (!current?.id || current.version === null || structureUnavailableReason.value) {
+    return
+  }
+  timelineOpen.value = false
+  summaryTarget.value = null
+  memoryCandidateTarget.value = null
+  duplicateTarget.value = null
+  structureTarget.value = { entryId: current.id, version: current.version }
+}
+
+function openDuplicateCheck(): void {
+  const current = draft.value
+  if (!current?.id || current.version === null || duplicateUnavailableReason.value) {
+    return
+  }
+  timelineOpen.value = false
+  summaryTarget.value = null
+  memoryCandidateTarget.value = null
+  structureTarget.value = null
+  duplicateTarget.value = { entryId: current.id, version: current.version }
+}
+
+async function openDuplicateEntry(id: string): Promise<void> {
+  const entry = activeEntries.value.find((item) => item.id === id)
+  if (!entry) return
+  await selectEntry(entry)
+  setFeedback('已打开查重候选资料。', 'info')
 }
 
 // 正文工具栏收敛为三组：常驻动作、整理菜单和版本菜单，避免一排按钮形成工具面板感。
@@ -2938,6 +2991,16 @@ const contentCommands = computed<ReadonlyArray<{ id: string; label: string; disa
       id: 'memory-candidate',
       label: '待确认记忆',
       disabled: memoryCandidateUnavailableReason.value !== '',
+    })
+    items.push({
+      id: 'structure',
+      label: '结构化提取',
+      disabled: structureUnavailableReason.value !== '',
+    })
+    items.push({
+      id: 'duplicates',
+      label: '资料查重',
+      disabled: duplicateUnavailableReason.value !== '',
     })
   }
   if (current.id && current.kind === 'memory') items.push({ id: 'evolution', label: '演变' })
@@ -2991,6 +3054,8 @@ function runContentCommand(id: string): void {
   if (id === 'relations') showEntryRelationships(current.id)
   else if (id === 'summary') openSummaryWorkspace()
   else if (id === 'memory-candidate') openMemoryCandidateWorkspace()
+  else if (id === 'structure') openStructureExtraction()
+  else if (id === 'duplicates') openDuplicateCheck()
   else if (id === 'evolution') evolutionId.value = current.id
 }
 
@@ -5011,6 +5076,21 @@ onBeforeUnmount(() => {
       :privacy-level="memoryCandidateTarget.privacyLevel"
       @close="memoryCandidateTarget = null"
       @use-draft="useMemoryCandidateAsDraft"
+    />
+
+    <StructureExtraction
+      v-if="structureTarget"
+      :entry-id="structureTarget.entryId"
+      :version="structureTarget.version"
+      @close="structureTarget = null"
+    />
+
+    <DuplicateCheck
+      v-if="duplicateTarget"
+      :entry-id="duplicateTarget.entryId"
+      :version="duplicateTarget.version"
+      @close="duplicateTarget = null"
+      @open="openDuplicateEntry"
     />
 
     <footer class="statusbar" aria-label="工作区状态" :inert="libraryActionBusy">

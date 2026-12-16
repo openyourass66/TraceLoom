@@ -20,6 +20,9 @@ const workflows: Record<string, string> = {
   library_chat: '资料库对话',
   memory_candidate: '待确认记忆',
   organization: '自动整理',
+  review: '回顾洞察',
+  extraction: '结构化提取',
+  duplicate_check: '资料查重',
 }
 const time = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium' })
 

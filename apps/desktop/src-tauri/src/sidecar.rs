@@ -642,6 +642,26 @@ impl Sidecar {
                 "/automatic-organization/report-insights/generate".to_string(),
                 data,
             ),
+            "extraction-preview" if data.is_some() => (
+                Method::POST,
+                "/automatic-organization/extraction/preview".to_string(),
+                data,
+            ),
+            "extraction-generate" if data.is_some() => (
+                Method::POST,
+                "/automatic-organization/extraction/generate".to_string(),
+                data,
+            ),
+            "duplicates-preview" if data.is_some() => (
+                Method::POST,
+                "/automatic-organization/duplicates/preview".to_string(),
+                data,
+            ),
+            "duplicates-generate" if data.is_some() => (
+                Method::POST,
+                "/automatic-organization/duplicates/generate".to_string(),
+                data,
+            ),
             "report-schedule" if data.is_none() => {
                 (Method::GET, "/report-schedule".to_string(), None)
             }

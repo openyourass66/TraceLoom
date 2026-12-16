@@ -25,6 +25,8 @@ const requests = [
   { task: 'question', title: '问答与对话' },
   { task: 'memory_candidate', title: '待确认记忆' },
   { task: 'review', title: '回顾洞察' },
+  { task: 'extraction', title: '结构化提取' },
+  { task: 'duplicate_check', title: '资料查重' },
   { task: 'organization', title: '自动整理' },
 ] as const
 const form = ref({ name: '', provider: 'GPT' as ModelProvider, model: '', endpoint: '', key: '',

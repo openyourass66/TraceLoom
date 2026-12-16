@@ -40,6 +40,8 @@ from model_settings import ModelSettings, create_model_settings_router
 from organization import create_organization_router
 from questions import create_questions_router
 from report_insights import create_report_insights_router
+from structure import create_structure_router
+from duplicate import create_duplicate_router
 from relationships import create_relationship_router
 from report_schedule import ReportSchedule, create_report_schedule_router
 from search import create_search_router
@@ -215,6 +217,8 @@ def create_app(
     app.include_router(create_summary_router(workspace, summary_usage_dir, model_settings=model_settings))
     app.include_router(create_questions_router(workspace, summary_usage_dir, model_settings=model_settings))
     app.include_router(create_report_insights_router(workspace, summary_usage_dir, model_settings=model_settings))
+    app.include_router(create_structure_router(workspace, summary_usage_dir, model_settings=model_settings))
+    app.include_router(create_duplicate_router(workspace, summary_usage_dir, model_settings=model_settings))
     return app
 
 
