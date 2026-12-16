@@ -36,7 +36,7 @@ from privacy import (
 from search import rebuild_search_index, sync_search_entry
 from vault import Vault
 
-DATA_VERSION = 21
+DATA_VERSION = 22
 DATABASE_FILENAME = "zhiji.sqlite3"
 ORIGINALS_DIRNAME = "originals"
 STAGING_DIRNAME = "staging"
@@ -405,6 +405,10 @@ def _initialize_database(workspace: Workspace) -> None:
                 from auto_organizer import migrate_automatic_module_consent
 
                 migrate_automatic_module_consent(connection)
+            if version < 22:
+                from auto_memory import create_auto_memory_schema
+
+                create_auto_memory_schema(connection)
             if connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' "
                 "AND name='knowledge_folder_entries'"
@@ -593,6 +597,8 @@ def _verify_schema(workspace: Workspace, version: int) -> None:
                 "knowledge_copy_sources",
             }
         )
+    if version >= 22:
+        required.update(("auto_memory_consent", "auto_memory_log"))
     if not required <= names:
         raise WorkspaceError("E_DB_UNREADABLE")
 

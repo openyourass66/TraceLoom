@@ -127,7 +127,7 @@ def verify(command: list[str], root: Path) -> None:
         restored_path = Path(restored["path"])
         assert (restored_path / original_name).read_bytes() == source.read_bytes()
         with closing(sqlite3.connect(restored_path / "zhiji.sqlite3")) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone() == (21,)
+            assert connection.execute("PRAGMA user_version").fetchone() == (22,)
         with backend(command, restored_path) as port:
             assert call(port, "GET", history_path + "/1")["snapshot"] == original
             if restored is restored_current:

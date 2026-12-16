@@ -23,6 +23,7 @@ from starlette.responses import JSONResponse
 
 from attachments import create_attachment_router
 from auto_organizer import AutoOrganizer, create_auto_organizer_router
+from auto_memory import AutoMemory, create_auto_memory_router
 from folder_watch import FolderWatch
 from knowledge import KnowledgeSources
 from knowledge_organization import create_knowledge_organization_router
@@ -151,6 +152,7 @@ def create_app(
     usage_dir = summary_usage_dir or workspace.data_dir
     model_settings = ModelSettings(usage_dir)
     auto_organizer = AutoOrganizer(workspace, model_settings, usage_dir)
+    auto_memory = AutoMemory(workspace, model_settings, usage_dir)
     access = OpenAccess(workspace)
     folder_watch = FolderWatch(workspace)
     knowledge_sources = KnowledgeSources(workspace)
@@ -162,6 +164,7 @@ def create_app(
         async with (
             maintain_markdown(workspace),
             auto_organizer.lifespan(app),
+            auto_memory.lifespan(app),
             folder_watch.lifespan(),
             knowledge_sources.lifespan(),
             backup_schedule.lifespan(),
@@ -208,6 +211,7 @@ def create_app(
     app.include_router(create_search_router(workspace))
     app.include_router(create_model_settings_router(workspace, model_settings))
     app.include_router(create_auto_organizer_router(auto_organizer))
+    app.include_router(create_auto_memory_router(auto_memory))
     app.include_router(create_summary_router(workspace, summary_usage_dir, model_settings=model_settings))
     app.include_router(create_questions_router(workspace, summary_usage_dir, model_settings=model_settings))
     app.include_router(create_report_insights_router(workspace, summary_usage_dir, model_settings=model_settings))

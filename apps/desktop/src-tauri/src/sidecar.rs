@@ -645,6 +645,39 @@ impl Sidecar {
             "report-schedule" if data.is_none() => {
                 (Method::GET, "/report-schedule".to_string(), None)
             }
+            "memory" => {
+                let module = data
+                    .and_then(|value| value.get("module"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("knowledge");
+                if !matches!(module, "knowledge" | "journal") {
+                    return Err(VALIDATION_FAILED.to_string());
+                }
+                (
+                    Method::GET,
+                    format!("/automatic-organization/memory?module={module}"),
+                    None,
+                )
+            }
+            "memory-enable" if data.is_some() => (
+                Method::POST,
+                "/automatic-organization/memory/enable".to_string(),
+                data,
+            ),
+            "memory-disable" => {
+                let module = data
+                    .and_then(|value| value.get("module"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("knowledge");
+                if !matches!(module, "knowledge" | "journal") {
+                    return Err(VALIDATION_FAILED.to_string());
+                }
+                (
+                    Method::POST,
+                    format!("/automatic-organization/memory/disable?module={module}"),
+                    None,
+                )
+            }
             _ => return Err(VALIDATION_FAILED.to_string()),
         };
         self.session()?.request(method, &path, body)

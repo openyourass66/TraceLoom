@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
-  disableAutomaticOrganization, enableAutomaticOrganization, getAutomaticOrganization, getModelSettings,
-  isWorkspaceError, updateAutomaticResult,
-  type AutomaticOrganization, type AutomaticResult, type ModelProfile,
+  disableAutoMemory, disableAutomaticOrganization, enableAutoMemory, enableAutomaticOrganization,
+  getAutoMemoryState, getAutomaticOrganization, getModelSettings, isWorkspaceError,
+  updateAutomaticResult,
+  type AutoMemoryState, type AutomaticOrganization, type AutomaticResult, type ModelProfile,
 } from './workspace'
 
 const props = defineProps<{ module: 'knowledge' | 'journal' }>()
@@ -20,10 +21,15 @@ const form = ref({ summary: '', keywords: '', tags: '', category: '' })
 const busy = ref(false)
 const error = ref('')
 const pageOffset = ref(0)
+const memory = ref<AutoMemoryState | null>(null)
+const memoryProfileId = ref('')
+const confirmMemory = ref(false)
 let timer: ReturnType<typeof setInterval>
 
 const selected = computed(() => profiles.value.find((profile) => profile.id === profileId.value))
+const memorySelected = computed(() => profiles.value.find((profile) => profile.id === memoryProfileId.value))
 const statusLabels = { disabled: '已关闭', active: '已启用', budget: '等待预算可用', profile: '模型配置有变化，需要重新授权' }
+const memoryLabels = statusLabels
 const resultLabels = { running: '整理中', ready: '已生成', failed: '整理失败', stale: '来源或授权有变化', withdrawn: '已撤销' }
 
 function describe(cause: unknown): string {
@@ -50,6 +56,7 @@ async function perform(action: () => Promise<void>): Promise<void> {
 
 async function refresh(): Promise<void> {
   state.value = await getAutomaticOrganization(pageOffset.value, props.module)
+  memory.value = await getAutoMemoryState(props.module)
 }
 
 function authorize(): void {
@@ -66,6 +73,24 @@ function revoke(): void {
   void perform(async () => {
     await disableAutomaticOrganization(props.module)
     confirmScope.value = false
+    await refresh()
+  })
+}
+
+function authorizeMemory(): void {
+  const profile = memorySelected.value
+  if (!profile || !confirmMemory.value) return
+  void perform(async () => {
+    await enableAutoMemory(profile, props.module)
+    confirmMemory.value = false
+    await refresh()
+  })
+}
+
+function revokeMemory(): void {
+  void perform(async () => {
+    await disableAutoMemory(props.module)
+    confirmMemory.value = false
     await refresh()
   })
 }
@@ -117,6 +142,7 @@ onMounted(() => {
     profiles.value = settings.profiles
     await refresh()
     profileId.value = state.value?.profile_id || settings.assignments.organization || ''
+    memoryProfileId.value = memory.value?.profile_id || settings.assignments.memory_candidate || ''
     categoryScope.value = state.value?.allowed_categories ?? []
   })
   timer = setInterval(() => {
@@ -165,7 +191,7 @@ onBeforeUnmount(() => clearInterval(timer))
               <label v-if="selected">
                 <input v-model="confirmScope" type="checkbox" :disabled="busy" />
                 {{ module === 'journal'
-                  ? '允许自动发送此后新增或改版的普通日记标题和前 4,000 个正文字符，用于摘要、标签、记忆和关系候选。'
+                  ? '允许自动发送此后新增或改版的普通日记标题和前 4,000 个正文字符，用于摘要与标签。'
                   : '允许自动发送此后新增或改版的普通知识资料的标题、前 4,000 个正文字符及上面勾选的文件夹。' }}
               </label>
               <div class="auto-actions">
@@ -177,6 +203,33 @@ onBeforeUnmount(() => clearInterval(timer))
               <p v-if="selected">{{ selected.name }} · {{ selected.endpoint }}</p>
               <p v-if="state.allowed_categories.length">授权文件夹 · {{ state.allowed_categories.join('、') }}</p>
               <button type="button" class="button" :disabled="busy" @click="revoke">撤回本模块授权</button>
+            </template>
+          </section>
+          <section v-if="memory" class="auto-scope auto-memory" aria-label="自动生成待确认记忆">
+            <h3>自动生成待确认记忆</h3>
+            <p role="status">状态 · {{ memoryLabels[memory.state] }}</p>
+            <template v-if="memory.state === 'disabled' || memory.state === 'profile'">
+              <p role="note">
+                开启后只生成至多一条记忆候选并放入「待确认」，不会直接写入长期记忆。发送前同样始终脱敏。
+              </p>
+              <label>使用模型
+                <select v-model="memoryProfileId" :disabled="busy" @change="confirmMemory = false">
+                  <option value="">选择已保存的模型</option>
+                  <option v-for="profile in profiles" :key="profile.id" :value="profile.id">{{ profile.name }} · {{ profile.model }}</option>
+                </select>
+              </label>
+              <label v-if="memorySelected">
+                <input v-model="confirmMemory" type="checkbox" :disabled="busy" />
+                允许自动发送此后新增或改版的普通{{ module === 'journal' ? '日记' : '知识资料' }}标题和前 2,000 个正文字符，用于生成待确认的记忆候选。
+              </label>
+              <div class="auto-actions">
+                <button type="button" class="button button--primary" :disabled="busy || !memorySelected || !confirmMemory" @click="authorizeMemory">启用记忆候选</button>
+                <button v-if="memory.state === 'profile'" type="button" class="button" :disabled="busy" @click="revokeMemory">撤回授权</button>
+              </div>
+            </template>
+            <template v-else>
+              <p>结果只进入「待确认」，不会直接写入长期记忆。</p>
+              <button type="button" class="button" :disabled="busy" @click="revokeMemory">关闭记忆候选</button>
             </template>
           </section>
           <section class="auto-results" aria-labelledby="auto-results-title">

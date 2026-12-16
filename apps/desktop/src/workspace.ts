@@ -100,6 +100,29 @@ export function disableAutomaticOrganization(module: 'knowledge' | 'journal' = '
   return invoke('workspace_auto_organization', { action: 'disable', data: { module } })
 }
 
+export interface AutoMemoryState {
+  module: 'knowledge' | 'journal'
+  state: 'disabled' | 'active' | 'budget' | 'profile'
+  profile_id: string | null
+}
+
+export function getAutoMemoryState(module: 'knowledge' | 'journal' = 'knowledge'): Promise<AutoMemoryState> {
+  return invoke('workspace_auto_organization', { action: 'memory', data: { module } })
+}
+
+export function enableAutoMemory(
+  profile: ModelProfile,
+  module: 'knowledge' | 'journal' = 'knowledge',
+): Promise<void> {
+  return invoke('workspace_auto_organization', { action: 'memory-enable', data: {
+    module, profile_id: profile.id, revision: profile.revision,
+  } })
+}
+
+export function disableAutoMemory(module: 'knowledge' | 'journal' = 'knowledge'): Promise<void> {
+  return invoke('workspace_auto_organization', { action: 'memory-disable', data: { module } })
+}
+
 export type FolderWatchStatus = { enabled: false } | {
   enabled: true
   path: string
