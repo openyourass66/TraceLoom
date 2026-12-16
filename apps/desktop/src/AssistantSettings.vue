@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getModelSettings, type ModelSettings } from './workspace'
 import { readAssistantPreferences, saveAssistantPreferences } from './assistantPreferences'
+import ToggleSwitch from './ToggleSwitch.vue'
 
 const emit = defineEmits<{ models: [] }>()
 
@@ -48,8 +49,8 @@ onBeforeUnmount(() => {
 <template>
   <section class="assistant-settings" aria-labelledby="assistant-settings-title">
     <p class="assistant-settings__intro">
-      「问问知迹」对话面板只保留提问、发送和添加来源。以下默认值在这里统一设置；联网参考和检索关键词仍属于单次提问的来源，
-      在对话面板的「添加来源」中按需选择。
+      「问问知迹」对话面板只保留提问、发送和来源设置。以下默认值在这里统一设置；需要外部资料时，
+      用「添加资料 → 导入网页」把网页收进知识库，或在普通对话里单独开启联网检索。
     </p>
 
     <div class="assistant-settings__group">
@@ -59,30 +60,28 @@ onBeforeUnmount(() => {
           <strong>发送前脱敏</strong>
           <small>默认开启。发送前替换邮箱、手机号、身份证号和常见密钥。</small>
         </span>
-        <span class="assistant-switch">
-          <input v-model="preferences.redact" type="checkbox" />
-          <span class="assistant-switch__track" aria-hidden="true"></span>
-        </span>
+        <ToggleSwitch v-model="preferences.redact" />
       </label>
       <label class="assistant-setting">
         <span>
           <strong>附带最近历史</strong>
           <small>多轮对话默认带入最近的问答。</small>
         </span>
-        <span class="assistant-switch">
-          <input v-model="preferences.includeHistory" type="checkbox" />
-          <span class="assistant-switch__track" aria-hidden="true"></span>
-        </span>
+        <ToggleSwitch v-model="preferences.includeHistory" />
       </label>
       <label class="assistant-setting">
         <span>
           <strong>普通对话流式显示生成进度</strong>
           <small>仅影响「仅对话」模式；资料库对话仍按完整回答返回。</small>
         </span>
-        <span class="assistant-switch">
-          <input v-model="preferences.stream" type="checkbox" />
-          <span class="assistant-switch__track" aria-hidden="true"></span>
+        <ToggleSwitch v-model="preferences.stream" />
+      </label>
+      <label class="assistant-setting">
+        <span>
+          <strong>允许助手联网检索</strong>
+          <small>默认关闭。开启后模型在需要时自行检索公开网页；检索由模型服务商执行，本轮提问的条件与生成内容会一起发往该服务商。</small>
         </span>
+        <ToggleSwitch v-model="preferences.web" />
       </label>
       <p v-if="!preferences.redact" class="assistant-settings__warning" role="note">
         已关闭发送前脱敏：问题和引用内容会原样发送给模型服务商，请谨慎开启对话。
@@ -145,57 +144,6 @@ onBeforeUnmount(() => {
 .assistant-settings__group h3 + .assistant-setting {
   padding-top: 2px;
   border-top: 0;
-}
-
-.assistant-switch {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  flex: none;
-}
-
-.assistant-switch input {
-  position: absolute;
-  opacity: 0;
-  width: 40px;
-  height: 22px;
-  margin: 0;
-  cursor: pointer;
-}
-
-.assistant-switch__track {
-  position: relative;
-  width: 40px;
-  height: 22px;
-  border-radius: 99px;
-  background: color-mix(in srgb, var(--line) 90%, var(--muted));
-  transition: background 0.16s ease;
-}
-
-.assistant-switch__track::after {
-  content: '';
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: #fff;
-  box-shadow: 0 1px 3px rgb(0 0 0 / 22%);
-  transition: transform 0.16s ease;
-}
-
-.assistant-switch input:checked + .assistant-switch__track {
-  background: var(--accent);
-}
-
-.assistant-switch input:checked + .assistant-switch__track::after {
-  transform: translateX(18px);
-}
-
-.assistant-switch input:focus-visible + .assistant-switch__track {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
 }
 
 .assistant-setting span {

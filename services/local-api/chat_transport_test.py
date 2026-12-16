@@ -15,6 +15,7 @@ from summary_deepseek import (
     DeepSeekUncertain,
     chat_reply,
     summarize,
+    web_source_labels,
 )
 
 PROFILE = DeepSeekProfile(
@@ -104,7 +105,7 @@ def sse(kind: str, data) -> bytes:
     ).encode("utf-8")
 
 
-def call(connection, *, on_delta=None, context=None, question="你好", sources=()):
+def call(connection, *, on_delta=None, context=None, question="你好", sources=(), web=False):
     return chat_reply(
         PROFILE,
         question,
@@ -113,6 +114,7 @@ def call(connection, *, on_delta=None, context=None, question="你好", sources=
         send_guard=nullcontext,
         on_delta=on_delta,
         connection_factory=lambda *args, **kwargs: connection,
+        web=web,
     )
 
 
@@ -173,6 +175,48 @@ def verify_plain_message() -> None:
     assert result.text == "普通回答：你好世界。" and result.estimated_microusd == 47
     assert connection.closed
     print("PASS plain chat sends only context and question with no sources or tools", flush=True)
+
+
+def verify_web_message() -> None:
+    body = completed_response("答案见[外网1]。")
+    body["output"].insert(0, {
+        "type": "web_search_call",
+        "id": "ws_1",
+        "status": "completed",
+        "action": {
+            "type": "search",
+            "queries": ["今天的天气", "今天的天气"],
+            "sources": [
+                {"title": "示例页", "url": "https://example.org/a"},
+                {"title": "示例页", "url": "https://example.org/a"},
+                {"url": "https://example.org/b"},
+            ],
+        },
+    })
+    connection = FakeConnection(FakeResponse(json_response(body)))
+    result = call(connection, question="今天天气", web=True)
+
+    _, _, raw, _ = connection.request_args
+    payload = json.loads(raw)
+    assert payload["tools"] == [{"type": "deepseek_web_search"}]
+    assert "tool_choice" not in payload
+    assert "联网" in payload["instructions"]
+    assert json.loads(payload["input"]) == {"question": "今天天气", "context": []}
+    assert result.text == "答案见[外网1]。"
+    assert result.queries == ("今天的天气",)
+    assert result.sources == (
+        ("示例页", "https://example.org/a"),
+        ("https://example.org/b", "https://example.org/b"),
+    )
+    assert web_source_labels(result.sources) == (
+        "[外网1] 示例页 https://example.org/a\n"
+        "[外网2] https://example.org/b https://example.org/b"
+    )
+
+    plain = FakeConnection(FakeResponse(json_response(completed_response("好。"))))
+    call(plain, question="今天天气")
+    assert "tools" not in json.loads(plain.request_args[2])
+    print("PASS web search is an explicit plain-mode tool with its pages kept", flush=True)
 
 
 def verify_streaming() -> None:
@@ -267,6 +311,7 @@ def verify_non_streaming_compatibility() -> None:
 if __name__ == "__main__":
     verify_library_message()
     verify_plain_message()
+    verify_web_message()
     verify_streaming()
     verify_stream_failures()
     verify_non_streaming_compatibility()

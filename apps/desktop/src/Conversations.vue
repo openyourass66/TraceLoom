@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import OnlineSources from './OnlineSources.vue'
 import NavIcon from './NavIcon.vue'
+import ToggleSwitch from './ToggleSwitch.vue'
 import { readAssistantPreferences } from './assistantPreferences'
 import {
   chatCancel,
@@ -70,15 +70,10 @@ const threadError = ref('')
 
 const question = ref(props.initialQuestion ?? '')
 const keywords = ref(scope.value === 'current' ? (props.currentContentTitle ?? '') : '')
-const webIds = ref<string[]>([])
-const webSession = ref(0)
-function resetOnline() {
-  webIds.value = []
-  webSession.value++
-}
 const includeHistory = ref(preferences.includeHistory)
 const stream = ref(preferences.stream)
 const redact = ref(preferences.redact)
+const web = ref(preferences.web)
 const profileId = ref('')
 const modelSettings = ref<ModelSettings | null>(null)
 const sending = ref(false)
@@ -169,7 +164,6 @@ function describeChatError(
     CHAT_TURN_NOT_FOUND: '这轮回答已不存在，请刷新对话。',
     CHAT_NOTE_EMPTY: '这轮回答没有可保存的内容。',
     CHAT_MODE_MISMATCH: '对话模式与当前模式不一致，请刷新历史。',
-    ONLINE_SOURCE_EXPIRED: '联网参考已过期，请重新搜索后再试。',
     CHAT_PREVIEW_EXPIRED: '本次发送准备已失效，请重试。',
     CHAT_PREVIEW_INVALID: '本次请求无效，请重试。',
     CHAT_STREAM_NOT_ALLOWED: '资料库对话不能使用流式输出。',
@@ -273,7 +267,6 @@ function resetTurnActions(): void {
 }
 
 function resetConversation(): void {
-  resetOnline()
   sendRequest += 1
   threadRequest += 1
   noteRequest += 1
@@ -432,7 +425,7 @@ async function sendQuestion(): Promise<void> {
       mode: currentMode,
       ...(currentThreadId ? { id: currentThreadId } : {}),
       question: text,
-      web_ids: webIds.value,
+      web: currentMode === 'plain' && web.value,
       keywords: currentMode === 'library' ? keywords.value.trim() : '',
       ...(currentMode === 'library' && retrievalKind.value ? { kind: retrievalKind.value } : {}),
       ...(currentMode === 'library' && currentScope === 'current' && props.currentContentId
@@ -480,7 +473,6 @@ async function sendQuestion(): Promise<void> {
     activeThreadId.value = next.id
     activeThread.value = next
     threadError.value = ''
-    resetOnline()
     question.value = ''
     keywords.value = ''
     sendError.value = ''
@@ -741,7 +733,7 @@ watch(() => props.initialQuestion, (value) => {
   usePrompt(value)
 })
 
-watch([question, keywords, webIds], () => {
+watch([question, keywords, web], () => {
   questionError.value = ''
   if (!sending.value) sendError.value = ''
 })
@@ -985,8 +977,8 @@ onBeforeUnmount(() => {
                     <div class="conversations-actions">
                       <button type="button" class="button conversations-sources-trigger" :disabled="busy" @click="openSources">
                         <NavIcon name="search" />
-                        添加来源
-                        <span v-if="webIds.length" class="conversations-source-count">联网 {{ webIds.length }}</span>
+                        {{ mode === 'plain' ? '联网检索' : '添加来源' }}
+                        <span v-if="mode === 'plain'" class="conversations-source-count">{{ web ? '已开启' : '关闭' }}</span>
                       </button>
                       <button type="submit" class="button button--primary conversations-send" :disabled="busy">
                         {{ sending ? '发送中…' : '发送' }}
@@ -1031,11 +1023,17 @@ onBeforeUnmount(() => {
       aria-labelledby="conversations-sources-title"
     >
       <header class="dialog__header">
-        <h2 id="conversations-sources-title">添加来源</h2>
+        <h2 id="conversations-sources-title">{{ mode === 'plain' ? '联网检索' : '添加来源' }}</h2>
         <button type="button" class="button" @click="closeSources">完成</button>
       </header>
       <div class="dialog__body conversations-sources-body">
-        <OnlineSources :key="webSession" v-model="webIds" :disabled="busy" open />
+        <label v-if="mode === 'plain'" class="assistant-setting conversations-web-toggle">
+          <span>
+            <strong>允许本次联网检索</strong>
+            <small>由模型服务商自行检索公开网页；检索条件与生成内容会一起发往该服务商。</small>
+          </span>
+          <ToggleSwitch v-model="web" :disabled="busy" />
+        </label>
         <label v-if="mode === 'library'" class="conversations-field" for="conversations-keywords">
           <span>检索关键词（可选）</span>
           <input
@@ -1053,8 +1051,8 @@ onBeforeUnmount(() => {
         </p>
         <p class="conversations-hint">
           {{ mode === 'library'
-            ? '关键词只用于在本机查找候选来源；联网摘录会随下一次发送一起请求。'
-            : '普通对话不读取资料库，只可添加联网参考；联网摘录会随下一次发送一起请求。' }}
+            ? '关键词只用于在本机查找候选来源。资料库对话不联网，回答只能引用本轮来源。'
+            : '普通对话不读取资料库。开启联网检索后，模型可自行检索公开网页，回答末尾会列出其读取的页面。' }}
         </p>
       </div>
     </dialog>
@@ -1554,6 +1552,28 @@ onBeforeUnmount(() => {
 }
 .conversations-sources-body .conversations-field { margin-top: 0; }
 .conversations-sources-body .conversations-hint { margin: 0; }
+
+.conversations-web-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  cursor: pointer;
+}
+.conversations-web-toggle > span:first-child {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.conversations-web-toggle strong { font-size: 13px; font-weight: 650; }
+.conversations-web-toggle small {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.55;
+}
 
 .conversations-progress {
   margin-top: 10px;

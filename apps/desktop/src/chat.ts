@@ -62,7 +62,8 @@ export interface ChatPreviewRequest {
   keywords?: string
   kind?: 'journal' | 'note'
   entry_id?: string
-  web_ids?: string[]
+  /** Opt in to the provider-side web search; off by default. */
+  web?: boolean
   profile_id?: string
   history: boolean
   /** Optional opt-out; the backend redacts outbound text by default. */
@@ -93,7 +94,7 @@ export function chatPreview(request: ChatPreviewRequest): Promise<ChatPreview> {
     question: request.question,
     ...(request.kind === undefined ? {} : { kind: request.kind }),
     ...(request.entry_id === undefined ? {} : { entry_id: request.entry_id }),
-    ...(request.web_ids?.length ? { web_ids: request.web_ids } : {}),
+    ...(request.web ? { web: true } : {}),
     ...(request.keywords === undefined ? {} : { keywords: request.keywords }),
     ...(request.profile_id === undefined ? {} : { profile_id: request.profile_id }),
     ...(request.redact === undefined ? {} : { redact: request.redact }),

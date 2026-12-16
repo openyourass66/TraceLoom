@@ -90,7 +90,7 @@ def verify_workflow(root):
             fingerprint=state["fingerprint"],
         )
 
-    def fake(profile, question, context, sources, *, send_guard, on_delta=None):
+    def fake(profile, question, context, sources, *, send_guard, on_delta=None, web=False):
         if state["scenario"] == "progress":
             if on_delta is not None:
                 on_delta("部分")
@@ -108,6 +108,7 @@ def verify_workflow(root):
                 "question": question,
                 "context": [dict(item) for item in context],
                 "sources": [dict(item) for item in sources],
+                "web": web,
             })
         if state["scenario"] == "change after send":
             state["mutate"]()
@@ -126,6 +127,7 @@ def verify_workflow(root):
             output_tokens=50,
             cached_input_tokens=0,
             estimated_microusd=90,
+            sources=() if sources or not web else (("Example page", "https://example.org/9"),),
         )
 
     router = create_questions_router(workspace, ledger, load_cloud=load, chat_reply=fake)
@@ -631,29 +633,24 @@ def verify_workflow(root):
     )
     print("PASS expired, canceled, concurrent and in-flight progress tickets are one-use", flush=True)
 
-    # Only explicitly selected web snippets enter the preview and outbound payload.
-    from unittest.mock import patch
-    from online_search import Lookup
-    lookup = operation(router, "/questions/web")
-    with patch("online_search.search_wikipedia", return_value=[
-        dict(title="Public reference", url="https://example.org/1", text="Lookup example 13800138000"),
-        dict(title="Other result", url="https://example.org/2", text="NEVER_SELECTED"),
-    ]) as search:
-        hits = lookup(Lookup(query="research test@example.org", source="en"))
-        assert "test@example.org" not in search.call_args.args[0]
-    expect_error(lambda: ask("plain", "联网", web_ids=["stale"]), "ONLINE_SOURCE_EXPIRED")
-    for online_mode in ("plain", "library"):
-        ticket = ask(online_mode, "旅行", keywords="旅行", web_ids=[hits[0]["id"]])
-        assert "Lookup example" in ticket["question"] and "[外网1]" in ticket["question"]
-        assert "NEVER_SELECTED" not in ticket["question"] and "13800138000" not in ticket["question"]
-        assert bool(ticket["sources"]) == (online_mode == "library")
-        selected_ids = [s["id"] for s in ticket["sources"]][:1]
-        saved = settled_gen(ticket, selected_ids)
-        assert calls[-1]["question"] == ticket["question"]
-        stored = chat(router, op="read", id=saved["id"])["turns"][0]
-        assert "https://example.org/1" in stored["question"] and "Lookup example" not in stored["question"]
-        assert "NEVER_SELECTED" not in str(stored)
-    print("PASS selected web context, privacy, audit preview parity and separate local citations", flush=True)
+    # Provider-side search is a plain-mode switch.  The library contract keeps
+    # validating citations against the caller's own source ids, so it never
+    # enables the tool, and the searched pages land in the settled answer.
+    plain_web = ask("plain", "联网问题", web=True)
+    saved = settled_gen(plain_web)
+    assert calls[-1]["web"] is True
+    stored = chat(router, op="read", id=saved["id"])["turns"][0]
+    assert "联网来源" not in stored["question"]
+    assert "联网来源\n[外网1] Example page https://example.org/9" in stored["answer"]
+
+    plain_off = ask("plain", "不联网")
+    settled_gen(plain_off)
+    assert calls[-1]["web"] is False
+
+    library_web = ask("library", "库内问题", web=True)
+    settled_gen(library_web, [s["id"] for s in library_web["sources"]][:1])
+    assert calls[-1]["web"] is False
+    print("PASS plain-only web search opt-in with searched pages in the settled answer", flush=True)
 
     # Profile rotation is rejected before any provider call.
     ticket = ask("plain", "配置变更", history=False)

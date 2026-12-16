@@ -54,7 +54,6 @@ from entries import (
 )
 from memory_candidates import _forgotten_overlap
 from model_settings import ModelSettings, select_profile
-from online_search import OnlineSearch
 from question_search import find_question_sources
 from questions import (
     _check_source,
@@ -73,6 +72,7 @@ from summary_deepseek import (
     DeepSeekResult,
     SendGuard,
     chat_reply,
+    web_source_labels,
 )
 from summary_usage import SummaryUsageStore, SummaryUsageUnavailable
 
@@ -96,8 +96,7 @@ class _ChatPreview:
     created_at: float
     profile_id: str | None
     redact: bool
-    web_prompt: str = ''
-    web_labels: str = ''
+    web: bool = False
 
 
 class _ChatPreviewCache:
@@ -163,7 +162,7 @@ _OP_FIELDS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "preview": (
         frozenset({
             "mode", "id", "question", "keywords", "kind", "entry_id",
-            "profile_id", "history", "redact", "web_ids",
+            "profile_id", "history", "redact", "web",
         }),
         frozenset({"mode", "question", "history"}),
     ),
@@ -192,7 +191,7 @@ class ChatRequest(BaseModel):
     keywords: StrictStr | None = None
     kind: Literal["journal", "note"] | None = None
     entry_id: StrictStr | None = Field(default=None, max_length=36)
-    web_ids: list[StrictStr] = Field(default_factory=list, max_length=3)
+    web: StrictBool = False
     profile_id: StrictStr | None = Field(default=None, max_length=36)
     history: StrictBool | None = None
     redact: StrictBool = True
@@ -526,8 +525,6 @@ def install_chat(
 
     generate_cloud = reply if reply is not None else chat_reply
     previews = _ChatPreviewCache()
-    online = OnlineSearch()
-    router.post("/questions/web")(online.lookup)
 
     def usage_snapshot() -> dict[str, Any] | None:
         try:
@@ -572,7 +569,9 @@ def install_chat(
         question = payload.question
         assert question is not None
         keywords = payload.keywords or ""
-        web_prompt, web_labels = online.resolve(payload.web_ids)
+        # Searched pages can only be cited in a plain answer; a library answer
+        # is validated against the caller's own source ids.
+        web = bool(payload.web) and mode == "plain"
 
         turns: list[dict[str, Any]] = []
         expected_version: tuple[int, int] | None = None
@@ -634,14 +633,14 @@ def install_chat(
                 fingerprint=profile.fingerprint,
                 created_at=time.monotonic(),
                 profile_id=payload.profile_id,
-                redact=redact, web_prompt=web_prompt, web_labels=web_labels,
+                redact=redact, web=web,
             )
             previews.add(ticket)
             preview_id = ticket.preview_id
 
         return {
             "preview_id": preview_id,
-            "question": redact_text(question + web_prompt, redact),
+            "question": redact_text(question, redact),
             "model": profile.model if profile is not None else DEEPSEEK_MODEL,
             "provider": profile.provider if profile is not None else SUMMARY_CLOUD_PROVIDER,
             "endpoint": profile.url if profile is not None else SUMMARY_CLOUD_ENDPOINT,
@@ -718,9 +717,13 @@ def install_chat(
                 kwargs: dict[str, Any] = {"send_guard": send_guard}
                 if delta is not None:
                     kwargs["on_delta"] = delta
+                if ticket.web:
+                    # Only the real transport knows how to ask for a search;
+                    # injected replies keep their previous signature.
+                    kwargs["web"] = True
                 return generate_cloud(
                     profile,
-                    redact_text(ticket.question + ticket.web_prompt, ticket.redact),
+                    redact_text(ticket.question, ticket.redact),
                     _redact_context(ticket.context, ticket.redact),
                     [
                         _outgoing_source(source, ticket.redact)
@@ -754,6 +757,12 @@ def install_chat(
                     if not isinstance(text, str) or not text.strip():
                         _fail(409, "CHAT_INVALID_RESPONSE")
                     answer = text.strip()
+                    searched = getattr(result, "sources", ())
+                    labels = web_source_labels(searched) if searched else ""
+                    if labels:
+                        # The searched pages are part of the answer, so history
+                        # keeps them without a schema change.
+                        answer = f"{answer}\n\n联网来源\n{labels}"
                     paragraphs: list[dict[str, Any]] = []
                     stored_sources: list[dict[str, Any]] = []
                 else:
@@ -786,7 +795,7 @@ def install_chat(
                         ticket.thread_id,
                         seq,
                         ticket.mode,
-                        ticket.question + ticket.web_labels,
+                        ticket.question,
                         answer,
                         model,
                         utc_now(),

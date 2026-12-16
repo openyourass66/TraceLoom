@@ -2,6 +2,7 @@ export interface AssistantPreferences {
   redact: boolean
   includeHistory: boolean
   stream: boolean
+  web: boolean
 }
 
 export const ASSISTANT_PREFERENCES_KEY = 'zhiji.assistant'
@@ -10,6 +11,7 @@ export const DEFAULT_ASSISTANT_PREFERENCES: Readonly<AssistantPreferences> = {
   redact: true,
   includeHistory: true,
   stream: false,
+  web: false,
 }
 
 export function readAssistantPreferences(): AssistantPreferences {
@@ -25,6 +27,7 @@ export function readAssistantPreferences(): AssistantPreferences {
         ? record.includeHistory
         : DEFAULT_ASSISTANT_PREFERENCES.includeHistory,
       stream: typeof record.stream === 'boolean' ? record.stream : DEFAULT_ASSISTANT_PREFERENCES.stream,
+      web: typeof record.web === 'boolean' ? record.web : DEFAULT_ASSISTANT_PREFERENCES.web,
     }
   } catch {
     return { ...DEFAULT_ASSISTANT_PREFERENCES }
@@ -37,6 +40,7 @@ export function saveAssistantPreferences(preferences: AssistantPreferences): boo
       redact: preferences.redact,
       includeHistory: preferences.includeHistory,
       stream: preferences.stream,
+      web: preferences.web,
     }))
     return true
   } catch {

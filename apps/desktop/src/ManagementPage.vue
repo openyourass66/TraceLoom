@@ -143,7 +143,7 @@ const panels: Record<'settings' | 'import', ReadonlyArray<PanelDef>> = {
       id: 'assistant',
       group: '智能与 AI',
       title: '问答与对话',
-      description: '配置「问问知迹」的默认脱敏、对话历史附带和流式输出选项。',
+      description: '配置「问问知迹」的默认脱敏、对话历史附带、流式输出与联网检索选项。',
       icon: 'assistant',
       actions: [],
     },
