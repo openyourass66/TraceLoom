@@ -6,6 +6,7 @@ import MaterialViewer from './MaterialViewer.vue'
 import NavIcon from './NavIcon.vue'
 import ManagementPage from './ManagementPage.vue'
 import ReviewReports from './ReviewReports.vue'
+import SplashScreen from './SplashScreen.vue'
 import RevisitWorkspace from './RevisitWorkspace.vue'
 import { leaveWorkspacePage, workspacePage } from './workspacePage'
 import { invoke } from '@tauri-apps/api/core'
@@ -246,6 +247,8 @@ const guidance = computed(() =>
     : '',
 )
 const isReady = computed(() => status.value === 'ready')
+/** 仅首次启动显示启动页；之后的状态变化沿用页面内提示。 */
+const bootSplashVisible = ref(true)
 
 const view = ref<ViewMode>('active')
 const homeOpen = ref(true)
@@ -4002,6 +4005,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <Transition name="splash-fade">
+    <SplashScreen v-if="bootSplashVisible" :status="status" @finished="bootSplashVisible = false" />
+  </Transition>
   <div class="app-shell" :class="{ 'App--home': activePage === 'home', 'App--journal': activePage === 'journal', 'App--knowledge': activePage === 'knowledge' }">
     <DesktopTopBar
       ref="topBar"
