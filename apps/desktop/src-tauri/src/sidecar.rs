@@ -632,6 +632,16 @@ impl Sidecar {
                 "/automatic-organization/reports".to_string(),
                 data,
             ),
+            "report-insights-preview" if data.is_some() => (
+                Method::POST,
+                "/automatic-organization/report-insights/preview".to_string(),
+                data,
+            ),
+            "report-insights-generate" if data.is_some() => (
+                Method::POST,
+                "/automatic-organization/report-insights/generate".to_string(),
+                data,
+            ),
             "report-schedule" if data.is_none() => {
                 (Method::GET, "/report-schedule".to_string(), None)
             }

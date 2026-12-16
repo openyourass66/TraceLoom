@@ -2,11 +2,17 @@
 import { useWorkspacePage } from './workspacePage'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
+  generateReportInsights,
   isWorkspaceError,
+  previewReportInsights,
   reviewReports,
   reviewSchedule,
   type ReviewPeriod,
   type EntrySummary,
+  type ReportInsightLine,
+  type ReportInsightPreview,
+  type ReportInsightResult,
+  type ReportInsightSource,
   type ReviewReport,
   type ReviewReportAction,
   type ReviewReportComparison,
@@ -62,7 +68,42 @@ const error = ref('')
 const rangeError = ref('')
 let requestTicket = 0
 
+const insightBusy = ref(false)
+const insightError = ref('')
+const insightPreview = ref<ReportInsightPreview | null>(null)
+const insightResult = ref<ReportInsightResult | null>(null)
+
 const busy = computed(() => loading.value || deciding.value)
+const insightGroups = computed(() => {
+  const result = insightResult.value
+  if (!result) return [] as { key: string; title: string; lines: ReportInsightLine[] }[]
+  return [
+    { key: 'insights', title: '洞察', lines: result.insights },
+    { key: 'changes', title: '变化', lines: result.changes },
+    { key: 'open_loops', title: '未完成', lines: result.open_loops },
+  ].filter((group): group is { key: string; title: string; lines: ReportInsightLine[] } => (
+    group.lines.length > 0
+  ))
+})
+const insightMeta = computed(() => {
+  const preview = insightPreview.value
+  if (!preview) return ''
+  const parts = [
+    `模型 ${preview.model}`,
+    `本次发送 ${preview.sources.length} 条摘要`,
+    `预估 ${preview.estimated_points} 点`,
+  ]
+  if (preview.usage) parts.push(`本月剩余 ${preview.usage.available} 点`)
+  return parts.join(' · ')
+})
+const insightBlocked = computed(() => {
+  const preview = insightPreview.value
+  if (!preview || preview.preview_id) return ''
+  if (!preview.configured) return '尚未为「回顾洞察」配置模型，可在模型设置中指定。'
+  if (!preview.sources.length) return '本期没有可发送的已整理摘要。'
+  if (!preview.usage) return '云端用量账本不可读，暂时无法生成。'
+  return '暂时无法生成洞察预览。'
+})
 const entryMap = computed(() => new Map<string, EntrySummary>(
   props.entries.map((entry): [string, EntrySummary] => [entry.id, entry]),
 ))
@@ -314,6 +355,7 @@ async function applyRange(range: DateRange, q: string): Promise<void> {
   applied.value = { from: range.from, to: range.to, q }
   report.value = null
   error.value = ''
+  resetInsight()
   loading.value = true
   try {
     const result = await fetchReview(range, q)
@@ -395,6 +437,68 @@ function retryDialog(): void {
   if (query && !busy.value) void applyRange({ from: query.from, to: query.to }, query.q)
 }
 
+function describeInsight(cause: unknown): string {
+  if (isWorkspaceError(cause, 'REVIEW_INSIGHT_PREVIEW_EXPIRED')) return '洞察预览已过期，请重新生成预览。'
+  if (isWorkspaceError(cause, 'REVIEW_INSIGHT_SOURCES_CHANGED')) return '来源条目已变化，请重新读取回顾后再试。'
+  if (isWorkspaceError(cause, 'REVIEW_INSIGHT_CITATION_INVALID')) return '模型返回的来源编号无效，未采用本次结果。'
+  if (isWorkspaceError(cause, 'REVIEW_INSIGHT_INVALID_RESPONSE')) return '模型返回的内容不完整，未采用本次结果。'
+  if (isWorkspaceError(cause, 'SUMMARY_CLOUD_CONFIG_UNAVAILABLE')) return '尚未为「回顾洞察」配置模型。'
+  if (isWorkspaceError(cause, 'SUMMARY_CLOUD_CONFIG_CHANGED')) return '模型配置已变化，请重新生成预览。'
+  if (isWorkspaceError(cause, 'SUMMARY_BUDGET_EXCEEDED')) return '本月云端用量已用完，无法继续生成。'
+  if (isWorkspaceError(cause, 'SUMMARY_BUSY')) return '已有一次云端请求正在进行，请稍后再试。'
+  if (isWorkspaceError(cause, 'SUMMARY_CLOUD_AUTH')) return '云端密钥无效或已过期，请在设置中更新。'
+  return '无法生成 AI 洞察，请稍后重试。'
+}
+
+function resetInsight(): void {
+  insightPreview.value = null
+  insightResult.value = null
+  insightError.value = ''
+}
+
+async function openInsight(): Promise<void> {
+  const query = applied.value
+  if (!query || busy.value || insightBusy.value) return
+  insightBusy.value = true
+  insightError.value = ''
+  insightPreview.value = null
+  insightResult.value = null
+  try {
+    insightPreview.value = await previewReportInsights({
+      date_from: query.from,
+      date_to: query.to,
+      ...(query.q ? { q: query.q } : {}),
+    })
+  } catch (cause) {
+    insightError.value = describeInsight(cause)
+  } finally {
+    insightBusy.value = false
+  }
+}
+
+async function confirmInsight(): Promise<void> {
+  const preview = insightPreview.value
+  if (!preview?.preview_id || insightBusy.value) return
+  insightBusy.value = true
+  insightError.value = ''
+  try {
+    insightResult.value = await generateReportInsights({ preview_id: preview.preview_id })
+    insightPreview.value = null
+  } catch (cause) {
+    insightError.value = describeInsight(cause)
+    insightPreview.value = null
+  } finally {
+    insightBusy.value = false
+  }
+}
+
+function openInsightSource(source: ReportInsightSource): void {
+  const entry = entryMap.value.get(source.entry_id)
+  if (!entry) return
+  dialog.value?.close()
+  emit('openEntry', entry)
+}
+
 async function decide(action: 'save' | 'ignore' | 'reset'): Promise<void> {
   const current = report.value
   const query = applied.value
@@ -428,6 +532,7 @@ function onDialogClosed(): void {
   applied.value = null
   error.value = ''
   rangeError.value = ''
+  resetInsight()
 }
 
 function entryFor(item: ReviewReportItem): EntrySummary | undefined {
@@ -615,6 +720,66 @@ onBeforeUnmount(() => {
                   :disabled="busy" @click="decide('reset')">取消保存</button>
                 <button type="button" class="button" :disabled="busy" @click="decide('ignore')">忽略本次</button>
               </div>
+              <section class="review-insights" aria-labelledby="review-insights-title">
+                <div class="review-insights__head">
+                  <h4 id="review-insights-title">AI 洞察</h4>
+                  <button v-if="!insightPreview && !insightResult" type="button" class="button"
+                    :disabled="busy || insightBusy" @click="openInsight">
+                    {{ insightBusy ? '正在准备…' : '生成 AI 洞察' }}
+                  </button>
+                  <button v-else type="button" class="button" :disabled="insightBusy" @click="resetInsight">
+                    收起
+                  </button>
+                </div>
+                <p v-if="insightError" class="review-error" role="alert">{{ insightError }}</p>
+                <div v-if="insightPreview" class="review-insight-confirm">
+                  <p v-if="insightBlocked" class="review-muted">{{ insightBlocked }}</p>
+                  <template v-else>
+                    <p class="review-muted">{{ insightMeta }}</p>
+                    <p class="review-muted">
+                      仅发送本期已整理摘要（第 {{ insightPreview.sources[0]?.day }} 至
+                      {{ insightPreview.sources[insightPreview.sources.length - 1]?.day }}，
+                      共 {{ insightPreview.total }} 条<template v-if="insightPreview.omitted > 0">，另有 {{ insightPreview.omitted }} 条省略</template>），
+                      不读取正文。确认后才会发起云端请求。
+                    </p>
+                    <div class="review-insights__actions">
+                      <button type="button" class="button button--primary" :disabled="insightBusy"
+                        @click="confirmInsight">{{ insightBusy ? '正在生成…' : '确认并生成' }}</button>
+                      <button type="button" class="button" :disabled="insightBusy" @click="resetInsight">取消</button>
+                    </div>
+                  </template>
+                </div>
+                <div v-else-if="insightResult" class="review-insight-result">
+                  <p v-if="insightResult.focus" class="review-insight-focus">{{ insightResult.focus }}</p>
+                  <ul v-if="insightResult.themes.length" class="review-topics" aria-label="洞察主题">
+                    <li v-for="theme in insightResult.themes" :key="theme" class="review-topic">{{ theme }}</li>
+                  </ul>
+                  <section v-for="group in insightGroups" :key="group.key" class="review-insight-group"
+                    :aria-label="group.title">
+                    <h5>{{ group.title }}</h5>
+                    <ul>
+                      <li v-for="(line, index) in group.lines" :key="index">
+                        <span>{{ line.text }}</span>
+                        <span class="review-count">{{ line.sources.map(number => `[${number}]`).join(' ') }}</span>
+                      </li>
+                    </ul>
+                  </section>
+                  <details class="review-insight-sources">
+                    <summary>来源 · {{ insightResult.sources.length }} 条</summary>
+                    <ol>
+                      <li v-for="source in insightResult.sources" :key="source.number">
+                        <button type="button" class="button" :disabled="!entryMap.has(source.entry_id)"
+                          @click="openInsightSource(source)">
+                          [{{ source.number }}] {{ source.day }} · {{ source.title || '未命名条目' }}
+                        </button>
+                      </li>
+                    </ol>
+                  </details>
+                  <p class="review-muted">
+                    内容由模型依据上述摘要生成，引用编号对应来源列表，请核对后再采用。
+                  </p>
+                </div>
+              </section>
               <p class="review-muted">
                 共 {{ report.total }} 条<template v-if="report.total > report.items.length">，显示前 {{ report.items.length }} 条</template>。
               </p>
@@ -996,6 +1161,59 @@ onBeforeUnmount(() => {
   color: var(--muted);
   font-size: .78rem;
 }
+.review-insights {
+  margin: .6rem 0;
+  padding: .6rem .75rem;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--chrome);
+}
+.review-insights__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .45rem;
+}
+.review-insights__head h4 { margin: 0; font-size: .92rem; }
+.review-insight-confirm { display: grid; gap: .3rem; }
+.review-insights__actions { display: flex; flex-wrap: wrap; gap: .45rem; }
+.review-insight-focus {
+  margin: .5rem 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.review-insight-group { margin: .5rem 0 0; }
+.review-insight-group h5 {
+  margin: .4rem 0 .2rem;
+  color: var(--muted);
+  font-size: .85rem;
+}
+.review-insight-group ul {
+  display: grid;
+  gap: .35rem;
+  margin: .2rem 0;
+  padding-left: 1rem;
+}
+.review-insight-group li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .3rem .5rem;
+  overflow-wrap: anywhere;
+}
+.review-insight-sources { margin-top: .6rem; }
+.review-insight-sources summary {
+  color: var(--muted);
+  font-size: .82rem;
+  cursor: pointer;
+}
+.review-insight-sources ol {
+  display: grid;
+  gap: .3rem;
+  margin: .4rem 0 0;
+  padding-left: 1rem;
+}
 .review-list {
   display: grid;
   gap: .6rem;
@@ -1048,7 +1266,8 @@ onBeforeUnmount(() => {
 .review-message p { margin: 0; color: var(--error); }
 @media (max-width: 640px) {
   .review-presets .button,
-  .review-decision .button { flex: 1 1 auto; }
+  .review-decision .button,
+  .review-insights__actions .button { flex: 1 1 auto; }
   .review-results__head h3 { font-size: .95rem; }
   .review-trend__bars li { grid-template-columns: minmax(4rem, auto) minmax(0, 1fr) auto; gap: .35rem; }
 }

@@ -1,7 +1,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 
 export type EntryKind = 'note' | 'journal' | 'memory'
-export type ModelTask = 'summary' | 'question' | 'memory_candidate' | 'organization'
+export type ModelTask = 'summary' | 'question' | 'memory_candidate' | 'organization' | 'review'
 export type ModelProvider = 'GPT' | 'DeepSeek' | '兼容 API' | '本地模型'
 
 export interface ModelProfile {
@@ -199,6 +199,72 @@ export function reviewSchedule(): Promise<{ periods: ReviewPeriod[]; failed: boo
 
 export function reviewReports(data: ReviewReportQuery): Promise<ReviewReport> {
   return invoke<ReviewReport>('workspace_auto_organization', { action: 'reports', data })
+}
+
+export interface ReportInsightQuery {
+  date_from: string
+  date_to: string
+  q?: string
+  profile_id?: string
+  redact?: boolean
+}
+
+export interface ReportInsightSource {
+  number: number
+  entry_id: string
+  day: string
+  title: string
+  summary: string
+  category: string | null
+  keywords: string[]
+  tags: string[]
+}
+
+export interface ReportInsightPreview {
+  preview_id: string | null
+  date_from: string
+  date_to: string
+  q: string
+  total: number
+  omitted: number
+  sources: ReportInsightSource[]
+  provider: string
+  model: string
+  endpoint: string
+  estimated_points: number
+  usage: SummaryUsage | null
+  configured: boolean
+}
+
+export interface ReportInsightLine {
+  text: string
+  sources: number[]
+}
+
+export interface ReportInsightResult {
+  focus: string
+  themes: string[]
+  insights: ReportInsightLine[]
+  changes: ReportInsightLine[]
+  open_loops: ReportInsightLine[]
+  total: number
+  omitted: number
+  sources: ReportInsightSource[]
+  usage: SummaryUsage | null
+}
+
+export function previewReportInsights(data: ReportInsightQuery): Promise<ReportInsightPreview> {
+  return invoke<ReportInsightPreview>('workspace_auto_organization', {
+    action: 'report-insights-preview',
+    data,
+  })
+}
+
+export function generateReportInsights(data: { preview_id: string }): Promise<ReportInsightResult> {
+  return invoke<ReportInsightResult>('workspace_auto_organization', {
+    action: 'report-insights-generate',
+    data,
+  })
 }
 export type PrivacyLevel = 'normal' | 'private' | 'local_only'
 export type PrivacyFloor = Exclude<PrivacyLevel, 'normal'>

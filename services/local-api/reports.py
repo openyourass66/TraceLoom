@@ -342,15 +342,7 @@ def _fingerprint(payload: ReportRequest, query: str, candidates: list[dict[str, 
 
 def _build(connection: sqlite3.Connection, payload: ReportRequest) -> dict[str, Any]:
     query = _normalize(payload.q)
-    rows = connection.execute(
-        CANDIDATE_SQL, {"date_from": payload.date_from, "date_to": payload.date_to}
-    ).fetchall()
-    names = _entity_names(connection, [row["entry_id"] for row in rows]) if query else {}
-    candidates: list[dict[str, Any]] = []
-    for row in rows:
-        candidate = _candidate(row, names.get(row["entry_id"], []))
-        if candidate is not None and _matches(candidate, query):
-            candidates.append(candidate)
+    candidates = load_candidates(connection, payload)
     fingerprint = _fingerprint(payload, query, candidates)
     topics, comparisons = _topic_summary(candidates, annual=_is_annual_scope(payload))
     goals = _goal_summary(candidates)
@@ -363,6 +355,30 @@ def _build(connection: sqlite3.Connection, payload: ReportRequest) -> dict[str, 
         "goals": goals,
         "items": items,
     }
+
+
+def load_candidates(
+    connection: sqlite3.Connection, payload: ReportRequest
+) -> list[dict[str, Any]]:
+    """Return the report's ordered sources, including the raw result JSON.
+
+    The list is exactly what ``_build`` reports: ready results of visible,
+    non-private entries that still match their source version, filtered by the
+    report query.  Callers that must not send a body to a model can rely on
+    the candidate fields, which never contain entry bodies.
+    """
+
+    query = _normalize(payload.q)
+    rows = connection.execute(
+        CANDIDATE_SQL, {"date_from": payload.date_from, "date_to": payload.date_to}
+    ).fetchall()
+    names = _entity_names(connection, [row["entry_id"] for row in rows]) if query else {}
+    candidates: list[dict[str, Any]] = []
+    for row in rows:
+        candidate = _candidate(row, names.get(row["entry_id"], []))
+        if candidate is not None and _matches(candidate, query):
+            candidates.append(candidate)
+    return candidates
 
 
 def _with_status(report: dict[str, Any], status: str) -> dict[str, Any]:
