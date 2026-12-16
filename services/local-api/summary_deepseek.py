@@ -48,6 +48,8 @@ REVIEW_MAX_OUTPUT_TOKENS = 1200
 # One extraction carries up to ten people, ten events, five places and five
 # tasks, so it needs a little more room than a single summary.
 STRUCTURE_MAX_OUTPUT_TOKENS = 800
+# A candidate body can reach 2,000 characters, so 512 tokens truncated it.
+MEMORY_CANDIDATE_MAX_OUTPUT_TOKENS = 800
 # A duplicate report names at most eight candidates with a short reason each.
 DUPLICATE_MAX_OUTPUT_TOKENS = 600
 MAX_SUMMARY_CHARACTERS = 4_000
@@ -706,7 +708,7 @@ def _memory_candidate_payload(title: str, excerpt: str) -> dict[str, Any]:
             ensure_ascii=False,
             separators=(",", ":"),
         ),
-        "max_output_tokens": MAX_OUTPUT_TOKENS,
+        "max_output_tokens": MEMORY_CANDIDATE_MAX_OUTPUT_TOKENS,
         "reasoning": {"effort": "none"},
         "tool_choice": "none",
         "stream": False,

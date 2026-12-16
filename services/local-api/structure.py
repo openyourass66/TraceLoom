@@ -15,6 +15,7 @@ never written to the business database.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 import uuid
@@ -221,14 +222,27 @@ def _text_list(value: Any, limit: int) -> list[str]:
     return [_text_item(item) for item in value]
 
 
+def _task_list(value: Any, limit: int) -> list[str]:
+    """Tasks are usually strings, but a model may return event-shaped items."""
+
+    if not isinstance(value, list) or len(value) > limit:
+        raise _InvalidResponse()
+    tasks: list[str] = []
+    for item in value:
+        if isinstance(item, dict):
+            item = item.get("text")
+        tasks.append(_text_item(item))
+    return tasks
+
+
 def _events(value: Any) -> list[dict[str, str]]:
     if not isinstance(value, list) or len(value) > MAX_EVENTS:
         raise _InvalidResponse()
     events: list[dict[str, str]] = []
     for item in value:
-        if not isinstance(item, dict) or set(item) != {"date", "text"}:
+        if not isinstance(item, dict) or "text" not in item:
             raise _InvalidResponse()
-        day = item["date"]
+        day = item.get("date") or ""
         if not isinstance(day, str):
             raise _InvalidResponse()
         if day:
@@ -245,14 +259,33 @@ def _events(value: Any) -> list[dict[str, str]]:
 def _parse_extraction(text: Any) -> dict[str, Any]:
     if not isinstance(text, str) or not text.strip():
         _fail(409, "EXTRACTION_INVALID_RESPONSE")
+    # A real model occasionally wraps the object in a Markdown fence even when
+    # asked not to; strip a single outer fence before parsing.
+    cleaned = text.strip()
+    if cleaned.startswith("```") and cleaned.endswith("```"):
+        lines = cleaned.splitlines()
+        if len(lines) >= 3:
+            cleaned = "\n".join(lines[1:-1])
     try:
         document = json.loads(
-            text,
+            cleaned,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_constant,
         )
-    except (_InvalidResponse, ValueError, RecursionError):
-        _fail(409, "EXTRACTION_INVALID_RESPONSE")
+    except (ValueError, RecursionError):
+        # A model can wrap the object in prose despite the instructions; retry
+        # with the outermost brace span before rejecting the answer.
+        start, end = cleaned.find("{"), cleaned.rfind("}")
+        if start < 0 or end <= start:
+            _fail(409, "EXTRACTION_INVALID_RESPONSE")
+        try:
+            document = json.loads(
+                cleaned[start : end + 1],
+                object_pairs_hook=_reject_duplicate_keys,
+                parse_constant=_reject_constant,
+            )
+        except (_InvalidResponse, ValueError, RecursionError):
+            _fail(409, "EXTRACTION_INVALID_RESPONSE")
     if not isinstance(document, dict):
         _fail(409, "EXTRACTION_INVALID_RESPONSE")
     if set(document) != {"people", "events", "places", "tasks"}:
@@ -262,7 +295,7 @@ def _parse_extraction(text: Any) -> dict[str, Any]:
             "people": _text_list(document["people"], MAX_PEOPLE),
             "events": _events(document["events"]),
             "places": _text_list(document["places"], MAX_PLACES),
-            "tasks": _text_list(document["tasks"], MAX_TASKS),
+            "tasks": _task_list(document["tasks"], MAX_TASKS),
         }
     except _InvalidResponse:
         _fail(409, "EXTRACTION_INVALID_RESPONSE")
@@ -375,7 +408,15 @@ def create_structure_router(
         with workspace.lock:
             _check_source(workspace, preview)
 
-        extraction = _parse_extraction(getattr(result, "text", None))
+        raw = getattr(result, "text", None)
+        if os.environ.get("ZHJI_DEBUG_RAW"):
+            try:
+                Path(workspace.data_dir, "extraction_debug.txt").write_text(
+                    repr(raw), encoding="utf-8"
+                )
+            except OSError:
+                pass
+        extraction = _parse_extraction(raw)
         return {
             **extraction,
             "title": redact_text(preview.title, preview.redact),

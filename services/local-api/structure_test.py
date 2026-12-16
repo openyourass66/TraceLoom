@@ -113,6 +113,13 @@ def verify_workflow(root: Path) -> None:
             text = '{"people":["项目甲"],"events":[],"places":[],"tasks":[],"extra":1}'
         elif scenario == "bad-date":
             text = '{"people":[],"events":[{"date":"2026-13-40","text":"联调"}],"places":[],"tasks":[]}'
+        elif scenario == "null-date":
+            text = '{"people":[],"events":[{"date":null,"text":"联调"}],"places":[],"tasks":[]}'
+        elif scenario == "fenced":
+            text = '```json\n{"people":["周岚"],"events":[],"places":[],"tasks":[]}\n```'
+        elif scenario == "task-objects":
+            text = ('{"people":[],"events":[],"places":[],'
+                    '"tasks":[{"date":"","text":"上线对账脚本"}]}')
         elif scenario == "empty":
             text = ""
         else:
@@ -180,6 +187,15 @@ def verify_workflow(root: Path) -> None:
     expect_error(lambda: generate(preview()), "EXTRACTION_INVALID_RESPONSE")
     scenario = "bad-date"
     expect_error(lambda: generate(preview()), "EXTRACTION_INVALID_RESPONSE")
+    scenario = "null-date"
+    null_day = generate(preview())
+    assert null_day["events"] == [{"date": "", "text": "联调"}]
+    scenario = "fenced"
+    fenced = generate(preview())
+    assert fenced["people"] == ["周岚"]
+    scenario = "task-objects"
+    shaped = generate(preview())
+    assert shaped["tasks"] == ["上线对账脚本"]
     scenario = "empty"
     expect_error(lambda: generate(preview()), "EXTRACTION_INVALID_RESPONSE")
     scenario = "normal"

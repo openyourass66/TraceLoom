@@ -336,9 +336,14 @@ def _parse_candidate(text: Any) -> dict[str, str] | None:
 
     if not isinstance(text, str) or not text.strip():
         _fail(409, "CANDIDATE_INVALID_RESPONSE")
+    cleaned = text.strip()
+    if cleaned.startswith("```") and cleaned.endswith("```"):
+        lines = cleaned.splitlines()
+        if len(lines) >= 3:
+            cleaned = "\n".join(lines[1:-1])
     try:
         document = json.loads(
-            text,
+            cleaned,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_constant,
         )
