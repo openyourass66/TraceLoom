@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import {
   deletePeriodAnalysis,
   generatePeriodAnalysis,
@@ -37,6 +37,7 @@ const customStart = ref('')
 const customEnd = ref('')
 const preview = ref<AnalysisPreview | null>(null)
 const previewOpen = ref(false)
+const previewing = ref(false)
 const analyzing = ref(false)
 const selected = ref<PeriodAnalysis | null>(null)
 const savingAuto = ref(false)
@@ -91,11 +92,22 @@ function formatCreated(value: string): string {
 function reason(cause: unknown): string {
   if (isWorkspaceError(cause, 'SUMMARY_BUDGET_EXCEEDED')) return '可用额度不足，请在「设置 → 模型与预算」调整预算后重试。'
   if (isWorkspaceError(cause, 'SUMMARY_CLOUD_CONFIG_UNAVAILABLE')) return '还没有配置可用的模型，请先在「设置 → 模型与预算」完成配置。'
+  if (isWorkspaceError(cause, 'SUMMARY_CLOUD_AUTH')) return '模型密钥或鉴权失败，请在「设置 → 模型与预算」检查配置。'
+  if (isWorkspaceError(cause, 'SUMMARY_CLOUD_UNAVAILABLE')) return '无法连接到模型服务，请检查网络或接口地址后重试。'
+  if (isWorkspaceError(cause, 'SUMMARY_CLOUD_REJECTED')) return '模型服务拒绝了本次请求，请检查模型名称与接口配置后重试。'
+  if (isWorkspaceError(cause, 'SUMMARY_BUSY')) return '已有模型请求正在进行，请稍候再试。'
+  if (isWorkspaceError(cause, 'SUMMARY_USAGE_UNAVAILABLE') || isWorkspaceError(cause, 'CLOUD_AUDIT_UNAVAILABLE')) {
+    return '本地用量或审计记录暂不可用，请稍后重试。'
+  }
   if (isWorkspaceError(cause, 'ANALYSIS_INVALID_RESPONSE')) return '模型返回的内容无法解析，请稍后重试。'
   if (isWorkspaceError(cause, 'ANALYSIS_SOURCES_CHANGED')) return '所选时间段内的日记刚刚有变化，请重新预览。'
   if (isWorkspaceError(cause, 'ANALYSIS_NO_ENTRIES')) return '这段时间没有可分析的日记。'
   if (isWorkspaceError(cause, 'SUMMARY_UNCERTAIN')) return '这次请求是否已扣费无法确认，请稍后刷新预算再重试。'
-  return cause instanceof Error ? cause.message : '操作失败，请稍后重试。'
+  if (isWorkspaceError(cause, 'BACKEND_UNAVAILABLE')) return '本地服务尚未就绪，请稍后重试。'
+  if (isWorkspaceError(cause, 'REQUEST_FAILED')) return '请求本地服务失败，请稍后重试。'
+  if (cause instanceof Error && cause.message.trim()) return cause.message
+  if (typeof cause === 'string' && cause.trim()) return `操作失败（${cause.trim()}），请稍后重试。`
+  return '操作失败，请稍后重试。'
 }
 
 async function load(): Promise<void> {
@@ -142,11 +154,12 @@ function close(): void {
 }
 
 async function startPreview(): Promise<void> {
-  if (!props.ready || analyzing.value) return
+  if (!props.ready || previewing.value || analyzing.value) return
   if (range.value.start > range.value.end) {
     error.value = '开始日期不能晚于结束日期。'
     return
   }
+  previewing.value = true
   error.value = ''
   message.value = ''
   try {
@@ -154,15 +167,20 @@ async function startPreview(): Promise<void> {
     previewOpen.value = true
   } catch (cause) {
     error.value = reason(cause)
+  } finally {
+    previewing.value = false
   }
 }
 
 async function confirmAnalyze(): Promise<void> {
   if (analyzing.value) return
+  const targetStart = preview.value?.start ?? range.value.start
+  const targetEnd = preview.value?.end ?? range.value.end
   analyzing.value = true
   error.value = ''
+  message.value = ''
   try {
-    const { analysis } = await generatePeriodAnalysis(range.value.start, range.value.end)
+    const { analysis } = await generatePeriodAnalysis(targetStart, targetEnd)
     previewOpen.value = false
     message.value = '分析已保存到回顾。'
     selected.value = analysis
@@ -209,8 +227,17 @@ function openSource(source: { entry_id: string }): void {
   emit('open-entry', entry)
 }
 
-onMounted(load)
-defineExpose({ openReview })
+watch([preset, customStart, customEnd], () => {
+  previewOpen.value = false
+  preview.value = null
+})
+
+onMounted(() => {
+  if (!props.dialogOnly) {
+    void load()
+  }
+})
+defineExpose({ openReview, refresh: load })
 </script>
 
 <template>
@@ -282,17 +309,25 @@ defineExpose({ openReview })
         <span>至</span>
         <input v-model="customEnd" type="date" aria-label="结束日期" />
       </div>
-      <button type="button" class="button" :disabled="!ready" @click="startPreview">分析这段时间</button>
+      <button type="button" class="button" :disabled="!ready || previewing || analyzing" @click="startPreview">
+        {{ previewing ? '正在预览…' : '分析这段时间' }}
+      </button>
     </section>
 
     <p v-if="previewOpen && preview" class="analysis-preview">
       将发送 {{ preview.entry_count }} 篇日记（约 {{ preview.characters }} 字），
       预计费用 {{ formatUsd(preview.estimated_microusd) }}。
       <template v-if="preview.private_count">另有 {{ preview.private_count }} 篇私密日记不会发送。</template>
-      <template v-if="!preview.configured">尚未配置模型，请先在「设置 → 模型与预算」完成配置。</template>
+      <template v-if="preview.entry_count === 0">这段时间没有可分析的普通日记。</template>
+      <template v-else-if="!preview.configured">尚未配置模型，请先在「设置 → 模型与预算」完成配置。</template>
     </p>
     <div v-if="previewOpen && preview" class="analysis-actions">
-      <button type="button" class="button" :disabled="!preview.configured || analyzing" @click="confirmAnalyze">
+      <button
+        type="button"
+        class="button button--primary"
+        :disabled="!preview.configured || preview.entry_count === 0 || analyzing"
+        @click="confirmAnalyze"
+      >
         {{ analyzing ? '正在分析…' : '确认发送并分析' }}
       </button>
       <button type="button" class="ghost-button" :disabled="analyzing" @click="previewOpen = false">取消</button>
@@ -473,7 +508,39 @@ defineExpose({ openReview })
 }
 .analysis-actions {
   display: flex;
+  align-items: center;
   gap: 8px;
+}
+.form-message,
+.form-error {
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.form-message {
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+  color: var(--text);
+}
+.form-error {
+  border: 1px solid color-mix(in srgb, var(--error, #b42318) 38%, var(--border));
+  background: color-mix(in srgb, var(--error, #b42318) 8%, var(--panel));
+  color: var(--error, #b42318);
+}
+.ghost-button {
+  padding: 7px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+}
+.ghost-button:hover:not(:disabled) {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--text) 25%, var(--border));
 }
 .analysis-columns {
   display: grid;

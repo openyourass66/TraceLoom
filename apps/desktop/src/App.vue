@@ -411,6 +411,7 @@ const homeList = ref(false)
 const browsingFilters = ref(false)
 const topBar = ref<InstanceType<typeof DesktopTopBar> | null>(null)
 const management = ref<'settings' | 'import' | null>(null)
+const homeReports = ref<InstanceType<typeof ReviewReports> | null>(null)
 const reports = ref<InstanceType<typeof ReviewReports> | null>(null)
 const standaloneReport = ref(false)
 const navigationOpen = ref(false)
@@ -1247,7 +1248,7 @@ async function navigate(id: string) {
     case 'chat':
     case 'assistant': void openAssistant(assistantContextTitle.value ? 'current' : 'knowledge'); break
     case 'reports':
-      if (!reports.value) {
+      if (!standaloneReport.value) {
         standaloneReport.value = true
         await nextTick()
       }
@@ -1411,6 +1412,11 @@ async function openReportsFromRevisit() {
   revisitOpen.value = false
   await nextTick()
   await navigate('reports')
+}
+
+function closeReportsDialog() {
+  standaloneReport.value = false
+  void homeReports.value?.refresh()
 }
 
 async function searchFromBar(query = '') {
@@ -4108,8 +4114,7 @@ onBeforeUnmount(() => {
           @retry="refreshLists"
         >
           <ReviewReports
-            v-if="!standaloneReport"
-            ref="reports"
+            ref="homeReports"
             :entries="recentEntries"
             :ready="isReady"
             @open-entry="selectEntry"
@@ -4495,7 +4500,7 @@ onBeforeUnmount(() => {
     </div>
 
     <ReviewReports v-if="standaloneReport" ref="reports" dialog-only :entries="recentEntries" :ready="isReady"
-      @close="standaloneReport = false" @open-entry="openRelatedEntry($event.id)" />
+      @close="closeReportsDialog" @open-entry="openRelatedEntry($event.id)" />
     <EntryHistory
       v-if="historyTarget"
       :entry-id="historyTarget.id"
