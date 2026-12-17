@@ -183,6 +183,8 @@ def _payload_text(sources: list[_Source]) -> list[dict[str, Any]]:
 def _estimate_microusd(profile: DeepSeekProfile | None, characters: int) -> int:
     if profile is None:
         return RESERVATION_MICROUSD
+    if profile.input_price == 0 and profile.output_price == 0:
+        return 0
     tokens = max(1, characters) + OUTPUT_TOKEN_ESTIMATE
     return max(1, (tokens * profile.input_price) // 1_000)
 

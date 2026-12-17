@@ -48,9 +48,9 @@ class ProfileFields(BaseModel):
     provider: Provider
     model: str = Field(min_length=1, max_length=200, pattern=r"^[!-~]+$")
     endpoint: str = Field(min_length=1, max_length=400)
-    input_price: StrictInt = Field(ge=0, le=1_000_000)
-    output_price: StrictInt = Field(ge=0, le=1_000_000)
-    input_limit: StrictInt = Field(ge=2048, le=10_000_000)
+    input_price: StrictInt = Field(default=0, ge=0, le=1_000_000)
+    output_price: StrictInt = Field(default=0, ge=0, le=1_000_000)
+    input_limit: StrictInt = Field(default=128000, ge=2048, le=10_000_000)
 
     @field_validator("endpoint")
     @classmethod

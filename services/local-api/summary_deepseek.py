@@ -274,7 +274,9 @@ class DeepSeekProfile:
 
     @property
     def reservation(self) -> int:
-        if self.provider == LOCAL_PROVIDER:
+        if self.provider == LOCAL_PROVIDER or (
+            self.input_price == 0 and self.output_price == 0
+        ):
             return 0
         return max(1, self.cost(self.input_limit, 0, MAX_OUTPUT_TOKENS))
 
