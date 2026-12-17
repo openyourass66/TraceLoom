@@ -17,7 +17,7 @@ const props = withDefaults(
   defineProps<{ entries: EntrySummary[]; ready: boolean; dialogOnly?: boolean }>(),
   { dialogOnly: false },
 )
-const emit = defineEmits<{ 'open-entry': [entry: EntrySummary] }>()
+const emit = defineEmits<{ 'open-entry': [entry: EntrySummary]; close: [] }>()
 
 const USD_MICRO_UNIT = 1_000_000
 
@@ -110,15 +110,19 @@ async function load(): Promise<void> {
 }
 
 function openReview(): void {
-  if (props.dialogOnly) {
-    dialog.value?.showModal()
+  if (props.dialogOnly && dialog.value && !dialog.value.open) {
+    dialog.value.showModal()
   }
   void load()
 }
 
 function close(): void {
   previewOpen.value = false
-  dialog.value?.close()
+  if (dialog.value?.open) {
+    dialog.value.close()
+  } else {
+    emit('close')
+  }
 }
 
 async function startPreview(): Promise<void> {
@@ -194,42 +198,33 @@ defineExpose({ openReview })
 </script>
 
 <template>
-  <dialog
-    v-if="dialogOnly"
-    ref="dialog"
-    class="analysis-dialog"
-    aria-labelledby="analysis-dialog-title"
-    @cancel.prevent="close"
-    @click.self="close"
-  >
-    <div class="analysis-dialog__body">
-      <header class="analysis-dialog__head">
-        <div>
-          <p class="eyebrow">日记回顾</p>
-          <h2 id="analysis-dialog-title">时段分析</h2>
-        </div>
-        <button type="button" class="ghost-button" @click="close">关闭</button>
-      </header>
-      <div class="analysis-content">
-        <slot />
-      </div>
-    </div>
-  </dialog>
-
-  <section class="analysis-page" :aria-label="dialogOnly ? undefined : '时段分析'">
-    <header class="analysis-page__head">
-      <div>
-        <p class="eyebrow">日记回顾</p>
-        <h2>时段分析</h2>
-        <p class="muted">
-          选一段时间，把这段时间的日记交给模型做一次回顾。只发送标题和正文节选，私密日记不会发出。
-        </p>
-      </div>
-      <label class="analysis-auto">
-        <input type="checkbox" :checked="autoOn" :disabled="savingAuto" @change="toggleAuto" />
-        <span>每周自动分析一次</span>
-      </label>
-    </header>
+  <Teleport to="body" :disabled="!dialogOnly">
+    <component
+      :is="dialogOnly ? 'dialog' : 'div'"
+      ref="dialog"
+      :class="dialogOnly ? 'analysis-dialog' : 'analysis-embed'"
+      :aria-labelledby="dialogOnly ? 'analysis-dialog-title' : undefined"
+      @cancel.prevent="close"
+      @close="emit('close')"
+      @click.self="dialogOnly && close()"
+    >
+      <section class="analysis-page" :class="{ 'analysis-page--dialog': dialogOnly }" :aria-label="dialogOnly ? undefined : '每周回顾'">
+        <header class="analysis-page__head">
+          <div>
+            <p class="eyebrow">日记回顾</p>
+            <h2 :id="dialogOnly ? 'analysis-dialog-title' : undefined">每周回顾</h2>
+            <p class="muted">
+              每隔一周自动汇总普通日记，也可手动选择时段生成回顾。私密日记不会发出。
+            </p>
+          </div>
+          <div class="analysis-head-actions">
+            <label class="analysis-auto">
+              <input type="checkbox" :checked="autoOn" :disabled="savingAuto" @change="toggleAuto" />
+              <span>每周自动回顾一次</span>
+            </label>
+            <button v-if="dialogOnly" type="button" class="button" @click="close">关闭</button>
+          </div>
+        </header>
 
     <p v-if="message" class="form-message" role="status">{{ message }}</p>
     <p v-if="error" class="form-error" role="alert">{{ error }}</p>
@@ -309,16 +304,32 @@ defineExpose({ openReview })
         <p class="muted">选择左侧一条回顾查看内容。</p>
       </article>
     </div>
-  </section>
+      </section>
+    </component>
+  </Teleport>
 </template>
 
 <style scoped>
+.analysis-embed {
+  min-width: 0;
+}
 .analysis-page {
   display: grid;
-  gap: 18px;
-  padding: 28px;
+  gap: 16px;
+  padding: 20px;
   min-height: 100%;
   overflow: auto;
+  background: var(--paper, var(--surface));
+}
+.analysis-page--dialog {
+  padding: 24px 28px;
+  max-height: 88vh;
+}
+.analysis-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 .analysis-page__head {
   display: flex;
@@ -446,27 +457,17 @@ defineExpose({ openReview })
   place-content: center;
 }
 .analysis-dialog {
-  border: none;
+  border: 1px solid var(--line, var(--border));
   padding: 0;
   border-radius: 12px;
   width: min(1040px, 94vw);
   max-height: 88vh;
-  background: var(--surface);
+  overflow: hidden;
+  background: var(--paper, var(--surface));
+  color: var(--text);
+  box-shadow: 0 20px 60px rgb(0 0 0 / 0.25);
 }
 .analysis-dialog::backdrop {
   background: rgb(0 0 0 / 0.45);
-}
-.analysis-dialog__body {
-  display: grid;
-  gap: 12px;
-  padding: 20px;
-  max-height: 88vh;
-  overflow: auto;
-  background: var(--surface);
-}
-.analysis-dialog__head {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
 }
 </style>

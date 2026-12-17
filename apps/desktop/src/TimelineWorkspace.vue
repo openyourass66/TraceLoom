@@ -296,7 +296,7 @@ onMounted(() => {
     </section>
 
     <div class="timeline-body">
-      <aside class="timeline-list">
+      <aside class="event-timeline-list">
         <p v-if="loading" class="timeline-empty">正在读取事件时间线…</p>
         <p v-else-if="!timelines.length" class="timeline-empty">
           还没有事件时间线。点击上方「整理这段日记」生成第一批事件脉络。
@@ -455,15 +455,15 @@ onMounted(() => {
   min-height: 0;
   grid-template-columns: 260px minmax(0, 1fr);
 }
-.timeline-list {
+.event-timeline-list {
   min-height: 0;
   overflow: auto;
   padding: 14px 12px;
   border-right: 1px solid var(--line);
   background: var(--panel);
 }
-.timeline-list ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
-.timeline-list button {
+.event-timeline-list ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.event-timeline-list button {
   width: 100%;
   padding: 10px 12px;
   border: 1px solid transparent;
@@ -472,15 +472,15 @@ onMounted(() => {
   color: var(--text);
   text-align: left;
 }
-.timeline-list button:hover { background: color-mix(in srgb, var(--paper) 65%, transparent); }
-.timeline-list button[aria-current="true"] {
+.event-timeline-list button:hover { background: color-mix(in srgb, var(--paper) 65%, transparent); }
+.event-timeline-list button[aria-current="true"] {
   border-color: var(--line);
   background: var(--paper);
   color: var(--accent);
   box-shadow: var(--shadow-sm);
 }
-.timeline-list strong { display: block; font: 600 14px/1.4 var(--serif); }
-.timeline-list small { display: block; margin-top: 3px; color: var(--faint); font-size: 11px; }
+.event-timeline-list strong { display: block; font: 600 14px/1.4 var(--serif); }
+.event-timeline-list small { display: block; margin-top: 3px; color: var(--faint); font-size: 11px; }
 .timeline-detail { min-height: 0; overflow: auto; padding: 24px clamp(20px, 4vw, 48px) 36px; }
 .timeline-detail-head {
   display: flex;
@@ -556,7 +556,7 @@ onMounted(() => {
 .timeline-empty { color: var(--muted); font-size: 12px; }
 @media (max-width: 760px) {
   .timeline-body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
-  .timeline-list { max-height: 180px; border-right: 0; border-bottom: 1px solid var(--line); }
+  .event-timeline-list { max-height: 180px; border-right: 0; border-bottom: 1px solid var(--line); }
   .timeline-node { grid-template-columns: 1fr; gap: 4px; }
 }
 </style>
