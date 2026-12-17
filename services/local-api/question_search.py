@@ -19,6 +19,8 @@ from __future__ import annotations
 from datetime import date, timedelta
 import re
 import sqlite3
+import threading
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from entries import VISIBLE_ENTRY, read_connection
@@ -38,6 +40,12 @@ MAX_TERMS = 12
 MAX_CJK_WINDOWS = 8
 EXCERPT_LENGTH = 600
 EXCERPT_LEAD = 120
+SEMANTIC_CANDIDATE_LIMIT = 128
+SEMANTIC_MIN_SIMILARITY = 0.40
+SEMANTIC_BODY_CHARS = 1024
+
+_SEMANTIC_LOCK = threading.Lock()
+_SEMANTIC_INDEXES: dict[Path, Any] = {}
 
 _CJK_RANGES = "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
 _NON_CJK_WORD = f"[^\\W{_CJK_RANGES}]"
@@ -478,6 +486,123 @@ def _privacy_clause(include_private: bool) -> str:
     return "entries.is_private = 0"
 
 
+def _get_semantic_index(workspace: Workspace) -> Any | None:
+    """Return a lazily initialized local SemanticIndex per workspace, or None if unavailable."""
+
+    key = workspace.database_path
+    with _SEMANTIC_LOCK:
+        index = _SEMANTIC_INDEXES.get(key)
+        if index is None:
+            try:
+                from semantic_search import SemanticIndex
+            except Exception:
+                return None
+            index = SemanticIndex()
+            _SEMANTIC_INDEXES[key] = index
+        return index
+
+
+def _select_semantic_candidates(
+    workspace: Workspace,
+    connection: sqlite3.Connection,
+    query: str,
+    *,
+    include_private: bool = False,
+    kind: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    limit: int = MAX_SOURCES,
+) -> list[dict[str, Any]]:
+    """Rank recent eligible entries with the local BGE model for synonym recall."""
+
+    cleaned = query.strip()
+    if not cleaned:
+        return []
+    index = _get_semantic_index(workspace)
+    if index is None:
+        return []
+
+    clauses = [
+        "entries.deleted_at IS NULL",
+        _privacy_clause(include_private),
+        VISIBLE_ENTRY,
+    ]
+    params: list[Any] = []
+    if kind:
+        clauses.append("entries.kind = ?")
+        params.append(kind)
+    if start_date:
+        clauses.append(f"{_ENTRY_DATE_EXPR} >= ?")
+        params.append(start_date)
+    if end_date:
+        clauses.append(f"{_ENTRY_DATE_EXPR} <= ?")
+        params.append(end_date)
+
+    rows = connection.execute(
+        "SELECT entries.id, entries.version FROM entries "
+        f"WHERE {' AND '.join(clauses)} "
+        "ORDER BY entries.updated_at DESC, entries.id ASC LIMIT ?",
+        [*params, SEMANTIC_CANDIDATE_LIMIT],
+    ).fetchall()
+    if not rows:
+        return []
+    candidates = {str(row["id"]): int(row["version"]) for row in rows}
+
+    def fetch_documents(entry_ids: Any) -> list[tuple[str, int, str, str]]:
+        placeholders = ", ".join("?" for _ in entry_ids)
+        docs = connection.execute(
+            "SELECT id, version, title, "
+            f"substr(body, 1, {SEMANTIC_BODY_CHARS}) AS body "
+            f"FROM entries WHERE id IN ({placeholders})",
+            tuple(entry_ids),
+        ).fetchall()
+        return [
+            (str(doc["id"]), int(doc["version"]), str(doc["title"]), str(doc["body"]))
+            for doc in docs
+        ]
+
+    try:
+        from semantic_search import SemanticUnavailable
+
+        ranked = None
+        for _ in range(3):
+            ranked, done, total = index.rank(
+                cleaned,
+                candidates,
+                candidates,
+                fetch_documents,
+                limit=limit,
+            )
+            if ranked is not None or done >= total:
+                break
+    except (SemanticUnavailable, Exception):
+        return []
+
+    if not ranked:
+        return []
+    return [
+        {"entry_id": entry_id, "similarity": score}
+        for entry_id, score in ranked
+        if score >= SEMANTIC_MIN_SIMILARITY
+    ]
+
+
+def _merge_candidates(
+    lexical_rows: list[Any], semantic_rows: list[dict[str, Any]], limit: int = MAX_SOURCES
+) -> list[Any]:
+    merged: list[Any] = []
+    seen: set[str] = set()
+    for row in (*lexical_rows, *semantic_rows):
+        eid = str(row["entry_id"])
+        if eid in seen:
+            continue
+        seen.add(eid)
+        merged.append(row)
+        if len(merged) >= limit:
+            break
+    return merged
+
+
 def find_question_sources(
     workspace: Workspace,
     question: str,
@@ -567,6 +692,18 @@ def find_question_sources(
                     start_date=start_date,
                     end_date=end_date,
                 )
+            semantic_query = topic_text if has_time_intent and topic_text else ""
+            if semantic_query and len(rows) < MAX_SOURCES:
+                semantic_rows = _select_semantic_candidates(
+                    workspace,
+                    connection,
+                    semantic_query,
+                    include_private=include_private,
+                    kind=kind,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+                rows = _merge_candidates(rows, semantic_rows)
             if not rows:
                 rows = _select_recent_candidates(
                     connection,
@@ -592,6 +729,15 @@ def find_question_sources(
                 include_private=include_private,
                 kind=kind,
             )
+            if (question or "").strip() and len(rows) < MAX_SOURCES:
+                semantic_rows = _select_semantic_candidates(
+                    workspace,
+                    connection,
+                    question or "",
+                    include_private=include_private,
+                    kind=kind,
+                )
+                rows = _merge_candidates(rows, semantic_rows)
             if not rows:
                 rows = _select_recent_candidates(
                     connection,

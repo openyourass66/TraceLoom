@@ -4060,7 +4060,15 @@ onBeforeUnmount(() => {
           @new-note="requestNewEntry('note')"
           @retry="refreshLists"
         >
-          <ReviewReports v-if="!standaloneReport" ref="reports" :entries="recentEntries" :ready="isReady" @open-entry="selectEntry" />
+          <ReviewReports
+            v-if="!standaloneReport"
+            ref="reports"
+            :entries="recentEntries"
+            :ready="isReady"
+            @open-entry="selectEntry"
+            @open-revisit="openRevisit('review')"
+            @open-reports="openReportsFromRevisit"
+          />
         </WorkspaceHome>
         <RevisitWorkspace
           v-else-if="view === 'active' && activePage === 'journal' && journalSubView === 'revisit'"

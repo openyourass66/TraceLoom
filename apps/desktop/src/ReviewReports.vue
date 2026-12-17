@@ -17,7 +17,12 @@ const props = withDefaults(
   defineProps<{ entries: EntrySummary[]; ready: boolean; dialogOnly?: boolean }>(),
   { dialogOnly: false },
 )
-const emit = defineEmits<{ 'open-entry': [entry: EntrySummary]; close: [] }>()
+const emit = defineEmits<{
+  'open-entry': [entry: EntrySummary]
+  'open-revisit': []
+  'open-reports': []
+  close: []
+}>()
 
 const USD_MICRO_UNIT = 1_000_000
 
@@ -109,8 +114,19 @@ async function load(): Promise<void> {
   }
 }
 
+const latest = computed(() => analyses.value[0] ?? null)
+
+function summaryLead(body: string): string {
+  const firstParagraph = body.split(/\n\s*\n/)[0]?.trim() || body.trim()
+  return firstParagraph.length > 140 ? `${firstParagraph.slice(0, 140)}…` : firstParagraph
+}
+
 function openReview(): void {
-  if (props.dialogOnly && dialog.value && !dialog.value.open) {
+  if (!props.dialogOnly) {
+    emit('open-reports')
+    return
+  }
+  if (dialog.value && !dialog.value.open) {
     dialog.value.showModal()
   }
   void load()
@@ -198,21 +214,47 @@ defineExpose({ openReview })
 </script>
 
 <template>
-  <Teleport to="body" :disabled="!dialogOnly">
-    <component
-      :is="dialogOnly ? 'dialog' : 'div'"
+  <section v-if="!dialogOnly" class="analysis-summary-card" aria-label="每周回顾摘要">
+    <p v-if="loading" class="analysis-summary-card__status" role="status">正在读取最近回顾…</p>
+    <p v-else-if="error" class="analysis-summary-card__error" role="alert">{{ error }}</p>
+    <template v-else-if="latest">
+      <div class="analysis-summary-card__meta">
+        <span>{{ latest.start }} 至 {{ latest.end }}</span>
+        <span>{{ latest.automatic ? '自动周回顾' : '手动回顾' }} · {{ latest.sources.length }} 篇</span>
+      </div>
+      <p class="analysis-summary-card__body">{{ summaryLead(latest.body) }}</p>
+      <div v-if="latest.themes.length" class="analysis-summary-card__themes">
+        <span v-for="theme in latest.themes.slice(0, 4)" :key="theme"># {{ theme }}</span>
+      </div>
+      <div class="analysis-summary-card__actions">
+        <button type="button" class="button" @click="emit('open-revisit')">去回望查看</button>
+        <button type="button" class="button" @click="emit('open-reports')">管理与生成</button>
+      </div>
+    </template>
+    <template v-else>
+      <p class="analysis-summary-card__empty">
+        每隔一周自动汇总普通日记并保存在回望中，私密日记不会发送。
+      </p>
+      <div class="analysis-summary-card__actions">
+        <button type="button" class="button button--primary" @click="emit('open-reports')">生成第一份周回顾</button>
+      </div>
+    </template>
+  </section>
+
+  <Teleport v-else to="body">
+    <dialog
       ref="dialog"
-      :class="dialogOnly ? 'analysis-dialog' : 'analysis-embed'"
-      :aria-labelledby="dialogOnly ? 'analysis-dialog-title' : undefined"
+      class="analysis-dialog"
+      aria-labelledby="analysis-dialog-title"
       @cancel.prevent="close"
       @close="emit('close')"
-      @click.self="dialogOnly && close()"
+      @click.self="close"
     >
-      <section class="analysis-page" :class="{ 'analysis-page--dialog': dialogOnly }" :aria-label="dialogOnly ? undefined : '每周回顾'">
+      <section class="analysis-page analysis-page--dialog">
         <header class="analysis-page__head">
           <div>
             <p class="eyebrow">日记回顾</p>
-            <h2 :id="dialogOnly ? 'analysis-dialog-title' : undefined">每周回顾</h2>
+            <h2 id="analysis-dialog-title">每周回顾</h2>
             <p class="muted">
               每隔一周自动汇总普通日记，也可手动选择时段生成回顾。私密日记不会发出。
             </p>
@@ -222,7 +264,7 @@ defineExpose({ openReview })
               <input type="checkbox" :checked="autoOn" :disabled="savingAuto" @change="toggleAuto" />
               <span>每周自动回顾一次</span>
             </label>
-            <button v-if="dialogOnly" type="button" class="button" @click="close">关闭</button>
+            <button type="button" class="button" @click="close">关闭</button>
           </div>
         </header>
 
@@ -305,13 +347,57 @@ defineExpose({ openReview })
       </article>
     </div>
       </section>
-    </component>
+    </dialog>
   </Teleport>
 </template>
 
 <style scoped>
-.analysis-embed {
-  min-width: 0;
+.analysis-summary-card {
+  display: grid;
+  gap: 10px;
+}
+.analysis-summary-card__meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--warm, var(--muted));
+  font-size: 11px;
+}
+.analysis-summary-card__body,
+.analysis-summary-card__empty {
+  margin: 0;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.7;
+}
+.analysis-summary-card__empty,
+.analysis-summary-card__status {
+  color: var(--muted);
+  font-size: 12px;
+}
+.analysis-summary-card__error {
+  margin: 0;
+  color: var(--error);
+  font-size: 12px;
+}
+.analysis-summary-card__themes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.analysis-summary-card__themes span {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--paper) 75%, transparent);
+  color: var(--muted);
+  font-size: 11px;
+}
+.analysis-summary-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
 }
 .analysis-page {
   display: grid;
