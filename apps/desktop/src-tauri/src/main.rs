@@ -3,6 +3,7 @@
 mod draft_crypto;
 mod library;
 mod sidecar;
+mod update;
 
 use library::{resolve_library_root, Library};
 use serde::Serialize;
@@ -786,6 +787,16 @@ fn material_protocol_response(
     }
 }
 
+#[tauri::command(rename_all = "snake_case")]
+async fn app_check_update() -> Result<update::UpdateCheckResult, String> {
+    run_blocking(update::check_latest_release).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn app_open_update_url(url: String) -> Result<(), String> {
+    run_blocking(move || update::open_release_url(&url)).await
+}
+
 fn main() {
     #[cfg(debug_assertions)]
     if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
@@ -936,7 +947,9 @@ fn main() {
             workspace_backup_schedule,
             workspace_period_analysis,
             workspace_questions,
-            workspace_rebuild_search
+            workspace_rebuild_search,
+            app_check_update,
+            app_open_update_url
         ])
         .build(tauri::generate_context!())
         .expect("unable to build the Zhiji desktop application");

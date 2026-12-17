@@ -37,6 +37,14 @@ import TimelineWorkspace from './TimelineWorkspace.vue'
 import WorkspaceHome from './WorkspaceHome.vue'
 import { useEntrySearch } from './useEntrySearch'
 import {
+  checkAppUpdate,
+  dismissUpdateVersion,
+  getDismissedUpdateVersion,
+  openUpdateUrl,
+  shouldAutoCheckNow,
+  type UpdateCheckResult,
+} from './update'
+import {
   backupWorkspace,
   bulkEntries,
   changeOrganization,
@@ -3621,12 +3629,47 @@ watch(editorDocumentKey, () => {
   })
 })
 
+const availableUpdate = ref<UpdateCheckResult | null>(null)
+const updateDialogOpen = ref(false)
+let updateCheckTimer: ReturnType<typeof setTimeout> | undefined
+
+async function runStartupUpdateCheck(): Promise<void> {
+  if (!shouldAutoCheckNow()) return
+  try {
+    const result = await checkAppUpdate()
+    if (result.has_update && result.latest_version !== getDismissedUpdateVersion()) {
+      availableUpdate.value = result
+    }
+  } catch {
+    // 自动检测更新静默失败，不打扰离线或受限网络用户。
+  }
+}
+
+function dismissAvailableUpdate(): void {
+  if (availableUpdate.value) {
+    dismissUpdateVersion(availableUpdate.value.latest_version)
+  }
+  updateDialogOpen.value = false
+  availableUpdate.value = null
+}
+
+async function openAvailableUpdate(url: string): Promise<void> {
+  try {
+    await openUpdateUrl(url)
+  } catch {
+    setFeedback('无法打开浏览器下载链接，请稍后在设置中重试。', 'error')
+  }
+}
+
 onMounted(() => {
   window.addEventListener('keydown', handleWindowKeydown)
   window.addEventListener('contextmenu', handleWindowContextMenu, true)
   document.addEventListener('visibilitychange', flushDraftWhenHidden)
   compactQuery.addEventListener('change', updateCompactMode)
   void pollStatus()
+  updateCheckTimer = setTimeout(() => {
+    void runStartupUpdateCheck()
+  }, 3000)
 })
 
 onBeforeUnmount(() => {
@@ -3637,6 +3680,10 @@ onBeforeUnmount(() => {
   window.removeEventListener('contextmenu', handleWindowContextMenu, true)
   document.removeEventListener('visibilitychange', flushDraftWhenHidden)
   compactQuery.removeEventListener('change', updateCompactMode)
+  if (updateCheckTimer !== undefined) {
+    clearTimeout(updateCheckTimer)
+    updateCheckTimer = undefined
+  }
   if (timer !== undefined) {
     clearTimeout(timer)
     timer = undefined
@@ -4567,6 +4614,15 @@ onBeforeUnmount(() => {
       >
         资料库路径不可用，重试
       </button>
+      <button
+        v-if="availableUpdate"
+        type="button"
+        class="update-pill"
+        :title="`发现新版本 v${availableUpdate.latest_version}，点击查看更新说明`"
+        @click="updateDialogOpen = true"
+      >
+        发现新版本 v{{ availableUpdate.latest_version }}
+      </button>
       <span
         :key="feedback?.text ?? 'idle'"
         class="status-feedback"
@@ -4732,6 +4788,49 @@ onBeforeUnmount(() => {
     </div>
 
     <div
+      v-if="updateDialogOpen && availableUpdate"
+      class="dialog-backdrop"
+      @click.self="updateDialogOpen = false"
+    >
+      <div
+        class="dialog update-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="update-dialog-title"
+      >
+        <div class="dialog__header">
+          <h2 id="update-dialog-title">发现新版本 v{{ availableUpdate.latest_version }}</h2>
+          <button type="button" class="button button--small" @click="updateDialogOpen = false">关闭</button>
+        </div>
+        <div class="dialog__body update-dialog__body">
+          <p class="update-dialog__meta">
+            当前版本：v{{ availableUpdate.current_version }} · 最新版本：{{ availableUpdate.title }}
+          </p>
+          <pre v-if="availableUpdate.notes" class="update-dialog__notes">{{ availableUpdate.notes }}</pre>
+          <p v-else class="update-dialog__meta">此版本未附带更新说明，可前往发布页查看详情。</p>
+          <div class="update-dialog__actions">
+            <button
+              type="button"
+              class="button button--primary"
+              @click="openAvailableUpdate(availableUpdate.download_url || availableUpdate.release_url)"
+            >
+              前往下载
+            </button>
+            <button
+              v-if="availableUpdate.download_url"
+              type="button"
+              class="button"
+              @click="openAvailableUpdate(availableUpdate.release_url)"
+            >
+              查看发布页
+            </button>
+            <button type="button" class="button" @click="dismissAvailableUpdate">忽略此版本</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div
       v-if="libraryActionBusy"
       ref="switchingOverlay"
       class="switching-overlay"
@@ -4750,6 +4849,51 @@ onBeforeUnmount(() => {
   color: var(--muted);
   font-size: 12px;
   line-height: 1.5;
+}
+
+.update-pill {
+  padding: 2px 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  border-radius: 999px;
+  background: var(--active);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.update-dialog {
+  width: min(520px, calc(100vw - 2rem));
+}
+
+.update-dialog__body {
+  display: grid;
+  gap: 12px;
+}
+
+.update-dialog__meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.update-dialog__notes {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  font: 12px/1.65 var(--sans, inherit);
+  white-space: pre-wrap;
+  max-height: 240px;
+  overflow: auto;
+}
+
+.update-dialog__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .document-floor {
