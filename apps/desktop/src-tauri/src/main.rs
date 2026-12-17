@@ -787,6 +787,17 @@ fn material_protocol_response(
 }
 
 fn main() {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let webview_dir = dir.join("dev-webview");
+                let _ = std::fs::create_dir_all(&webview_dir);
+                std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", webview_dir);
+            }
+        }
+    }
+
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .register_asynchronous_uri_scheme_protocol("material", |context, request, responder| {
