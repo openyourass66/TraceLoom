@@ -24,9 +24,10 @@ const emit = defineEmits<{
   close: []
 }>()
 
-const USD_MICRO_UNIT = 1_000_000
-
 const dialog = ref<HTMLDialogElement | null>(null)
+const confirmDeleteDialog = ref<HTMLDialogElement | null>(null)
+const deleteTarget = ref<PeriodAnalysis | null>(null)
+const deleting = ref(false)
 const analyses = ref<PeriodAnalysis[]>([])
 const settings = ref<AnalysisSettings | null>(null)
 const loading = ref(false)
@@ -68,16 +69,6 @@ const range = computed<{ start: string; end: string }>(() => {
 })
 
 const autoOn = computed(() => settings.value?.auto ?? true)
-
-function formatUsd(value: number): string {
-  return new Intl.NumberFormat('zh-CN', {
-    style: 'currency',
-    currency: 'CNY',
-    currencyDisplay: 'narrowSymbol',
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  }).format(value / USD_MICRO_UNIT)
-}
 
 function formatDay(value: string): string {
   return /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : value.slice(0, 10)
@@ -157,6 +148,7 @@ function openReview(): void {
 
 function close(): void {
   previewOpen.value = false
+  cancelDelete()
   if (dialog.value?.open) {
     dialog.value.close()
   } else {
@@ -204,15 +196,44 @@ async function confirmAnalyze(): Promise<void> {
   }
 }
 
-async function removeAnalysis(item: PeriodAnalysis): Promise<void> {
-  if (!window.confirm(`删除「${item.title}」这条回顾？`)) return
+function requestRemoveAnalysis(item: PeriodAnalysis): void {
+  if (deleting.value) return
+  deleteTarget.value = item
+  if (confirmDeleteDialog.value && !confirmDeleteDialog.value.open) {
+    confirmDeleteDialog.value.showModal()
+  }
+}
+
+function cancelDelete(): void {
+  if (deleting.value) return
+  if (confirmDeleteDialog.value?.open) {
+    confirmDeleteDialog.value.close()
+  }
+  deleteTarget.value = null
+}
+
+async function confirmRemoveAnalysis(): Promise<void> {
+  const item = deleteTarget.value
+  if (!item || deleting.value) return
+  deleting.value = true
+  error.value = ''
   try {
     await deletePeriodAnalysis(item.id)
+    if (confirmDeleteDialog.value?.open) {
+      confirmDeleteDialog.value.close()
+    }
+    deleteTarget.value = null
     if (selected.value?.id === item.id) selected.value = null
     message.value = '已删除。'
     await load()
   } catch (cause) {
+    if (confirmDeleteDialog.value?.open) {
+      confirmDeleteDialog.value.close()
+    }
+    deleteTarget.value = null
     error.value = reason(cause)
+  } finally {
+    deleting.value = false
   }
 }
 
@@ -328,8 +349,7 @@ defineExpose({ openReview, refresh: load })
 
           <div v-if="previewOpen && preview" class="analysis-preview-bar">
             <p class="analysis-preview-bar__text">
-              将发送 <strong>{{ preview.entry_count }}</strong> 篇日记（约 {{ preview.characters }} 字），
-              预计费用 <strong>{{ formatUsd(preview.estimated_microusd) }}</strong>。
+              将发送 <strong>{{ preview.entry_count }}</strong> 篇日记（约 {{ preview.characters }} 字）。
               <template v-if="preview.private_count">另有 {{ preview.private_count }} 篇私密日记不会发送。</template>
               <template v-if="preview.entry_count === 0">这段时间没有可分析的普通日记。</template>
               <template v-else-if="!preview.configured">尚未配置模型，请先在「设置 → 模型与预算」完成配置。</template>
@@ -380,7 +400,7 @@ defineExpose({ openReview, refresh: load })
                   <template v-if="selected.sources.length"> · 引用 {{ selected.sources.length }} 篇</template>
                 </p>
               </div>
-              <button type="button" class="ghost-button ghost-button--danger" @click="removeAnalysis(selected)">删除</button>
+              <button type="button" class="ghost-button ghost-button--danger" :disabled="deleting" @click="requestRemoveAnalysis(selected)">删除</button>
             </header>
 
             <div class="analysis-body">{{ analysisSummary(selected) }}</div>
@@ -420,6 +440,27 @@ defineExpose({ openReview, refresh: load })
           </article>
         </div>
       </section>
+
+      <dialog
+        ref="confirmDeleteDialog"
+        class="analysis-confirm-dialog"
+        aria-labelledby="analysis-delete-title"
+        @cancel.prevent="cancelDelete"
+        @click.self="cancelDelete"
+      >
+        <div class="analysis-confirm">
+          <h3 id="analysis-delete-title">删除这条回顾？</h3>
+          <p v-if="deleteTarget" class="analysis-confirm__body">
+            将永久删除「{{ deleteTarget.title }}」，此操作不可撤销。
+          </p>
+          <div class="analysis-confirm__actions">
+            <button type="button" class="ghost-button" :disabled="deleting" @click="cancelDelete">取消</button>
+            <button type="button" class="analysis-confirm__danger" :disabled="deleting" @click="confirmRemoveAnalysis">
+              {{ deleting ? '正在删除…' : '确认删除' }}
+            </button>
+          </div>
+        </div>
+      </dialog>
     </dialog>
   </Teleport>
 </template>
@@ -853,6 +894,55 @@ defineExpose({ openReview, refresh: load })
 .analysis-dialog::backdrop {
   background: rgb(20 18 15 / 0.42);
   backdrop-filter: blur(2px);
+}
+.analysis-confirm-dialog {
+  border: 1px solid var(--line, var(--border));
+  padding: 0;
+  border-radius: 14px;
+  width: min(380px, 90vw);
+  background: var(--paper, var(--surface));
+  color: var(--text);
+  box-shadow: 0 20px 52px rgb(0 0 0 / 0.28);
+}
+.analysis-confirm-dialog::backdrop {
+  background: rgb(20 18 15 / 0.36);
+}
+.analysis-confirm {
+  display: grid;
+  gap: 12px;
+  padding: 20px 22px 18px;
+}
+.analysis-confirm h3 {
+  margin: 0;
+  font-family: var(--serif);
+  font-size: 17px;
+  font-weight: 650;
+}
+.analysis-confirm__body {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.analysis-confirm__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+.analysis-confirm__danger {
+  padding: 6px 14px;
+  border: 1px solid color-mix(in srgb, var(--error, #b42318) 45%, transparent);
+  border-radius: 8px;
+  background: var(--error, #b42318);
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 140ms ease;
+}
+.analysis-confirm__danger:hover:not(:disabled) {
+  opacity: 0.9;
 }
 @media (max-width: 760px) {
   .analysis-columns {
