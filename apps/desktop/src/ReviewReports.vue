@@ -133,6 +133,17 @@ function summaryLead(body: string): string {
   return firstParagraph.length > 140 ? `${firstParagraph.slice(0, 140)}…` : firstParagraph
 }
 
+function analysisSummary(item: PeriodAnalysis): string {
+  let text = item.body.trim()
+  if (item.themes.length || item.questions.length) {
+    text = text
+      .replace(/\n{2,}\*\*反复出现的主题\*\*[\s\S]*$/m, '')
+      .replace(/\n{2,}\*\*值得继续想的问题\*\*[\s\S]*$/m, '')
+      .trim()
+  }
+  return text || item.body.trim()
+}
+
 function openReview(): void {
   if (!props.dialogOnly) {
     emit('open-reports')
@@ -279,7 +290,7 @@ defineExpose({ openReview, refresh: load })
     >
       <section class="analysis-page analysis-page--dialog">
         <header class="analysis-page__head">
-          <div>
+          <div class="analysis-page__title">
             <p class="eyebrow">日记回顾</p>
             <h2 id="analysis-dialog-title">每周回顾</h2>
             <p class="muted">
@@ -289,98 +300,125 @@ defineExpose({ openReview, refresh: load })
           <div class="analysis-head-actions">
             <label class="analysis-auto">
               <input type="checkbox" :checked="autoOn" :disabled="savingAuto" @change="toggleAuto" />
-              <span>每周自动回顾一次</span>
+              <span>每周自动回顾</span>
             </label>
-            <button type="button" class="button" @click="close">关闭</button>
+            <button type="button" class="ghost-button" @click="close">关闭</button>
           </div>
         </header>
 
-    <p v-if="message" class="form-message" role="status">{{ message }}</p>
-    <p v-if="error" class="form-error" role="alert">{{ error }}</p>
+        <div class="analysis-toolbar">
+          <section class="analysis-controls" aria-label="回顾时段">
+            <div class="analysis-range" role="group" aria-label="快捷时段">
+              <button type="button" class="chip" :class="{ active: preset === 'week' }" @click="preset = 'week'">最近一周</button>
+              <button type="button" class="chip" :class="{ active: preset === 'month' }" @click="preset = 'month'">本月</button>
+              <button type="button" class="chip" :class="{ active: preset === 'custom' }" @click="preset = 'custom'">自定义</button>
+            </div>
+            <div v-if="preset === 'custom'" class="analysis-dates">
+              <input v-model="customStart" type="date" aria-label="开始日期" />
+              <span class="analysis-dates__sep">至</span>
+              <input v-model="customEnd" type="date" aria-label="结束日期" />
+            </div>
+            <button type="button" class="button" :disabled="!ready || previewing || analyzing" @click="startPreview">
+              {{ previewing ? '正在预览…' : '分析这段时间' }}
+            </button>
+          </section>
 
-    <section class="analysis-controls">
-      <div class="analysis-range">
-        <button type="button" class="chip" :class="{ active: preset === 'week' }" @click="preset = 'week'">最近一周</button>
-        <button type="button" class="chip" :class="{ active: preset === 'month' }" @click="preset = 'month'">本月</button>
-        <button type="button" class="chip" :class="{ active: preset === 'custom' }" @click="preset = 'custom'">自定义</button>
-      </div>
-      <div v-if="preset === 'custom'" class="analysis-dates">
-        <input v-model="customStart" type="date" aria-label="开始日期" />
-        <span>至</span>
-        <input v-model="customEnd" type="date" aria-label="结束日期" />
-      </div>
-      <button type="button" class="button" :disabled="!ready || previewing || analyzing" @click="startPreview">
-        {{ previewing ? '正在预览…' : '分析这段时间' }}
-      </button>
-    </section>
+          <p v-if="message" class="form-message" role="status">{{ message }}</p>
+          <p v-if="error" class="form-error" role="alert">{{ error }}</p>
 
-    <p v-if="previewOpen && preview" class="analysis-preview">
-      将发送 {{ preview.entry_count }} 篇日记（约 {{ preview.characters }} 字），
-      预计费用 {{ formatUsd(preview.estimated_microusd) }}。
-      <template v-if="preview.private_count">另有 {{ preview.private_count }} 篇私密日记不会发送。</template>
-      <template v-if="preview.entry_count === 0">这段时间没有可分析的普通日记。</template>
-      <template v-else-if="!preview.configured">尚未配置模型，请先在「设置 → 模型与预算」完成配置。</template>
-    </p>
-    <div v-if="previewOpen && preview" class="analysis-actions">
-      <button
-        type="button"
-        class="button button--primary"
-        :disabled="!preview.configured || preview.entry_count === 0 || analyzing"
-        @click="confirmAnalyze"
-      >
-        {{ analyzing ? '正在分析…' : '确认发送并分析' }}
-      </button>
-      <button type="button" class="ghost-button" :disabled="analyzing" @click="previewOpen = false">取消</button>
-    </div>
-
-    <div class="analysis-columns">
-      <aside class="analysis-list" aria-label="历史回顾">
-        <p v-if="loading" class="muted">正在读取…</p>
-        <p v-else-if="analyses.length === 0" class="muted">还没有分析记录。选一段时间开始第一次分析。</p>
-        <button
-          v-for="item in analyses"
-          :key="item.id"
-          type="button"
-          class="analysis-item"
-          :class="{ active: selected?.id === item.id }"
-          @click="selected = item"
-        >
-          <span class="analysis-item__title">{{ item.title }}</span>
-          <span class="analysis-item__meta">
-            {{ formatCreated(item.created_at) }}<template v-if="item.automatic"> · 自动</template>
-          </span>
-        </button>
-      </aside>
-
-      <article v-if="selected" class="analysis-detail" aria-live="polite">
-        <header class="analysis-detail__head">
-          <div>
-            <h3>{{ selected.title }}</h3>
-            <p class="muted">生成于 {{ formatCreated(selected.created_at) }} · {{ selected.model }}</p>
+          <div v-if="previewOpen && preview" class="analysis-preview-bar">
+            <p class="analysis-preview-bar__text">
+              将发送 <strong>{{ preview.entry_count }}</strong> 篇日记（约 {{ preview.characters }} 字），
+              预计费用 <strong>{{ formatUsd(preview.estimated_microusd) }}</strong>。
+              <template v-if="preview.private_count">另有 {{ preview.private_count }} 篇私密日记不会发送。</template>
+              <template v-if="preview.entry_count === 0">这段时间没有可分析的普通日记。</template>
+              <template v-else-if="!preview.configured">尚未配置模型，请先在「设置 → 模型与预算」完成配置。</template>
+            </p>
+            <div class="analysis-actions">
+              <button type="button" class="ghost-button" :disabled="analyzing" @click="previewOpen = false">取消</button>
+              <button
+                type="button"
+                class="button button--primary"
+                :disabled="!preview.configured || preview.entry_count === 0 || analyzing"
+                @click="confirmAnalyze"
+              >
+                {{ analyzing ? '正在分析…' : '确认发送并分析' }}
+              </button>
+            </div>
           </div>
-          <button type="button" class="ghost-button" @click="removeAnalysis(selected)">删除</button>
-        </header>
+        </div>
 
-        <div class="analysis-body">{{ selected.body }}</div>
+        <div class="analysis-columns">
+          <aside class="analysis-list" aria-label="历史回顾">
+            <p class="analysis-list__heading">历史回顾<span v-if="analyses.length"> · {{ analyses.length }}</span></p>
+            <p v-if="loading" class="muted analysis-list__empty">正在读取…</p>
+            <p v-else-if="analyses.length === 0" class="muted analysis-list__empty">还没有分析记录。选一段时间开始第一次分析。</p>
+            <div v-else class="analysis-list__items">
+              <button
+                v-for="item in analyses"
+                :key="item.id"
+                type="button"
+                class="analysis-item"
+                :class="{ active: selected?.id === item.id }"
+                @click="selected = item"
+              >
+                <span class="analysis-item__title">{{ item.title }}</span>
+                <span class="analysis-item__meta">
+                  <span>{{ formatCreated(item.created_at) }}</span>
+                  <span v-if="item.automatic" class="analysis-item__badge">自动</span>
+                </span>
+              </button>
+            </div>
+          </aside>
 
-        <section v-if="selected.sources.length" class="analysis-sources">
-          <h4>引用的日记</h4>
-          <button
-            v-for="source in selected.sources"
-            :key="source.entry_id"
-            type="button"
-            class="analysis-source"
-            @click="openSource(source)"
-          >
-            <span>{{ formatDay(source.date) }}</span>
-            <span>{{ source.title || '无题' }}</span>
-          </button>
-        </section>
-      </article>
-      <article v-else class="analysis-detail analysis-detail--empty">
-        <p class="muted">选择左侧一条回顾查看内容。</p>
-      </article>
-    </div>
+          <article v-if="selected" class="analysis-detail" aria-live="polite">
+            <header class="analysis-detail__head">
+              <div>
+                <h3>{{ selected.title }}</h3>
+                <p class="analysis-detail__meta">
+                  生成于 {{ formatCreated(selected.created_at) }} · {{ selected.model }}
+                  <template v-if="selected.sources.length"> · 引用 {{ selected.sources.length }} 篇</template>
+                </p>
+              </div>
+              <button type="button" class="ghost-button ghost-button--danger" @click="removeAnalysis(selected)">删除</button>
+            </header>
+
+            <div class="analysis-body">{{ analysisSummary(selected) }}</div>
+
+            <section v-if="selected.themes.length" class="analysis-section">
+              <h4>反复出现的主题</h4>
+              <div class="analysis-themes">
+                <span v-for="theme in selected.themes" :key="theme" class="analysis-theme-pill">{{ theme }}</span>
+              </div>
+            </section>
+
+            <section v-if="selected.questions.length" class="analysis-section">
+              <h4>值得继续想的问题</h4>
+              <ul class="analysis-questions">
+                <li v-for="question in selected.questions" :key="question">{{ question }}</li>
+              </ul>
+            </section>
+
+            <section v-if="selected.sources.length" class="analysis-section">
+              <h4>引用的日记</h4>
+              <div class="analysis-sources">
+                <button
+                  v-for="source in selected.sources"
+                  :key="source.entry_id"
+                  type="button"
+                  class="analysis-source"
+                  @click="openSource(source)"
+                >
+                  <span class="analysis-source__date">{{ formatDay(source.date) }}</span>
+                  <span class="analysis-source__title">{{ source.title || '无题' }}</span>
+                </button>
+              </div>
+            </section>
+          </article>
+          <article v-else class="analysis-detail analysis-detail--empty">
+            <p class="muted">选择左侧一条回顾查看内容。</p>
+          </article>
+        </div>
       </section>
     </dialog>
   </Teleport>
@@ -435,88 +473,151 @@ defineExpose({ openReview, refresh: load })
   margin-top: 2px;
 }
 .analysis-page {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 16px;
-  padding: 20px;
-  min-height: 100%;
-  overflow: auto;
+  min-height: 0;
   background: var(--paper, var(--surface));
 }
 .analysis-page--dialog {
-  padding: 24px 28px;
-  max-height: 88vh;
+  padding: 24px 28px 22px;
+  height: min(84vh, 760px);
+  overflow: hidden;
 }
 .analysis-head-actions {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
+  flex: none;
 }
 .analysis-page__head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 24px;
+  gap: 20px;
+  flex: none;
+}
+.analysis-page__title .eyebrow {
+  margin: 0;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--warm, var(--muted));
 }
 .analysis-page__head h2 {
-  margin: 4px 0 6px;
+  margin: 3px 0 4px;
+  font-family: var(--serif);
   font-size: 22px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+}
+.analysis-page__title .muted {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.5;
 }
 .analysis-auto {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
+  padding: 5px 11px;
+  border: 1px solid var(--line, var(--border));
+  border-radius: 999px;
+  background: var(--panel, var(--surface));
   white-space: nowrap;
-  font-size: 13px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.analysis-auto input {
+  accent-color: var(--accent);
+}
+.analysis-toolbar {
+  display: grid;
+  gap: 10px;
+  flex: none;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line, var(--border));
 }
 .analysis-controls {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
 }
 .analysis-range {
-  display: flex;
-  gap: 6px;
+  display: inline-flex;
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--line, var(--border));
+  border-radius: 999px;
+  background: var(--panel, var(--surface));
 }
 .analysis-dates {
   display: flex;
   align-items: center;
   gap: 6px;
 }
+.analysis-dates__sep {
+  color: var(--muted);
+  font-size: 12px;
+}
 .analysis-dates input {
-  padding: 6px 8px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  padding: 5px 9px;
+  border: 1px solid var(--line, var(--border));
+  border-radius: 8px;
+  background: var(--paper, var(--surface));
+  font-size: 12.5px;
 }
 .chip {
-  padding: 6px 12px;
-  border: 1px solid var(--border);
+  padding: 5px 13px;
+  border: 1px solid transparent;
   border-radius: 999px;
   background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
   cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.chip:hover:not(.active) {
+  color: var(--text);
 }
 .chip.active {
-  border-color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--line, var(--border)));
+  background: var(--active);
   color: var(--accent);
+  font-weight: 600;
 }
-.analysis-preview {
-  padding: 10px 14px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--panel);
+.analysis-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 11px 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--line, var(--border)));
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--accent) 5%, var(--panel, var(--surface)));
+}
+.analysis-preview-bar__text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text);
 }
 .analysis-actions {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex: none;
 }
 .form-message,
 .form-error {
   margin: 0;
-  padding: 10px 14px;
-  border-radius: 8px;
-  font-size: 13px;
+  padding: 9px 13px;
+  border-radius: 9px;
+  font-size: 12.5px;
   line-height: 1.5;
 }
 .form-message {
@@ -530,67 +631,176 @@ defineExpose({ openReview, refresh: load })
   color: var(--error, #b42318);
 }
 .ghost-button {
-  padding: 7px 14px;
-  border: 1px solid var(--border);
+  padding: 6px 12px;
+  border: 1px solid var(--line, var(--border));
   border-radius: 8px;
   background: transparent;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 12.5px;
   cursor: pointer;
+  transition: color 140ms ease, border-color 140ms ease, background-color 140ms ease;
 }
 .ghost-button:hover:not(:disabled) {
   color: var(--text);
-  border-color: color-mix(in srgb, var(--text) 25%, var(--border));
+  background: var(--active);
+  border-color: color-mix(in srgb, var(--text) 20%, var(--line, var(--border)));
+}
+.ghost-button--danger:hover:not(:disabled) {
+  color: var(--error, #b42318);
+  border-color: color-mix(in srgb, var(--error, #b42318) 36%, var(--line, var(--border)));
+  background: color-mix(in srgb, var(--error, #b42318) 7%, transparent);
 }
 .analysis-columns {
   display: grid;
-  grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
-  gap: 16px;
-  align-items: start;
+  grid-template-columns: minmax(205px, 240px) minmax(0, 1fr);
+  gap: 18px;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
 }
 .analysis-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  overflow: hidden;
+}
+.analysis-list__heading {
+  margin: 0;
+  padding: 0 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+  flex: none;
+}
+.analysis-list__empty {
+  margin: 4px;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.analysis-list__items {
   display: grid;
   gap: 6px;
   align-content: start;
+  overflow: auto;
+  padding-right: 2px;
 }
 .analysis-item {
   display: grid;
   gap: 4px;
   padding: 10px 12px;
   border: 1px solid transparent;
-  border-radius: 8px;
-  background: var(--panel);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--panel, var(--surface)) 75%, transparent);
   text-align: left;
   cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+.analysis-item:hover:not(.active) {
+  background: var(--panel, var(--surface));
+  border-color: var(--line, var(--border));
 }
 .analysis-item.active {
-  border-color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line, var(--border)));
+  background: var(--active);
 }
 .analysis-item__title {
+  font-size: 13px;
   font-weight: 600;
+  color: var(--text);
 }
 .analysis-item__meta {
-  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
   color: var(--muted);
 }
+.analysis-item__badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 600;
+}
 .analysis-detail {
-  display: grid;
-  gap: 16px;
-  padding: 18px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 22px 24px;
+  border: 1px solid var(--line, var(--border));
+  border-radius: 12px;
+  background: var(--panel, var(--surface));
   min-width: 0;
+  min-height: 0;
+  overflow: auto;
 }
 .analysis-detail__head {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
   gap: 16px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line, var(--border)) 75%, transparent);
+}
+.analysis-detail__head h3 {
+  margin: 0 0 5px;
+  font-family: var(--serif);
+  font-size: 19px;
+  font-weight: 650;
+}
+.analysis-detail__meta {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
 }
 .analysis-body {
+  font-size: 14.5px;
+  line-height: 1.85;
+  color: var(--text);
   white-space: pre-wrap;
-  line-height: 1.75;
+}
+.analysis-section {
+  display: grid;
+  gap: 10px;
+  padding-top: 14px;
+  border-top: 1px solid color-mix(in srgb, var(--line, var(--border)) 65%, transparent);
+}
+.analysis-section h4 {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--warm, var(--muted));
+  letter-spacing: 0.03em;
+}
+.analysis-themes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.analysis-theme-pill {
+  padding: 4px 11px;
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line, var(--border)));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 6%, var(--paper, var(--surface)));
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.analysis-questions {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 7px;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--text);
+}
+.analysis-questions li::marker {
+  color: var(--accent);
 }
 .analysis-sources {
   display: grid;
@@ -598,29 +808,59 @@ defineExpose({ openReview, refresh: load })
 }
 .analysis-source {
   display: flex;
+  align-items: baseline;
   gap: 10px;
-  padding: 6px 8px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: transparent;
+  padding: 7px 10px;
+  border: 1px solid color-mix(in srgb, var(--line, var(--border)) 85%, transparent);
+  border-radius: 8px;
+  background: var(--paper, var(--surface));
   text-align: left;
+  font-size: 13px;
   cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.analysis-source:hover {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--line, var(--border)));
+  background: var(--active);
+}
+.analysis-source__date {
+  flex: none;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.analysis-source__title {
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .analysis-detail--empty {
-  place-content: center;
+  align-items: center;
+  justify-content: center;
 }
 .analysis-dialog {
   border: 1px solid var(--line, var(--border));
   padding: 0;
-  border-radius: 12px;
-  width: min(1040px, 94vw);
-  max-height: 88vh;
+  border-radius: 16px;
+  width: min(1020px, 92vw);
+  max-height: 86vh;
   overflow: hidden;
   background: var(--paper, var(--surface));
   color: var(--text);
-  box-shadow: 0 20px 60px rgb(0 0 0 / 0.25);
+  box-shadow: 0 24px 64px rgb(0 0 0 / 0.24);
 }
 .analysis-dialog::backdrop {
-  background: rgb(0 0 0 / 0.45);
+  background: rgb(20 18 15 / 0.42);
+  backdrop-filter: blur(2px);
+}
+@media (max-width: 760px) {
+  .analysis-columns {
+    grid-template-columns: 1fr;
+    overflow: auto;
+  }
+  .analysis-list {
+    max-height: 180px;
+  }
 }
 </style>

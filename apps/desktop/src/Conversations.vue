@@ -1,3 +1,79 @@
+<script lang="ts">
+import type { ChatMode, ChatThread } from './chat'
+
+type PersistedScope = 'current' | 'journal' | 'knowledge' | 'plain'
+
+interface PersistedAssistantSession {
+  libraryKey: string
+  threadId: string
+  scope: PersistedScope
+  mode: ChatMode
+}
+
+const SESSION_STORAGE_KEY = 'zhiji:assistant-session:v1'
+let cachedAssistantSession: (PersistedAssistantSession & { thread: ChatThread | null }) | null = null
+
+function readPersistedSession(libraryKey: string): (PersistedAssistantSession & { thread: ChatThread | null }) | null {
+  if (cachedAssistantSession && cachedAssistantSession.libraryKey === libraryKey) {
+    return cachedAssistantSession
+  }
+  try {
+    const raw = window.localStorage.getItem(SESSION_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<PersistedAssistantSession>
+    if (
+      parsed.libraryKey !== libraryKey ||
+      typeof parsed.threadId !== 'string' ||
+      !parsed.threadId ||
+      (parsed.mode !== 'plain' && parsed.mode !== 'library') ||
+      (parsed.scope !== 'current' &&
+        parsed.scope !== 'journal' &&
+        parsed.scope !== 'knowledge' &&
+        parsed.scope !== 'plain')
+    ) {
+      return null
+    }
+    return {
+      libraryKey: parsed.libraryKey,
+      threadId: parsed.threadId,
+      scope: parsed.scope,
+      mode: parsed.mode,
+      thread: null,
+    }
+  } catch {
+    return null
+  }
+}
+
+function writePersistedSession(
+  session: PersistedAssistantSession,
+  thread: ChatThread | null,
+): void {
+  cachedAssistantSession = { ...session, thread }
+  try {
+    window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session))
+  } catch {
+    // Ignore storage quota or sandbox errors; in-memory cache still works.
+  }
+}
+
+function clearPersistedSession(libraryKey: string): void {
+  if (cachedAssistantSession?.libraryKey === libraryKey) {
+    cachedAssistantSession = null
+  }
+  try {
+    const raw = window.localStorage.getItem(SESSION_STORAGE_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw) as Partial<PersistedAssistantSession>
+    if (parsed.libraryKey === libraryKey) {
+      window.localStorage.removeItem(SESSION_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+}
+</script>
+
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import NavIcon from './NavIcon.vue'
@@ -10,9 +86,7 @@ import {
   chatProgress,
   chatRead,
   chatSaveNote,
-  type ChatMode,
   type ChatPreview,
-  type ChatThread,
   type ChatTurn,
 } from './chat'
 import {
@@ -28,6 +102,7 @@ import {
 type AssistantScope = 'current' | 'journal' | 'knowledge' | 'plain'
 
 const props = defineProps<{
+  libraryKey?: string
   initialScope?: AssistantScope
   initialQuestion?: string
   currentContentTitle?: string
@@ -57,7 +132,9 @@ interface SavedNote {
 const dialog = ref<HTMLDialogElement | null>(null)
 const sourceDialog = ref<HTMLDialogElement | null>(null)
 const questionInput = ref<HTMLTextAreaElement | null>(null)
+const turnsContainer = ref<HTMLElement | null>(null)
 const preferences = readAssistantPreferences()
+const expandedCitations = ref<Record<string, boolean>>({})
 
 const scope = ref<AssistantScope>(
   props.initialScope ?? (props.currentContentTitle ? 'current' : 'knowledge'),
@@ -120,7 +197,6 @@ const currentThread = computed(() =>
   activeThread.value && activeThread.value.mode === mode.value ? activeThread.value : null,
 )
 const turns = computed(() => currentThread.value?.turns ?? [])
-const currentThreadTitle = computed(() => turns.value[0]?.question.trim() || '当前对话')
 const blocked = computed(() => turns.value.some((turn) => turn.blocked))
 const fallbackProfile = computed(() => {
   const settings = modelSettings.value
@@ -278,32 +354,67 @@ function resetConversation(): void {
   threadLoading.value = false
   threadError.value = ''
   question.value = ''
-  keywords.value = ''
+  keywords.value = scope.value === 'current' ? (props.currentContentTitle ?? '') : ''
   sending.value = false
   sendError.value = ''
   questionError.value = ''
   progressText.value = ''
+  expandedCitations.value = {}
   resetTurnActions()
   void nextTick(() => questionInput.value?.focus())
 }
 
-async function loadThread(id: string): Promise<void> {
+function scrollTurnsToBottom(): void {
+  void nextTick(() => {
+    const el = turnsContainer.value
+    if (el) el.scrollTop = el.scrollHeight
+  })
+}
+
+async function loadThread(id: string, options: { silent?: boolean } = {}): Promise<void> {
   const ticket = ++threadRequest
-  threadLoading.value = true
+  if (!options.silent || !activeThread.value) {
+    threadLoading.value = true
+  }
   threadError.value = ''
-  activeThread.value = null
+  if (!options.silent) activeThread.value = null
   try {
     const next = await chatRead(id)
     if (ticket !== threadRequest) return
     if (next.mode !== mode.value) {
+      if (options.silent) {
+        clearPersistedSession(props.libraryKey ?? '')
+        activeThreadId.value = null
+        activeThread.value = null
+        return
+      }
       activeThreadId.value = null
       threadError.value = '服务返回的对话模式与当前模式不一致，请刷新历史后重试。'
       return
     }
     activeThreadId.value = next.id
     activeThread.value = next
+    writePersistedSession(
+      {
+        libraryKey: props.libraryKey ?? '',
+        threadId: next.id,
+        scope: scope.value,
+        mode: next.mode,
+      },
+      next,
+    )
+    scrollTurnsToBottom()
   } catch (error) {
     if (ticket === threadRequest) {
+      if (options.silent) {
+        const code = workspaceErrorText(error)
+        if (code.includes('CHAT_THREAD_NOT_FOUND')) {
+          clearPersistedSession(props.libraryKey ?? '')
+          activeThreadId.value = null
+          activeThread.value = null
+        }
+        return
+      }
       threadError.value = describeChatError(error, 'read')
     }
   } finally {
@@ -326,11 +437,22 @@ function changeScope(next: AssistantScope): void {
     changeMode(nextMode)
     return
   }
-  resetConversation()
+  if (activeThreadId.value && activeThread.value) {
+    writePersistedSession(
+      {
+        libraryKey: props.libraryKey ?? '',
+        threadId: activeThreadId.value,
+        scope: scope.value,
+        mode: mode.value,
+      },
+      activeThread.value,
+    )
+  }
 }
 
 function newConversation(): void {
   if (busy.value) return
+  clearPersistedSession(props.libraryKey ?? '')
   resetConversation()
 }
 
@@ -472,11 +594,21 @@ async function sendQuestion(): Promise<void> {
     activePreviewId = null
     activeThreadId.value = next.id
     activeThread.value = next
+    writePersistedSession(
+      {
+        libraryKey: props.libraryKey ?? '',
+        threadId: next.id,
+        scope: scope.value,
+        mode: next.mode,
+      },
+      next,
+    )
     threadError.value = ''
     question.value = ''
     keywords.value = ''
     sendError.value = ''
     progressText.value = ''
+    scrollTurnsToBottom()
     void nextTick(() => questionInput.value?.focus())
   } catch (error) {
     if (ticket !== sendRequest) return
@@ -522,11 +654,41 @@ function sourceFor(turn: ChatTurn, sourceId: string): QuestionSource | undefined
 function citationLabel(turn: ChatTurn, sourceId: string): string {
   const source = sourceFor(turn, sourceId)
   if (!source) return '引用不可用'
-  return `[库内 ${sourceId}] ${source.title || '未命名条目'} · ${recordedDay(source)}`
+  return `${sourceId} · ${source.title || '未命名条目'}`
 }
 
 function citationTitle(turn: ChatTurn, sourceId: string): string {
-  return sourceFor(turn, sourceId)?.excerpt || '引用不可用'
+  const source = sourceFor(turn, sourceId)
+  if (!source) return '引用不可用'
+  return `${source.title || '未命名条目'}（${recordedDay(source)}）\n${source.excerpt || ''}`.trim()
+}
+
+const CITATION_COLLAPSE_LIMIT = 3
+
+function citationGroupKey(turnIndex: number, paragraphIndex: number): string {
+  return `${turnIndex}-${paragraphIndex}`
+}
+
+function visibleSourceIds(sourceIds: string[], turnIndex: number, paragraphIndex: number): string[] {
+  const unique = Array.from(new Set(sourceIds))
+  if (unique.length <= CITATION_COLLAPSE_LIMIT) return unique
+  if (expandedCitations.value[citationGroupKey(turnIndex, paragraphIndex)]) return unique
+  return unique.slice(0, CITATION_COLLAPSE_LIMIT)
+}
+
+function hiddenCitationCount(sourceIds: string[], turnIndex: number, paragraphIndex: number): number {
+  const uniqueCount = new Set(sourceIds).size
+  if (uniqueCount <= CITATION_COLLAPSE_LIMIT) return 0
+  if (expandedCitations.value[citationGroupKey(turnIndex, paragraphIndex)]) return 0
+  return uniqueCount - CITATION_COLLAPSE_LIMIT
+}
+
+function toggleCitations(turnIndex: number, paragraphIndex: number): void {
+  const key = citationGroupKey(turnIndex, paragraphIndex)
+  expandedCitations.value = {
+    ...expandedCitations.value,
+    [key]: !expandedCitations.value[key],
+  }
 }
 
 function openSource(turn: ChatTurn, sourceId: string): void {
@@ -740,6 +902,22 @@ watch([question, keywords, web], () => {
 
 onMounted(() => {
   dialog.value?.show()
+  const saved = readPersistedSession(props.libraryKey ?? '')
+  if (saved) {
+    const restoredScope: AssistantScope =
+      saved.scope === 'current' && !props.currentContentTitle
+        ? 'journal'
+        : saved.scope
+    scope.value = restoredScope
+    mode.value = saved.mode
+    keywords.value = restoredScope === 'current' ? (props.currentContentTitle ?? '') : ''
+    activeThreadId.value = saved.threadId
+    if (saved.thread) {
+      activeThread.value = saved.thread
+      scrollTurnsToBottom()
+    }
+    void loadThread(saved.threadId, { silent: true })
+  }
   void nextTick(() => questionInput.value?.focus())
   void getModelSettings()
     .then((settings) => { modelSettings.value = settings })
@@ -811,40 +989,47 @@ onBeforeUnmount(() => {
           </div>
 
           <template v-else>
-            <header v-if="currentThread" class="conversations-current">
-              <h3>{{ currentThreadTitle }}</h3>
-              <p class="conversations-hint">
-                {{ currentThread?.mode === 'plain' ? '普通对话' : '资料库对话' }} · {{ turns.length }} 轮 · 历史仅保存在本机
-              </p>
-            </header>
-
             <p v-if="blocked" class="conversations-blocked" role="alert">
               这段对话引用的原文已改版、删除、遗忘或隐私收紧，历史回答和引用不再展示，且不能继续。请新建对话。
             </p>
 
-            <div class="conversations-turns" aria-live="polite">
+            <div ref="turnsContainer" class="conversations-turns" aria-live="polite">
               <article v-for="(turn, index) in turns" :key="turnKey(index)" class="conversations-turn">
-                <p class="conversations-label">问题</p>
-                <p class="conversations-question">{{ turn.question }}</p>
-                <p class="conversations-meta">
-                  {{ formatDateTime(turn.created_at) }} · {{ turn.model || '模型未记录' }}
-                </p>
+                <div class="chat-user-row">
+                  <p class="conversations-question">{{ turn.question }}</p>
+                </div>
 
-                <template v-if="!blocked">
+                <div v-if="!blocked" class="chat-assistant">
                   <template v-if="turn.paragraphs.length">
                     <div v-for="(paragraph, paragraphIndex) in turn.paragraphs" :key="paragraphIndex" class="conversations-paragraph">
                       <p>{{ paragraph.text }}</p>
-                      <div v-if="paragraph.source_ids.length" class="conversations-citations" aria-label="引用来源">
+                      <div v-if="paragraph.source_ids.length" class="conversations-citations" aria-label="引用来源（仅展示普通资料，点击可打开条目）">
                         <button
-                          v-for="sourceId in paragraph.source_ids"
+                          v-for="sourceId in visibleSourceIds(paragraph.source_ids, index, paragraphIndex)"
                           :key="sourceId"
                           type="button"
-                          class="button conversations-citation"
+                          class="conversations-citation"
                           :disabled="!sourceFor(turn, sourceId)"
                           :title="citationTitle(turn, sourceId)"
                           @click="openSource(turn, sourceId)"
                         >
                           {{ citationLabel(turn, sourceId) }}
+                        </button>
+                        <button
+                          v-if="hiddenCitationCount(paragraph.source_ids, index, paragraphIndex) > 0"
+                          type="button"
+                          class="conversations-citation conversations-citation--more"
+                          @click="toggleCitations(index, paragraphIndex)"
+                        >
+                          +{{ hiddenCitationCount(paragraph.source_ids, index, paragraphIndex) }} 条来源
+                        </button>
+                        <button
+                          v-else-if="new Set(paragraph.source_ids).size > CITATION_COLLAPSE_LIMIT"
+                          type="button"
+                          class="conversations-citation conversations-citation--more"
+                          @click="toggleCitations(index, paragraphIndex)"
+                        >
+                          收起来源
                         </button>
                       </div>
                     </div>
@@ -855,30 +1040,30 @@ onBeforeUnmount(() => {
                   <p v-else class="conversations-answer">
                     {{ turn.answer || '（未返回回答内容）' }}
                   </p>
-                  <p v-if="turn.paragraphs.length && turn.sources.length" class="conversations-hint">
-                    引用只展示普通资料；点击可打开对应条目。原文改版时会提示当前显示最新版本。
-                  </p>
 
-                  <div class="conversations-turn-actions">
+                  <footer class="chat-assistant__footer">
+                    <span class="conversations-meta">
+                      {{ formatDateTime(turn.created_at) }} · {{ turn.model || '模型未记录' }}
+                    </span>
                     <button
                       type="button"
-                      class="button"
+                      class="chat-footer-action"
                       :disabled="Boolean(saveBusyKey) || Boolean(savedNotes[turnKey(index)]) || !answerBody(turn)"
+                      :title="mode === 'library'
+                        ? '保存为私人笔记，并关联本轮及此前各轮选用的资料'
+                        : '将这条回答保存为私人笔记'"
                       @click="saveTurnNote(turn, index)"
                     >
                       {{ savedNotes[turnKey(index)]
-                        ? '已保存为私人笔记'
+                        ? '已存为笔记'
                         : saveBusyKey === turnKey(index)
                           ? '正在保存…'
-                          : '保存为私人笔记' }}
+                          : '存为笔记' }}
                     </button>
-                    <p v-if="saveErrors[turnKey(index)]" class="conversations-error-text" role="alert">
-                      {{ saveErrors[turnKey(index)] }}
-                    </p>
-                    <p v-if="mode === 'library'" class="conversations-hint">
-                      保存后，笔记会关联本轮及此前各轮选用的资料。来源改为私密时，笔记也会同步保持私密。
-                    </p>
-                  </div>
+                  </footer>
+                  <p v-if="saveErrors[turnKey(index)]" class="conversations-error-text" role="alert">
+                    {{ saveErrors[turnKey(index)] }}
+                  </p>
 
                   <div v-if="savedNotes[turnKey(index)]" class="conversations-memory">
                     <p class="conversations-label">从这条已保存私人笔记加入待审核记忆（可选）</p>
@@ -924,7 +1109,7 @@ onBeforeUnmount(() => {
                       {{ queueErrors[turnKey(index)] }}
                     </p>
                   </div>
-                </template>
+                </div>
               </article>
 
               <div v-if="!turns.length" class="conversations-empty-state">
@@ -1248,17 +1433,26 @@ onBeforeUnmount(() => {
   flex-direction: column;
   min-height: 0;
   flex: 1;
-  gap: 10px;
+  gap: 20px;
   overflow: auto;
-  padding-right: 2px;
+  padding: 4px 2px 8px;
   scrollbar-gutter: stable;
 }
 .conversations-turn {
-  padding: 12px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: linear-gradient(145deg, var(--surface), var(--sidebar));
-  box-shadow: 0 3px 12px color-mix(in srgb, var(--accent) 6%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.conversations-turn + .conversations-turn {
+  padding-top: 14px;
+  border-top: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+}
+.chat-user-row {
+  display: flex;
+  justify-content: flex-end;
 }
 .conversations-label {
   margin: 0 0 3px;
@@ -1267,53 +1461,98 @@ onBeforeUnmount(() => {
 }
 .conversations-question {
   margin: 0;
-  padding: 9px 11px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--surface);
-  font-size: 13px;
-  line-height: 1.6;
+  max-width: 88%;
+  padding: 8px 13px;
+  border: 1px solid color-mix(in srgb, var(--accent) 18%, var(--line));
+  border-radius: 14px 14px 4px 14px;
+  background: color-mix(in srgb, var(--accent) 9%, var(--paper, var(--surface)));
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.55;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.chat-assistant {
+  display: grid;
+  gap: 8px;
+  padding: 0 2px;
+}
+.chat-assistant__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+}
 .conversations-meta {
-  margin: 5px 0 0;
+  margin: 0;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 11px;
   overflow-wrap: anywhere;
+}
+.chat-footer-action {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+  transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease;
+}
+.chat-footer-action:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--line) 90%, transparent);
+  background: var(--active);
+  color: var(--text);
 }
 .conversations-answer,
 .conversations-paragraph p {
-  margin: 8px 0 0;
-  padding: 10px 12px;
-  border: 1px solid color-mix(in srgb, var(--accent) 12%, var(--line));
-  border-radius: 10px;
-  background: var(--surface);
-  font-size: 13px;
-  line-height: 1.65;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.72;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.conversations-paragraph + .conversations-paragraph { margin-top: 8px; }
+.conversations-paragraph + .conversations-paragraph { margin-top: 10px; }
 .conversations-citations {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 6px;
+  gap: 5px;
+  margin-top: 8px;
 }
 .conversations-citation {
   max-width: 100%;
+  padding: 3px 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 20%, var(--line));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--paper, var(--surface)) 84%, transparent);
+  color: var(--accent);
+  font-size: 11.5px;
+  line-height: 1.4;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--accent);
+  transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease;
 }
-.conversations-turn-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-  margin-top: 8px;
+.conversations-citation:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  background: var(--active);
+}
+.conversations-citation--more {
+  border-style: dashed;
+  border-color: var(--line);
+  background: transparent;
+  color: var(--muted);
+}
+.conversations-citation--more:hover:not(:disabled) {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--text) 24%, var(--line));
+  background: var(--active);
 }
 .conversations-memory {
   margin-top: 9px;

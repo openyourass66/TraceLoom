@@ -4542,6 +4542,7 @@ onBeforeUnmount(() => {
     <Conversations
       v-if="assistantOpen"
       key="assistant-dock"
+      :library-key="libraryPath || ''"
       :initial-scope="assistantScope"
       :initial-question="assistantInitialQuestion"
       :current-content-title="assistantContextTitle"
