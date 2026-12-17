@@ -133,7 +133,7 @@ class OpenAccess:
             return error(-32602, "Invalid params")
         if method == "initialize":
             result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
-                      "serverInfo": {"name": "zhiji", "version": "0.6.0"}}
+                      "serverInfo": {"name": "zhiji", "version": "0.7.0"}}
         elif method == "ping":
             result = {}
         elif method == "tools/list":
