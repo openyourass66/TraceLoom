@@ -474,7 +474,7 @@ def _excerpt(
 
 def _privacy_clause(include_private: bool) -> str:
     if include_private:
-        return "(entries.is_private = 0 OR EXISTS (SELECT 1 FROM entry_private_mode p WHERE p.entry_id = entries.id))"
+        return "1 = 1"
     return "entries.is_private = 0"
 
 

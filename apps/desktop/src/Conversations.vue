@@ -876,7 +876,7 @@ onBeforeUnmount(() => {
                       {{ saveErrors[turnKey(index)] }}
                     </p>
                     <p v-if="mode === 'library'" class="conversations-hint">
-                      保存后，笔记会关联本轮及此前各轮选用的资料。来源改为高度私密时，笔记也会同步收紧。
+                      保存后，笔记会关联本轮及此前各轮选用的资料。来源改为私密时，笔记也会同步保持私密。
                     </p>
                   </div>
 

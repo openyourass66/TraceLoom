@@ -32,10 +32,8 @@ from entries import (
     utc_now,
     write_transaction,
 )
-from memories import export_memory_details
 from organization import organization_snapshot
 from privacy import PrivacyLevel, entry_privacy, set_entry_privacy
-from relationships import export_relationship_data
 from vault_files import (
     decrypt_original,
     decrypt_original_to,
@@ -515,7 +513,6 @@ def _write_export_archive(
     connection: sqlite3.Connection,
     rows: Iterable[sqlite3.Row],
     temp_path: Path,
-    relationship_data: dict[str, list[dict[str, Any]]],
 ) -> tuple[int, int]:
     manifest_entries: list[dict[str, Any]] = []
     manifest_originals: list[dict[str, Any]] = []
@@ -572,10 +569,6 @@ def _write_export_archive(
                 manifest_originals.append(metadata)
 
             archive.writestr(body_path, entry["body"].encode("utf-8"))
-            memory = (
-                {"memory": export_memory_details(connection, entry["id"])}
-                if entry["kind"] == "memory" else {}
-            )
             linked = connection.execute(
                 "SELECT m.relative_path, m.absolute_path, m.state, m.fingerprint, "
                 "s.name AS source_name, s.root_path "
@@ -613,7 +606,6 @@ def _write_export_archive(
                     "originals": entry_originals,
                     **organization["entries"].get(entry["id"], {}),
                     **({"attachments": attachments} if attachments else {}),
-                    **memory,
                     **({"linked_material": linked_material} if linked_material else {}),
                 }
             )
@@ -624,7 +616,6 @@ def _write_export_archive(
             "entries": manifest_entries,
             "originals": manifest_originals,
             "categories": organization["categories"],
-            **relationship_data,
         }
         archive.writestr(
             "manifest.json",
@@ -709,16 +700,11 @@ def create_workspace_files_router(workspace: Workspace) -> APIRouter:
         try:
             with workspace.lock:
                 with read_connection(workspace) as connection:
-                    relationship_data = export_relationship_data(connection)
                     if not payload.include_private:
                         private_row = connection.execute(
                             f"SELECT COUNT(*) FROM entries WHERE {visible} AND is_private = 1"
                         ).fetchone()
-                        if private_row[0] or any(
-                            item["private"]
-                            for key in ("entities", "relations")
-                            for item in relationship_data[key]
-                        ):
+                        if private_row[0]:
                             raise HTTPException(
                                 status_code=409,
                                 detail="PRIVATE_CONFIRMATION_REQUIRED",
@@ -729,7 +715,7 @@ def create_workspace_files_router(workspace: Workspace) -> APIRouter:
                         "ORDER BY created_at ASC, id ASC"
                     )
                     entry_count, original_count = _write_export_archive(
-                        workspace, connection, rows, temp_path, relationship_data
+                        workspace, connection, rows, temp_path
                     )
                 _flush_verify_and_publish(temp_path, output_path)
         except HTTPException:
@@ -744,8 +730,6 @@ def create_workspace_files_router(workspace: Workspace) -> APIRouter:
             "path": str(output_path),
             "entries": entry_count,
             "originals": original_count,
-            "entities": len(relationship_data["entities"]),
-            "relations": len(relationship_data["relations"]),
         }
 
     return router

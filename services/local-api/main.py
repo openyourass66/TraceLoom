@@ -22,8 +22,6 @@ from fastapi import FastAPI, HTTPException, Request
 from starlette.responses import JSONResponse
 
 from attachments import create_attachment_router
-from auto_organizer import AutoOrganizer, create_auto_organizer_router
-from auto_memory import AutoMemory, create_auto_memory_router
 from folder_watch import FolderWatch
 from knowledge import KnowledgeSources
 from knowledge_organization import create_knowledge_organization_router
@@ -32,21 +30,15 @@ from chat_import import create_chat_import_router
 from open_access import OpenAccess, PUBLIC_PATHS
 from backup_schedule import BackupSchedule, create_backup_schedule_router
 from cloud_audit import create_cloud_audit_router
+from cloud_workflow import create_budget_router
 from entries import Workspace, WorkspaceError, create_entry_router, open_workspace
 from markdown_projection import maintain_markdown
-from memories import create_memory_router
-from memory_candidates import create_memory_candidates_router
 from model_settings import ModelSettings, create_model_settings_router
+from period_analysis import PeriodAnalysis, create_period_analysis_router
 from organization import create_organization_router
 from questions import create_questions_router
-from report_insights import create_report_insights_router
-from structure import create_structure_router
-from duplicate import create_duplicate_router
-from relationships import create_relationship_router
-from report_schedule import ReportSchedule, create_report_schedule_router
 from search import create_search_router
-from summary import create_summary_router
-from timeline import create_timeline_router
+from timeline import TimelineAnalysis, create_timeline_router
 from workspace_backup import create_workspace_backup_router
 from workspace_files import create_workspace_files_router
 
@@ -153,24 +145,22 @@ def create_app(
     expected_header = b"Bearer " + token
     usage_dir = summary_usage_dir or workspace.data_dir
     model_settings = ModelSettings(usage_dir)
-    auto_organizer = AutoOrganizer(workspace, model_settings, usage_dir)
-    auto_memory = AutoMemory(workspace, model_settings, usage_dir)
+    period_analysis_job = PeriodAnalysis(workspace, model_settings, usage_dir)
+    timeline_job = TimelineAnalysis(workspace, model_settings, usage_dir)
     access = OpenAccess(workspace)
     folder_watch = FolderWatch(workspace)
     knowledge_sources = KnowledgeSources(workspace)
     backup_schedule = BackupSchedule(workspace)
-    report_schedule = ReportSchedule(workspace)
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
         async with (
             maintain_markdown(workspace),
-            auto_organizer.lifespan(app),
-            auto_memory.lifespan(app),
+            period_analysis_job.lifespan(app),
+            timeline_job.lifespan(app),
             folder_watch.lifespan(),
             knowledge_sources.lifespan(),
             backup_schedule.lifespan(),
-            report_schedule.lifespan(),
         ):
             yield
 
@@ -195,10 +185,6 @@ def create_app(
     app.include_router(create_entry_router(workspace))
     app.include_router(create_attachment_router(workspace))
     app.include_router(create_organization_router(workspace))
-    app.include_router(create_memory_router(workspace))
-    app.include_router(create_memory_candidates_router(workspace, summary_usage_dir, model_settings=model_settings))
-    app.include_router(create_relationship_router(workspace))
-    app.include_router(create_timeline_router(workspace))
     app.include_router(create_workspace_files_router(workspace))
     app.include_router(folder_watch.router())
     app.include_router(knowledge_sources.router())
@@ -208,17 +194,27 @@ def create_app(
     app.include_router(create_extensions_router(workspace))
     app.include_router(create_workspace_backup_router(workspace))
     app.include_router(create_backup_schedule_router(backup_schedule))
-    app.include_router(create_report_schedule_router(report_schedule))
     app.include_router(create_cloud_audit_router(workspace))
+    app.include_router(create_budget_router(usage_dir))
     app.include_router(create_search_router(workspace))
     app.include_router(create_model_settings_router(workspace, model_settings))
-    app.include_router(create_auto_organizer_router(auto_organizer))
-    app.include_router(create_auto_memory_router(auto_memory))
-    app.include_router(create_summary_router(workspace, summary_usage_dir, model_settings=model_settings))
+    app.include_router(
+        create_period_analysis_router(
+            workspace,
+            summary_usage_dir,
+            model_settings=model_settings,
+            job=period_analysis_job,
+        )
+    )
+    app.include_router(
+        create_timeline_router(
+            workspace,
+            summary_usage_dir,
+            model_settings=model_settings,
+            job=timeline_job,
+        )
+    )
     app.include_router(create_questions_router(workspace, summary_usage_dir, model_settings=model_settings))
-    app.include_router(create_report_insights_router(workspace, summary_usage_dir, model_settings=model_settings))
-    app.include_router(create_structure_router(workspace, summary_usage_dir, model_settings=model_settings))
-    app.include_router(create_duplicate_router(workspace, summary_usage_dir, model_settings=model_settings))
     return app
 
 

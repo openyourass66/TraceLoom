@@ -1,5 +1,5 @@
 import { computed, onScopeDispose, ref, watch, type Ref } from 'vue'
-import { searchEntries, type EntryKind, type MemoryType, type EntrySearchQuery, type EntrySearchResult, type OrganizationView } from './workspace'
+import { searchEntries, type EntryKind, type EntrySearchQuery, type EntrySearchResult, type OrganizationView } from './workspace'
 
 const TYPE_DELAY_MS = 75
 const SEMANTIC_DELAY_MS = 350
@@ -11,13 +11,11 @@ export function useEntrySearch(
   kind: Ref<EntryKind | 'all'>,
   organization: Ref<OrganizationView>,
   category: Ref<string>,
-  memoryType: Ref<MemoryType | ''>,
 ) {
   const text = ref('')
   const tag = ref('')
   const dateFrom = ref('')
   const dateTo = ref('')
-  const related = ref(false)
   const semantic = ref(false)
   const entries = ref<EntrySearchResult[]>([])
   const nextOffset = ref<number | null>(null)
@@ -26,7 +24,7 @@ export function useEntrySearch(
   const error = ref<'' | 'query' | 'date-range' | 'semantic'>('')
 
   const hasFilters = computed(() =>
-    Boolean(tag.value.trim() || dateFrom.value || dateTo.value || related.value || semantic.value))
+    Boolean(tag.value.trim() || dateFrom.value || dateTo.value || semantic.value))
   const showing = computed(() => active() && Boolean(text.value || tag.value.trim() || dateFrom.value || dateTo.value))
   const query = computed<Omit<EntrySearchQuery, 'offset'> | null>(() => {
     if (!showing.value || !ready()) {
@@ -34,14 +32,12 @@ export function useEntrySearch(
     }
     return {
       q: text.value,
-      memory_type: kind.value === 'memory' ? memoryType.value || null : null,
       kind: kind.value === 'all' ? null : kind.value,
       date_from: dateFrom.value || null,
       date_to: dateTo.value || null,
       tag: tag.value.trim() || null,
       organization: organization.value,
       category: category.value || null,
-      related: related.value,
       semantic: semantic.value && Boolean(text.value.trim()),
     }
   })
@@ -133,26 +129,14 @@ export function useEntrySearch(
     tag.value = ''
     dateFrom.value = ''
     dateTo.value = ''
-    related.value = false
     semantic.value = false
   }
 
-  // Semantic comparison and related-entry recall are alternative search modes.
-  watch(semantic, (enabled) => {
-    if (enabled) {
-      related.value = false
-    }
-  })
-  watch(related, (enabled) => {
-    if (enabled) {
-      semantic.value = false
-    }
-  })
   watch(query, () => firstPage(semantic.value && text.value.trim() ? SEMANTIC_DELAY_MS : TYPE_DELAY_MS), { flush: 'sync' })
   onScopeDispose(invalidate)
 
   return {
-    text, tag, dateFrom, dateTo, related, semantic, hasFilters, showing, entries, nextOffset, indexing, busy, error,
+    text, tag, dateFrom, dateTo, semantic, hasFilters, showing, entries, nextOffset, indexing, busy, error,
     firstPage, loadMore, resetFilters,
   }
 }

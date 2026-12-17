@@ -45,6 +45,7 @@ from cloud_workflow import (
 )
 from entries import (
     TITLE_MAX_LENGTH,
+    UUID_PATTERN,
     EntryCreate,
     Workspace,
     insert_entry,
@@ -52,7 +53,6 @@ from entries import (
     utc_now,
     write_transaction,
 )
-from memory_candidates import _forgotten_overlap
 from model_settings import ModelSettings, select_profile
 from question_search import find_question_sources
 from questions import (
@@ -65,7 +65,6 @@ from questions import (
     _try_load_profile,
 )
 from redaction import redact_source, redact_text
-from relationships import UUID_PATTERN
 from summary_deepseek import (
     DEEPSEEK_MODEL,
     RESERVATION_MICROUSD,
@@ -349,15 +348,6 @@ def _check_chat_sources(
             _fail(403, "QUESTION_SOURCE_PRIVATE")
         try:
             _check_source(connection, source)
-            forgotten = _forgotten_overlap(
-                connection,
-                str(source["entry_id"]),
-                int(source["version"]),
-                int(source["start"]),
-                int(source["end"]),
-            )
-            if forgotten:
-                _fail(409, blocked_code or "CHAT_THREAD_BLOCKED")
         except HTTPException:
             if blocked_code is not None:
                 _fail(409, blocked_code)
@@ -603,13 +593,7 @@ def install_chat(
                 kind=payload.kind,
                 entry_id=payload.entry_id,
             )
-            with read_connection(workspace) as connection:
-                sources = [
-                    _public_source(item) for item in found
-                    if not _forgotten_overlap(
-                        connection, item["entry_id"], item["version"], item["start"], item["end"],
-                    )
-                ]
+            sources = [_public_source(item) for item in found]
             if any(source.get("private") for source in sources):
                 _fail(403, "QUESTION_SOURCE_PRIVATE")
 

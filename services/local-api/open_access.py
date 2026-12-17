@@ -10,7 +10,6 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from entries import BODY_MAX_LENGTH, VISIBLE_ENTRY, Workspace, read_connection
-from memory_candidates import _forgotten_overlap
 
 PUBLIC_PATHS = {"/open/v1/query", "/open/mcp"}
 TTL = 3600
@@ -38,8 +37,7 @@ def eligible(connection, versions):
         tuple(versions),
     )
     for row in rows:
-        if (versions[row["id"]] == row["version"] and
-                not _forgotten_overlap(connection, row["id"], row["version"], 0, len(row["body"]))):
+        if versions[row["id"]] == row["version"]:
             yield dict(row)
 
 
@@ -111,15 +109,7 @@ class OpenAccess:
                 row["history"] = [dict(item) for item in db.execute(
                     "SELECT version,updated_at FROM entry_revisions WHERE entry_id=? "
                     "AND is_private=0 ORDER BY version DESC LIMIT 10", (row["id"],))]
-            links = []
-            if allowed:
-                marks = ",".join("?" for _ in allowed)
-                links = [dict(r) for r in db.execute(
-                    "SELECT from_id,to_id,type FROM relations WHERE removed_at IS NULL AND is_private=0 "
-                    "AND from_kind='entry' AND to_kind='entry' "
-                    f"AND from_id IN ({marks}) AND to_id IN ({marks}) "
-                    f"AND (source_entry_id IS NULL OR source_entry_id IN ({marks})) LIMIT 100",
-                    tuple(allowed) * 3)]
+            links: list[dict[str, object]] = []
         self.authorize(request)
         with self.lock:
             self.calls += 1

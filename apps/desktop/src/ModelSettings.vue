@@ -21,13 +21,9 @@ const busy = ref(false)
 const message = ref('')
 const error = ref('')
 const requests = [
-  { task: 'summary', title: '摘要' },
-  { task: 'question', title: '问答与对话' },
-  { task: 'memory_candidate', title: '待确认记忆' },
-  { task: 'review', title: '回顾洞察' },
-  { task: 'extraction', title: '结构化提取' },
-  { task: 'duplicate_check', title: '资料查重' },
-  { task: 'organization', title: '自动整理' },
+  { task: 'question', title: '问答助手' },
+  { task: 'analysis', title: '每周回顾' },
+  { task: 'timeline', title: '事件时间线' },
 ] as const
 const form = ref({ name: '', provider: 'GPT' as ModelProvider, model: '', endpoint: '', key: '',
   input: '', output: '', inputLimit: 128000 })
@@ -206,7 +202,7 @@ onMounted(() => {
           <label v-for="item in requests" :key="item.task" class="model-row">
             <span>{{ item.title }}</span>
             <select :value="assignments[item.task] || 'cc-switch'" :disabled="busy" @change="changeAssignment(item.task, $event)">
-              <option value="cc-switch">{{ item.task === 'organization' ? '在自动整理中选择' : 'CC Switch · DeepSeek' }}</option>
+              <option value="cc-switch">CC Switch · DeepSeek</option>
               <option v-for="profile in profiles" :key="profile.id" :value="profile.id">{{ profile.name }}</option>
             </select>
           </label>
@@ -216,7 +212,7 @@ onMounted(() => {
         <h3 id="model-fallbacks-title">备用模型</h3>
         <small class="models-sub">失败后可手动切换。请重新预览并确认发送，系统不会自动重发。</small>
         <div class="models-select-list">
-          <label v-for="item in requests.filter(row => row.task !== 'organization')" :key="item.task" class="model-row">
+          <label v-for="item in requests" :key="item.task" class="model-row">
             <span>{{ item.title }}</span>
             <select :value="fallbacks[item.task] || 'cc-switch'" :disabled="busy"
               @change="changeAssignment(item.task, $event, true)">
@@ -297,7 +293,7 @@ onMounted(() => {
             <label v-for="item in requests" :key="item.task" class="model-row">
               <span>{{ item.title }}</span>
               <select :value="assignments[item.task] || 'cc-switch'" :disabled="busy" @change="changeAssignment(item.task, $event)">
-                <option value="cc-switch">{{ item.task === 'organization' ? '在自动整理中选择' : 'CC Switch · DeepSeek' }}</option>
+                <option value="cc-switch">CC Switch · DeepSeek</option>
                 <option v-for="profile in profiles" :key="profile.id" :value="profile.id">{{ profile.name }}</option>
               </select>
             </label>
@@ -305,7 +301,7 @@ onMounted(() => {
           <section aria-labelledby="model-fallbacks-title">
             <h3 id="model-fallbacks-title">备用模型</h3>
             <small>失败后可手动切换。请重新预览并确认发送，系统不会自动重发。</small>
-            <label v-for="item in requests.filter(row => row.task !== 'organization')" :key="item.task" class="model-row">
+            <label v-for="item in requests" :key="item.task" class="model-row">
               <span>{{ item.title }}</span>
               <select :value="fallbacks[item.task] || 'cc-switch'" :disabled="busy"
                 @change="changeAssignment(item.task, $event, true)">

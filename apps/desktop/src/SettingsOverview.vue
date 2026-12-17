@@ -2,7 +2,6 @@
 import { computed, onMounted, ref } from 'vue'
 import {
   backupSchedule,
-  getAutomaticOrganization,
   getCloudAudit,
   getModelSettings,
   summaryStatus,
@@ -19,16 +18,7 @@ const settings = ref<ModelSettings | null>(null)
 const usage = ref<SummaryUsage | null>(null)
 const schedule = ref<BackupScheduleStatus | null>(null)
 const encrypted = ref(false)
-const knowledgeState = ref<string>('disabled')
-const journalState = ref<string>('disabled')
 const lastFailure = ref<CloudAuditRecord | null>(null)
-
-const autoLabels: Record<string, string> = {
-  disabled: '已关闭',
-  active: '已启用',
-  budget: '预算不足已暂停',
-  profile: '模型变化待重新授权',
-}
 
 const modelName = (task: string): string => {
   const id = settings.value?.assignments?.[task as keyof ModelSettings['assignments']]
@@ -75,21 +65,17 @@ const failureLine = computed(() => {
 
 onMounted(async () => {
   try {
-    const [modelResult, usageResult, scheduleResult, encryptedResult, knowledge, journal, audit] = await Promise.all([
+    const [modelResult, usageResult, scheduleResult, encryptedResult, audit] = await Promise.all([
       getModelSettings(),
       summaryStatus('deepseek').catch(() => null),
       backupSchedule('status').catch(() => null),
       workspaceIsEncrypted().catch(() => false),
-      getAutomaticOrganization(0, 'knowledge').catch(() => null),
-      getAutomaticOrganization(0, 'journal').catch(() => null),
       getCloudAudit(0).catch(() => null),
     ])
     settings.value = modelResult
     usage.value = usageResult
     schedule.value = scheduleResult
     encrypted.value = encryptedResult === true
-    knowledgeState.value = knowledge?.state ?? 'disabled'
-    journalState.value = journal?.state ?? 'disabled'
     lastFailure.value = audit?.records.find(item => item.status === 'rejected' || item.status === 'uncertain') ?? null
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause)
@@ -105,8 +91,8 @@ onMounted(async () => {
     <p v-if="error" class="settings-overview__error" role="alert">状态读取失败：{{ error }}</p>
     <p v-else-if="loading" class="settings-overview__loading" role="status">正在读取模型、预算和备份状态…</p>
     <dl v-else class="settings-overview__grid">
-      <div><dt>摘要模型</dt><dd>{{ modelName('summary') }}</dd></div>
-      <div><dt>问答与对话</dt><dd>{{ modelName('question') }}</dd></div>
+      <div><dt>AI 助手</dt><dd>{{ modelName('question') }}</dd></div>
+      <div><dt>时段分析</dt><dd>{{ modelName('analysis') }}</dd></div>
       <div>
         <dt>本月预算</dt>
         <dd v-if="monthly">{{ monthly.spent }} / {{ monthly.limit }}<small>剩余 {{ monthly.available }}</small></dd>
@@ -116,10 +102,6 @@ onMounted(async () => {
         <dt>今日预算</dt>
         <dd v-if="monthly?.daily">{{ monthly.daily }}</dd>
         <dd v-else>未设置每日限额</dd>
-      </div>
-      <div>
-        <dt>自动处理</dt>
-        <dd>知识库 {{ autoLabels[knowledgeState] ?? knowledgeState }}<small>日记 {{ autoLabels[journalState] ?? journalState }}</small></dd>
       </div>
       <div><dt>备份</dt><dd>{{ backupLine }}</dd></div>
       <div><dt>最近失败</dt><dd>{{ failureLine }}</dd></div>

@@ -26,16 +26,11 @@ from summary_deepseek import (
 )
 from windows_credentials import CredentialUnavailable, WindowsCredentials
 
-Task = Literal[
-    "summary", "question", "memory_candidate", "organization", "review", "extraction",
-    "duplicate_check",
-]
+Task = Literal["question", "analysis", "timeline"]
 Provider = Literal["GPT", "DeepSeek", "兼容 API", "本地模型"]
 CC_SWITCH = "cc-switch"
 FALLBACK_PREFIX = "fallback:"
-FALLBACK_TASKS = frozenset(
-    {"summary", "question", "memory_candidate", "review", "extraction", "duplicate_check"}
-)
+FALLBACK_TASKS = frozenset({"question", "analysis", "timeline"})
 GPT_URL = "https://api.openai.com/v1/responses"
 DATABASE_NAME = "model-settings.sqlite3"
 

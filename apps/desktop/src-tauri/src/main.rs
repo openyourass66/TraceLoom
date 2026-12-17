@@ -265,20 +265,6 @@ async fn workspace_bulk_entries(
     .await
 }
 
-#[tauri::command(rename_all = "snake_case")]
-async fn workspace_memory(
-    app: AppHandle,
-    action: String,
-    id: Option<String>,
-    data: Option<Value>,
-) -> Result<Value, String> {
-    run_blocking(move || {
-        app.state::<Library>()
-            .with_sidecar(|sidecar| sidecar.memory(&action, id.as_deref(), data.as_ref()))
-    })
-    .await
-}
-
 #[derive(Default)]
 struct ImportRetry(Mutex<Option<(String, Vec<PathBuf>)>>);
 
@@ -517,23 +503,14 @@ async fn workspace_cloud_audit(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-async fn workspace_relationship(
+async fn workspace_timeline(
     app: AppHandle,
     action: String,
-    data: Value,
+    data: Option<Value>,
 ) -> Result<Value, String> {
     run_blocking(move || {
         app.state::<Library>()
-            .with_sidecar(|sidecar| sidecar.relationship(&action, &data))
-    })
-    .await
-}
-
-#[tauri::command(rename_all = "snake_case")]
-async fn workspace_timeline(app: AppHandle, data: Value) -> Result<Value, String> {
-    run_blocking(move || {
-        app.state::<Library>()
-            .with_sidecar(|sidecar| sidecar.timeline(&data))
+            .with_sidecar(|sidecar| sidecar.timeline(&action, data.as_ref()))
     })
     .await
 }
@@ -543,6 +520,19 @@ async fn workspace_summary(app: AppHandle, action: String, data: Value) -> Resul
     run_blocking(move || {
         app.state::<Library>()
             .with_sidecar(|sidecar| sidecar.summary(&action, &data))
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn workspace_period_analysis(
+    app: AppHandle,
+    action: String,
+    data: Option<Value>,
+) -> Result<Value, String> {
+    run_blocking(move || {
+        app.state::<Library>()
+            .with_sidecar(|sidecar| sidecar.period_analysis(&action, data.as_ref()))
     })
     .await
 }
@@ -596,36 +586,10 @@ async fn workspace_backup_schedule(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-async fn workspace_auto_organization(
-    app: AppHandle,
-    action: String,
-    data: Option<Value>,
-) -> Result<Value, String> {
-    run_blocking(move || {
-        app.state::<Library>()
-            .with_sidecar(|sidecar| sidecar.automatic_organization(&action, data.as_ref()))
-    })
-    .await
-}
-
-#[tauri::command(rename_all = "snake_case")]
 async fn workspace_questions(app: AppHandle, action: String, data: Value) -> Result<Value, String> {
     run_blocking(move || {
         app.state::<Library>()
             .with_sidecar(|sidecar| sidecar.questions(&action, &data))
-    })
-    .await
-}
-
-#[tauri::command(rename_all = "snake_case")]
-async fn workspace_memory_candidate(
-    app: AppHandle,
-    action: String,
-    data: Value,
-) -> Result<Value, String> {
-    run_blocking(move || {
-        app.state::<Library>()
-            .with_sidecar(|sidecar| sidecar.memory_candidate(&action, &data))
     })
     .await
 }
@@ -942,7 +906,6 @@ fn main() {
             workspace_trash,
             workspace_restore,
             workspace_bulk_entries,
-            workspace_memory,
             workspace_import,
             workspace_extension,
             workspace_folder_watch,
@@ -956,14 +919,12 @@ fn main() {
             workspace_search,
             workspace_organization,
             workspace_cloud_audit,
-            workspace_relationship,
             workspace_timeline,
             workspace_summary,
             workspace_model_settings,
             workspace_backup_schedule,
-            workspace_auto_organization,
+            workspace_period_analysis,
             workspace_questions,
-            workspace_memory_candidate,
             workspace_rebuild_search
         ])
         .build(tauri::generate_context!())

@@ -22,7 +22,6 @@ const selectedIndex = ref(-1)
 const kind = ref<'all'>('all')
 const organization = ref<OrganizationView>('active')
 const category = ref('')
-const memoryType = ref<''>('')
 
 const {
   text,
@@ -35,14 +34,13 @@ const {
   kind,
   organization,
   category,
-  memoryType,
 )
 
 const query = computed(() => text.value.trim())
 const results = computed(() => entries.value.slice(0, 7))
 const groups = computed(() => {
-  const labels = { journal: '日记', note: '知识库', memory: '记忆' }
-  return (['journal', 'note', 'memory'] as const)
+  const labels = { journal: '日记', note: '知识库' }
+  return (['journal', 'note'] as const)
     .map(type => ({
       type,
       label: labels[type],

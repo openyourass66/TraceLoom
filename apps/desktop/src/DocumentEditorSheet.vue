@@ -133,7 +133,6 @@ const parsedTags = computed(() => {
 
 const editorPlaceholder = computed(() => {
   if (props.draft.kind === 'journal') return '写下此刻的想法、见闻或片刻…'
-  if (props.draft.kind === 'memory') return '记录这条记忆的具体内容…'
   return '开始输入正文…'
 })
 
@@ -205,9 +204,6 @@ defineExpose({
 
     <div class="document-meta">
       <span class="document-meta__kind">{{ isMaterialEntry && currentMaterial ? materialTypeLabels[currentMaterial.type] : entryKindLabels[draft.kind] }}</span>
-      <span v-if="draft.kind === 'memory'">{{ draft.memoryType ? memoryTypeLabels[draft.memoryType] : '未标注类型' }}</span>
-      <span v-if="draft.kind === 'memory' && draft.nature">{{ memoryNatureLabels[draft.nature] }}</span>
-      <span v-if="draft.kind === 'memory' && draft.locked">已锁定</span>
       <button
         v-if="draft.eventDate"
         type="button"
@@ -221,7 +217,7 @@ defineExpose({
       </button>
       <span v-else-if="draft.createdAt">{{ formatLocalDate(draft.createdAt) }}</span>
       <span v-if="draft.private" class="document-private">
-        <span class="symbol" aria-hidden="true">&#xE72E;</span>{{ privacyLabels[draft.privacyLevel === 'normal' ? 'local_only' : draft.privacyLevel] }}
+        <span class="symbol" aria-hidden="true">&#xE72E;</span>{{ privacyLabels.private }}
       </span>
       <span v-if="privacyFloorLabel" class="document-floor" :title="`关联来源要求最低隐私等级：${privacyFloorLabel}`">
         来源保护：{{ privacyFloorLabel }}
@@ -280,13 +276,13 @@ defineExpose({
             提取文本
           </button>
         </div>
-        <div v-else-if="editorMode === 'source' && draft.kind !== 'memory'" class="source-mode-bar">
+        <div v-else-if="editorMode === 'source'" class="source-mode-bar">
           <span class="source-mode-bar__label">Markdown 源码</span>
           <button type="button" class="command-button" @click="emit('update:editorMode', 'rich')">
             返回所见即所得
           </button>
         </div>
-        <div v-else-if="editorMode === 'rich' && draft.kind !== 'memory'" class="format-icon-bar" role="group" aria-label="格式工具">
+        <div v-else-if="editorMode === 'rich'" class="format-icon-bar" role="group" aria-label="格式工具">
           <button
             v-for="item in formatButtons"
             :key="item.action"

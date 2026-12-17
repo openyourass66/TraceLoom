@@ -42,6 +42,7 @@ from cloud_workflow import (
 )
 from entries import (
     TITLE_MAX_LENGTH,
+    UUID_PATTERN,
     VISIBLE_ENTRY,
     EntryCreate,
     Workspace,
@@ -49,12 +50,10 @@ from entries import (
     read_connection,
     write_transaction,
 )
-from memory_candidates import _forgotten_overlap
 from model_settings import ModelSettings, select_profile
 from privacy import entry_privacy
 from question_search import find_question_sources
 from redaction import redact_source, redact_text
-from relationships import UUID_PATTERN
 from summary_deepseek import (
     DEEPSEEK_MODEL,
     RESERVATION_MICROUSD,
@@ -541,14 +540,6 @@ def create_questions_router(
             with write_transaction(workspace) as connection:
                 for source in saved.sources:
                     _check_source(connection, source)
-                    if _forgotten_overlap(
-                        connection,
-                        str(source["entry_id"]),
-                        int(source["version"]),
-                        int(source["start"]),
-                        int(source["end"]),
-                    ):
-                        _fail(409, "QUESTION_SOURCE_CHANGED")
                 body = _question_note_body(saved)
                 if not body:
                     _fail(409, "QUESTION_INVALID_RESPONSE")

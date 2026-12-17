@@ -101,6 +101,11 @@ BUSINESS_TABLES = frozenset(
         "knowledge_folders",
         "knowledge_folder_entries",
         "knowledge_copy_sources",
+        "period_analyses",
+        "analysis_settings",
+        "event_timelines",
+        "event_timeline_nodes",
+        "timeline_settings",
     }
 )
 
@@ -330,10 +335,6 @@ def _has_private_content(workspace: Workspace) -> bool:
             "(SELECT COUNT(*) FROM entries WHERE is_private = 1) + "
             "(SELECT COUNT(*) FROM entry_revisions WHERE is_private = 1) + "
             "(SELECT COUNT(*) FROM cloud_audit WHERE is_private = 1) + "
-            "(SELECT COUNT(*) FROM automatic_results WHERE is_private = 1) + "
-            "(SELECT COUNT(*) FROM entities WHERE is_private = 1) + "
-            "(SELECT COUNT(*) FROM memory_reviews WHERE is_private = 1) + "
-            "(SELECT COUNT(*) FROM relations WHERE is_private = 1) + "
             "(SELECT COUNT(*) FROM chat_turns)"
         ).fetchone()
     return bool(row and int(row[0]) > 0)
@@ -359,7 +360,6 @@ def _snapshot_database(
         version_row = target.execute("PRAGMA user_version").fetchone()
         if version_row is None or int(version_row[0]) != DATA_VERSION:
             raise sqlite3.DatabaseError("unexpected data version")
-        target.execute("DELETE FROM automatic_consent")
         target.execute("DELETE FROM markdown_pending")
         check = target.execute("PRAGMA integrity_check").fetchone()
         if check is None or check[0] != "ok":
@@ -733,26 +733,6 @@ def _reference_schema(data_version: int) -> set[tuple[str, str, str, str | None]
     try:
         with tempfile.TemporaryDirectory(prefix=".zhiji-schema-") as temporary:
             reference = open_workspace(Path(temporary))
-            if data_version < 20:
-                with write_transaction(reference) as connection:
-                    connection.execute("DROP TABLE automatic_consent")
-                    connection.execute("""
-                        CREATE TABLE automatic_consent (
-                            id INTEGER PRIMARY KEY CHECK (id = 1),
-                            profile_id TEXT NOT NULL,
-                            fingerprint TEXT NOT NULL,
-                            since TEXT NOT NULL,
-                            categories TEXT NOT NULL
-                        )
-                    """)
-            if data_version < 12:
-                # Compare old backups against the original v4 tables and triggers.
-                from relationships import create_relationship_schema
-
-                with write_transaction(reference) as connection:
-                    connection.execute("DROP TABLE relations")
-                    connection.execute("DROP TABLE entities")
-                    create_relationship_schema(connection)
             with read_connection(reference) as connection:
                 rows = connection.execute(
                     "SELECT type, name, tbl_name, sql FROM sqlite_master"
@@ -768,6 +748,16 @@ def _validate_restored_database(
     data_version: int,
 ) -> tuple[int, int]:
     reference_schema = _reference_schema(data_version)
+    if data_version < 24:
+        reference_schema = {
+            row for row in reference_schema
+            if row[2] not in {"event_timelines", "event_timeline_nodes", "timeline_settings"}
+        }
+    if data_version < 23:
+        reference_schema = {
+            row for row in reference_schema
+            if row[2] not in {"period_analyses", "analysis_settings"}
+        }
     if data_version < 20:
         reference_schema = {
             row for row in reference_schema
@@ -849,23 +839,6 @@ def _validate_restored_database(
         if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
             _restore_invalid()
 
-        broken_endpoint = connection.execute(
-            "SELECT 1 FROM relations r WHERE "
-            "(r.from_kind = 'entry' AND NOT EXISTS "
-            "(SELECT 1 FROM entries e WHERE e.id = r.from_id)) OR "
-            "(r.from_kind = 'entity' AND NOT EXISTS "
-            "(SELECT 1 FROM entities e WHERE e.id = r.from_id)) OR "
-            "(r.to_kind = 'entry' AND NOT EXISTS "
-            "(SELECT 1 FROM entries e WHERE e.id = r.to_id)) OR "
-            "(r.to_kind = 'entity' AND NOT EXISTS "
-            "(SELECT 1 FROM entities e WHERE e.id = r.to_id)) OR "
-            "(r.source_entry_id IS NOT NULL AND NOT EXISTS "
-            "(SELECT 1 FROM entries e WHERE e.id = r.source_entry_id)) "
-            "LIMIT 1"
-        ).fetchone()
-        if broken_endpoint is not None:
-            _restore_invalid()
-
         original_rows = _original_inventory(connection, data_version)
         if len(original_rows) != len(expected_originals):
             _restore_invalid()
@@ -909,8 +882,6 @@ def _rebuild_restored_index(staging: Path, database_path: Path, data_version: in
     )
     try:
         with write_transaction(restored) as connection:
-            if data_version >= 10:
-                connection.execute("DELETE FROM automatic_consent")
             if data_version >= 11:
                 connection.execute("DELETE FROM markdown_pending")
             # Remove known derived objects (including orphan FTS shadow tables)

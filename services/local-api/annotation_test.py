@@ -72,7 +72,7 @@ def verify(command: list[str], root: Path) -> None:
         body = connection.execute(
             "SELECT body, annotation FROM entries WHERE id = ?", (created["id"],)
         ).fetchone()
-    assert version == DATA_VERSION == 22
+    assert version == DATA_VERSION == 24
     assert "annotation" in columns
     assert body == ("提取正文内容。\n", "")
     print("PASS opening a v20 library adds the annotation column without touching the body", flush=True)

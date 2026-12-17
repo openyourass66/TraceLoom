@@ -92,7 +92,7 @@ def assert_persistent_workspace(folder):
         }
     finally:
         connection.close()
-    assert version == 22, version
+    assert version == 24, version
     assert {"entries", "entry_originals", "entry_search", "entry_search_fts"} <= tables, tables
 
 

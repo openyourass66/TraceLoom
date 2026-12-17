@@ -31,25 +31,22 @@ const groups: ReadonlyArray<NavGroup> = [
     ],
   },
   {
-    title: '记忆',
+    title: '回望',
     items: [
-      { id: 'memory', label: '个人记忆' },
-      { id: 'graph', label: '关系图谱' },
-      { id: 'timeline', label: '时间线' },
+      { id: 'reports', label: '每周回顾' },
+      { id: 'timeline', label: '事件时间线' },
     ],
   },
   {
     title: '智能',
     items: [
-      { id: 'assistant', label: 'AI 助手' },
-      { id: 'reports', label: 'AI 回顾' },
+      { id: 'assistant', label: '问问知迹' },
     ],
   },
   {
     title: '管理',
     items: [
       { id: 'import', label: '添加资料' },
-      { id: 'auto', label: '自动整理' },
     ],
   },
   {

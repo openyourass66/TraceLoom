@@ -17,9 +17,10 @@ from __future__ import annotations
 import sqlite3
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator, NoReturn
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, NoReturn
 
-from fastapi import HTTPException
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from cloud_audit import record_dispatch, record_outcome
 from summary_deepseek import (
@@ -30,6 +31,7 @@ from summary_deepseek import (
     SendGuard,
 )
 from summary_usage import (
+    MONTHLY_LIMIT_MAX,
     SummaryBudgetExceeded,
     SummaryReservationConflict,
     SummaryReservationStateError,
@@ -238,3 +240,55 @@ def run_cloud_request(
 
     mark("responded")
     return result, _settle(store, preview_id, estimated, tokens)
+
+
+class BudgetStatusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["simulation", "deepseek"] = "deepseek"
+
+
+class BudgetUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    monthly_limit: StrictInt = Field(ge=0, le=10_000_000_000)
+    daily_limit: StrictInt | None = Field(default=None, ge=0, le=10_000_000_000)
+    mode: Literal["simulation", "deepseek"] = "deepseek"
+
+
+def create_budget_router(usage_dir: Path) -> APIRouter:
+    """Expose budget status and monthly/daily limit controls for cloud AI."""
+
+    router = APIRouter()
+    cloud_store = open_cloud_ledger(Path(usage_dir))
+
+    @router.post("/summary/status")
+    def budget_status(payload: BudgetStatusRequest | None = None) -> dict[str, Any]:
+        mode = payload.mode if payload is not None else "deepseek"
+        try:
+            usage = cloud_store.get_usage()
+        except SummaryUsageUnavailable:
+            _fail(409, "SUMMARY_USAGE_UNAVAILABLE")
+        return {"mode": mode, **usage}
+
+    @router.post("/summary/budget")
+    def budget_update(payload: BudgetUpdateRequest) -> dict[str, Any]:
+        if payload.monthly_limit % SUMMARY_CLOUD_LIMIT_SCALE != 0:
+            _fail(422, "SUMMARY_BUDGET_INVALID")
+        kwargs: dict[str, Any] = {}
+        if "daily_limit" in payload.model_fields_set:
+            if (
+                payload.daily_limit is not None
+                and payload.daily_limit % SUMMARY_CLOUD_LIMIT_SCALE != 0
+            ):
+                _fail(422, "SUMMARY_BUDGET_INVALID")
+            kwargs["daily_limit"] = payload.daily_limit
+        try:
+            usage = cloud_store.set_monthly_limit(payload.monthly_limit, **kwargs)
+        except SummaryUsageUnavailable:
+            _fail(409, "SUMMARY_USAGE_UNAVAILABLE")
+        except ValueError:
+            _fail(422, "SUMMARY_BUDGET_INVALID")
+        return {"mode": payload.mode, **usage}
+
+    return router

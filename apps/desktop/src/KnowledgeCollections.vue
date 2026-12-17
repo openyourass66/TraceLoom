@@ -20,7 +20,6 @@ const props = defineProps<{
   organizationView: OrganizationView
   ready: boolean
   busy: boolean
-  pendingOrganization: number | null
   trashCount: number
   sources: KnowledgeSource[]
   activeSource: string
@@ -34,7 +33,6 @@ const emit = defineEmits<{
   addMaterial: []
   newNote: []
   organize: []
-  autoOrganize: []
   trash: []
   ask: []
   tag: [value: string]
@@ -158,14 +156,6 @@ const tags = computed(() => {
         <NavIcon name="note" />
         <span>全部资料</span>
         <small>{{ activeEntries.length }}</small>
-      </button>
-      <button
-        type="button"
-        @click="emit('autoOrganize')"
-      >
-        <NavIcon name="auto" />
-        <span>待整理</span>
-        <small>{{ pendingOrganization ?? '—' }}</small>
       </button>
       <button type="button" :aria-pressed="organizationView === 'favorite'" @click="emit('organization', 'favorite'); emit('folder', ''); emit('source', '')">
         <NavIcon name="star" />

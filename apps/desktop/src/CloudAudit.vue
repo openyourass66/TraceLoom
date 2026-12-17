@@ -14,15 +14,11 @@ const busy = ref(false)
 const error = ref('')
 const statuses = { attempted: '已尝试', responded: '已响应', rejected: '已拒绝', uncertain: '结果未知' }
 const workflows: Record<string, string> = {
-  summary: '摘要',
-  question: '问答',
+  question: '问答助手',
   chat: '普通对话',
   library_chat: '资料库对话',
-  memory_candidate: '待确认记忆',
-  organization: '自动整理',
-  review: '回顾洞察',
-  extraction: '结构化提取',
-  duplicate_check: '资料查重',
+  analysis: '每周回顾',
+  timeline: '事件时间线',
 }
 const time = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium' })
 

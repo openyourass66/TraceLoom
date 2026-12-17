@@ -26,7 +26,7 @@ const emit = defineEmits<{
 }>()
 const showPage = useWorkspacePage('organize')
 const dialog = ref<HTMLDialogElement | null>(null)
-const initial = props.entries.find((item) => item.id === props.initialId && item.kind !== 'memory')
+const initial = props.entries.find((item) => item.id === props.initialId)
 const selected = ref(initial ? [initial.id] : [])
 const query = ref('')
 const limit = ref(60)
@@ -42,7 +42,7 @@ const actions = [
 ] as const
 const matching = computed(() => {
   const term = query.value.trim().normalize('NFKC').toLocaleLowerCase()
-  return props.entries.filter((item) => item.kind !== 'memory' && item.title.normalize('NFKC').toLocaleLowerCase().includes(term))
+  return props.entries.filter((item) => item.title.normalize('NFKC').toLocaleLowerCase().includes(term))
 })
 
 async function apply(change: OrganizationAction, ids: string[], name?: string): Promise<boolean> {

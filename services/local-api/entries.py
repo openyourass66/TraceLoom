@@ -36,7 +36,7 @@ from privacy import (
 from search import rebuild_search_index, sync_search_entry
 from vault import Vault
 
-DATA_VERSION = 22
+DATA_VERSION = 24
 DATABASE_FILENAME = "zhiji.sqlite3"
 ORIGINALS_DIRNAME = "originals"
 STAGING_DIRNAME = "staging"
@@ -48,6 +48,9 @@ CATEGORY_MAX_LENGTH = 100
 TAG_MAX_LENGTH = 64
 MAX_TAGS = 50
 
+UUID_PATTERN = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
 EVENT_DATE_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 ENTRY_SUMMARY_COLUMNS = (
     "id, kind, title, event_date, category, tags, is_private, "
@@ -343,12 +346,6 @@ def _initialize_database(workspace: Workspace) -> None:
                     )
             if version < 2:
                 rebuild_search_index(connection)
-            if version < 3:
-                _migrate_memory_schema(connection)
-            if version < 4:
-                from relationships import create_relationship_schema
-
-                create_relationship_schema(connection)
             if version < 5:
                 connection.execute(ENTRY_REVISIONS_SCHEMA)
             if version < 6:
@@ -363,29 +360,8 @@ def _initialize_database(workspace: Workspace) -> None:
                 create_audit_schema(connection)
             if version < 9:
                 create_privacy_schema(connection)
-            if version < 10:
-                from auto_organizer import create_organizer_schema
-
-                create_organizer_schema(connection)
             if version < 11:
                 create_markdown_schema(connection)
-            if version < 12:
-                from relationships import migrate_relationship_privacy
-
-                migrate_relationship_privacy(connection)
-            if version < 13:
-                from memory_types import create_memory_types
-
-                from memory_reviews import create_review_schema
-
-                create_memory_types(connection)
-                create_review_schema(connection)
-            if version < 14:
-                from relation_suggestions import create_dismissals
-
-                create_dismissals(connection)
-            if version < 15:
-                connection.execute(REPORT_DECISIONS_SCHEMA)
             if version < 16:
                 connection.execute(CHAT_TURNS_SCHEMA)
             if version < 17:
@@ -402,13 +378,14 @@ def _initialize_database(workspace: Workspace) -> None:
                 from knowledge_organization import migrate_knowledge_organization
 
                 migrate_knowledge_organization(connection)
-                from auto_organizer import migrate_automatic_module_consent
+            if version < 23:
+                from period_analysis import create_period_analysis_schema
 
-                migrate_automatic_module_consent(connection)
-            if version < 22:
-                from auto_memory import create_auto_memory_schema
+                create_period_analysis_schema(connection)
+            if version < 24:
+                from timeline import create_timeline_schema
 
-                create_auto_memory_schema(connection)
+                create_timeline_schema(connection)
             if connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' "
                 "AND name='knowledge_folder_entries'"
@@ -444,19 +421,6 @@ def _needs_placement_repair(workspace: Workspace) -> bool:
             ).fetchone() is not None
     except sqlite3.Error:
         return False
-
-
-def _migrate_memory_schema(connection: sqlite3.Connection) -> None:
-    from memories import create_memory_schema
-
-    entry_schema = SCHEMA_V1[0].replace("CREATE TABLE entries", "CREATE TABLE entries_v3")
-    entry_schema = entry_schema.replace("('note', 'journal')", "('note', 'journal', 'memory')")
-    connection.execute(entry_schema)
-    connection.execute(f"INSERT INTO entries_v3 ({ENTRY_COLUMNS}) SELECT {ENTRY_COLUMNS} FROM entries")
-    connection.execute("DROP TABLE entries")
-    connection.execute("ALTER TABLE entries_v3 RENAME TO entries")
-    connection.execute(SCHEMA_V1[1])
-    create_memory_schema(connection)
 
 
 def _read_user_version(workspace: Workspace) -> int:
@@ -557,10 +521,6 @@ def _verify_schema(workspace: Workspace, version: int) -> None:
         connection.close()
     names = {row[0] for row in rows}
     required = {"entries", "entry_originals"}
-    if version >= 3:
-        required.update(("memory_state", "memory_revisions", "memory_source_history"))
-    if version >= 4:
-        required.update(("entities", "relations"))
     if version >= 5:
         required.add("entry_revisions")
     if version >= 6:
@@ -571,16 +531,8 @@ def _verify_schema(workspace: Workspace, version: int) -> None:
         required.update(("cloud_audit", "cloud_audit_sources"))
     if version >= 9:
         required.update(("entry_private_mode", "revision_private_mode"))
-    if version >= 10:
-        required.update(("automatic_consent", "automatic_results"))
     if version >= 11:
         required.add("markdown_pending")
-    if version >= 13:
-        required.update(("memory_types", "memory_reviews"))
-    if version >= 14:
-        required.add("relation_dismissals")
-    if version >= 15:
-        required.add("report_decisions")
     if version >= 16:
         required.add("chat_turns")
     if version >= 17:
@@ -597,8 +549,10 @@ def _verify_schema(workspace: Workspace, version: int) -> None:
                 "knowledge_copy_sources",
             }
         )
-    if version >= 22:
-        required.update(("auto_memory_consent", "auto_memory_log"))
+    if version >= 23:
+        required.update(("period_analyses", "analysis_settings"))
+    if version >= 24:
+        required.update(("event_timelines", "event_timeline_nodes", "timeline_settings"))
     if not required <= names:
         raise WorkspaceError("E_DB_UNREADABLE")
 
@@ -629,7 +583,7 @@ class EntryCreate(BaseModel):
     category: str | None = None
     tags: list[str] = Field(default_factory=list)
     private: bool = False
-    privacy_level: PrivacyLevel | None = None
+    privacy_level: Literal["normal", "private", "local_only"] | None = None
 
     @field_validator("title")
     @classmethod
@@ -713,8 +667,8 @@ class EntryCreate(BaseModel):
     @model_validator(mode="after")
     def _apply_privacy_level(self) -> "EntryCreate":
         if self.privacy_level is not None:
-            if self.kind == "memory":
-                raise ValueError("memory privacy follows its sources")
+            if self.privacy_level == "local_only":
+                self.privacy_level = "private"
             self.private = self.privacy_level != "normal"
         return self
 
@@ -800,10 +754,7 @@ def _payload_values(payload: EntryCreate) -> tuple[Any, ...]:
     )
 
 
-VISIBLE_ENTRY = (
-    "NOT EXISTS (SELECT 1 FROM memory_state m "
-    "WHERE m.entry_id = entries.id AND m.forgotten_at IS NOT NULL)"
-)
+VISIBLE_ENTRY = "entries.kind IN ('note', 'journal')"
 
 
 def _load_state(
@@ -916,9 +867,7 @@ def _revision_snapshot(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _historical_privacy(row: sqlite3.Row) -> PrivacyLevel:
-    if not row["is_private"]:
-        return "normal"
-    return "private" if row["permits_consent"] else "local_only"
+    return "private" if row["is_private"] else "normal"
 
 
 def _check_editable_version(current: sqlite3.Row, expected_version: int) -> None:
@@ -931,33 +880,28 @@ def _check_editable_version(current: sqlite3.Row, expected_version: int) -> None
 def propagate_derived_privacy(
     connection: sqlite3.Connection, source_id: str, level: PrivacyLevel, now: str
 ) -> None:
-    """Follow both provenance graphs, including hidden entries, in the writer transaction."""
+    """Follow chat-derived note provenance inside the writer transaction."""
     if level == "normal":
         return
     pending = deque([source_id])
     while pending:
         parent = pending.popleft()
-        children = connection.execute("""
-            SELECT id, kind, is_private FROM entries WHERE id IN (
-                SELECT note_id FROM chat_note_sources WHERE source_id = :parent
-                UNION ALL
-                SELECT memory_id FROM memory_source_history WHERE source_id = :parent
-            )
-        """, {"parent": parent}).fetchall()
+        children = connection.execute(
+            "SELECT id, kind, is_private FROM entries WHERE id IN ("
+            "SELECT note_id FROM chat_note_sources WHERE source_id = :parent)",
+            {"parent": parent},
+        ).fetchall()
         for child in children:
             entry_id = child["id"]
             current = entry_privacy(connection, entry_id, bool(child["is_private"]))
-            # Strict increases only. A node reached twice or via a cycle is already protected.
             if strongest_privacy(current, level) == current:
                 continue
-            if child["kind"] != "memory":
-                _save_current_revision(connection, entry_id)
+            _save_current_revision(connection, entry_id)
             connection.execute(
                 "UPDATE entries SET is_private = 1, version = version + 1, updated_at = ? WHERE id = ?",
                 (now, entry_id),
             )
             set_entry_privacy(connection, entry_id, level)
-            # Text hasn't changed. Search reads the live privacy flag and version from entries.
             pending.append(entry_id)
 
 
@@ -969,12 +913,9 @@ def _replace_entry(
     now = utc_now()
     level = payload.privacy_level
     if level is None:
-        if not payload.private:
-            level = "normal"
-        elif current_level == "private":
-            level = "private"
-        else:
-            level = "local_only"
+        level = "private" if payload.private else "normal"
+    elif level == "local_only":
+        level = "private"
     if strongest_privacy(current_level, level) != level and is_derived_note(connection, entry_id):
         raise HTTPException(status_code=409, detail="DERIVED_PRIVACY_REQUIRED")
     _save_current_revision(connection, entry_id)
@@ -995,25 +936,16 @@ def _replace_entry(
 def _entry_source_references(
     connection: sqlite3.Connection, note_id: str
 ) -> list[dict[str, Any]]:
-    """Return saved trace references with their current, derived status.
-
-    Snapshots are immutable; ``status`` is computed from the source entry at
-    read time.  A v17 note only has ``chat_note_sources`` rows, so those are
-    returned as legacy links without a version or captured excerpt.
-    """
-
-    from memory_candidates import _forgotten_overlap
+    """Return saved trace references with their current, derived status."""
 
     rows = connection.execute(
         "SELECT r.source_id AS source_id, r.position AS position, "
         "r.version AS version, r.start AS start, r.end AS end, "
         "r.excerpt AS excerpt, r.title AS snapshot_title, "
         "e.title AS current_title, e.version AS current_version, "
-        "e.created_at AS recorded_at, e.deleted_at AS source_deleted_at, "
-        "m.forgotten_at AS source_forgotten_at "
+        "e.created_at AS recorded_at, e.deleted_at AS source_deleted_at "
         "FROM chat_note_source_snapshots r "
         "LEFT JOIN entries e ON e.id = r.source_id "
-        "LEFT JOIN memory_state m ON m.entry_id = e.id "
         "WHERE r.note_id = ? "
         "ORDER BY r.position ASC, r.source_id ASC",
         (note_id,),
@@ -1029,15 +961,7 @@ def _entry_source_references(
         current_version = (
             None if row["current_version"] is None else int(row["current_version"])
         )
-        forgotten = row["source_forgotten_at"] is not None
-        if not forgotten and start is not None and end is not None:
-            forgotten = _forgotten_overlap(
-                connection, source_id, snapshot_version, start, end
-            )
-        if forgotten:
-            status = "forgotten"
-            excerpt = None
-        elif row["source_deleted_at"] is not None or current_version is None:
+        if row["source_deleted_at"] is not None or current_version is None:
             status = "unavailable"
         elif current_version != snapshot_version:
             status = "changed"
@@ -1045,7 +969,7 @@ def _entry_source_references(
             status = "current"
         references.append({
             "entry_id": source_id,
-            "title": "已遗忘来源" if forgotten else str(
+            "title": str(
                 row["snapshot_title"] or row["current_title"] or "已删除来源"
             ),
             "version": snapshot_version,
@@ -1060,10 +984,9 @@ def _entry_source_references(
     legacy_rows = connection.execute(
         "SELECT s.source_id AS source_id, e.title AS current_title, "
         "e.version AS current_version, e.created_at AS recorded_at, "
-        "e.deleted_at AS source_deleted_at, m.forgotten_at AS source_forgotten_at "
+        "e.deleted_at AS source_deleted_at "
         "FROM chat_note_sources s "
         "LEFT JOIN entries e ON e.id = s.source_id "
-        "LEFT JOIN memory_state m ON m.entry_id = e.id "
         "WHERE s.note_id = ? AND NOT EXISTS ("
         "SELECT 1 FROM chat_note_source_snapshots r "
         "WHERE r.note_id = s.note_id AND r.source_id = s.source_id) "
@@ -1074,15 +997,13 @@ def _entry_source_references(
         current_version = (
             None if row["current_version"] is None else int(row["current_version"])
         )
-        if row["source_forgotten_at"] is not None:
-            status = "forgotten"
-        elif row["source_deleted_at"] is not None or current_version is None:
+        if row["source_deleted_at"] is not None or current_version is None:
             status = "unavailable"
         else:
             status = "legacy"
         references.append({
             "entry_id": str(row["source_id"]),
-            "title": "已遗忘来源" if status == "forgotten" else str(row["current_title"] or "已删除来源"),
+            "title": str(row["current_title"] or "已删除来源"),
             "version": None,
             "start": None,
             "end": None,
@@ -1128,7 +1049,11 @@ def insert_entry(
     """Create the entry and its optional provenance in the same transaction."""
     entry_id = str(uuid.uuid4())
     now = utc_now()
-    level = payload.privacy_level or ("local_only" if payload.private else "normal")
+    level: PrivacyLevel = (
+        "private"
+        if payload.privacy_level in ("private", "local_only")
+        else ("normal" if payload.privacy_level == "normal" else ("private" if payload.private else "normal"))
+    )
     connection.execute(
         "INSERT INTO entries "
         "(id, kind, title, body, event_date, category, tags, is_private, "
@@ -1178,8 +1103,6 @@ def insert_entry(
 
 
 def create_entry_router(workspace: Workspace) -> APIRouter:
-    from memories import memory_details
-
     router = APIRouter()
 
     @router.get("/entries")
@@ -1193,7 +1116,7 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
             else ""
         )
         statement = (
-            f"SELECT {columns}{extra}, (SELECT memory_type FROM memory_types WHERE entry_id = entries.id) AS memory_type "
+            f"SELECT {columns}{extra} "
             f"FROM entries WHERE {condition} AND {VISIBLE_ENTRY} "
             "ORDER BY updated_at DESC, id ASC"
         )
@@ -1219,12 +1142,9 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
             if row is None:
                 raise HTTPException(status_code=404, detail="ENTRY_NOT_FOUND")
             entry = _entry_with_privacy(connection, row)
-            if entry["kind"] == "memory":
-                entry["memory"] = memory_details(connection, entry_id)
-            else:
-                references = _entry_source_references(connection, entry_id)
-                if references:
-                    entry["source_references"] = references
+            references = _entry_source_references(connection, entry_id)
+            if references:
+                entry["source_references"] = references
             return entry
 
     @router.post("/entries", status_code=201)

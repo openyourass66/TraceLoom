@@ -1,278 +1,226 @@
 <script setup lang="ts">
-import NavIcon from './NavIcon.vue'
+import { computed, onMounted, ref } from 'vue'
 import { useWorkspacePage } from './workspacePage'
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  entityKinds, listEntities, relationshipError, type Endpoint, type Entity, type NamedEndpoint,
-} from './relationships'
-import {
-  entryDisplayTitle,
-  entryTypeLabel,
-  memoryTypeLabels, type MemoryType, timelineEntries, type EntryKind, type TimelineItem, type TimelineQuery,
+  deleteEventTimeline,
+  deleteEventTimelineNode,
+  generateEventTimeline,
+  isWorkspaceError,
+  loadEventTimelines,
+  previewEventTimeline,
+  saveTimelineSettings,
+  updateEventTimeline,
+  type EventTimeline,
+  type TimelinePreview,
+  type TimelineSettings,
 } from './workspace'
 
-const props = withDefaults(defineProps<{
-  initialEntityId?: string | null
-  hideGraph?: boolean
-}>(), {
-  initialEntityId: null,
-  hideGraph: false,
-})
 const emit = defineEmits<{ close: []; openEntry: [id: string] }>()
-
-const RelationGraph = defineAsyncComponent(() => import('./RelationGraph.vue'))
-
-type TimelineFilters = Omit<TimelineQuery, 'offset'>
 
 const showPage = useWorkspacePage('timeline')
 const dialog = ref<HTMLDialogElement | null>(null)
-const dateToInput = ref<HTMLInputElement | null>(null)
+const timelines = ref<EventTimeline[]>([])
+const settings = ref<TimelineSettings | null>(null)
+const selectedId = ref<string | null>(null)
+const loading = ref(false)
+const error = ref('')
+const notice = ref('')
 
-const entityId = ref(props.initialEntityId ?? '')
-const memoryType = ref<MemoryType | ''>('')
-const advanced = ref(false)
-const kind = ref<EntryKind | 'all'>('all')
-const eventKeyword = ref('')
-const interestTag = ref('')
-const dateFrom = ref('')
-const dateTo = ref('')
-const shortcutYear = ref('')
-const shortcutMonth = ref('')
+const preset = ref<'week' | 'month' | 'custom'>('week')
+const customStart = ref('')
+const customEnd = ref('')
+const preview = ref<TimelinePreview | null>(null)
+const previewOpen = ref(false)
+const generating = ref(false)
+const savingAuto = ref(false)
 
-const entities = ref<Entity[]>([])
-const selectedEntity = computed(() => entities.value.find((item) => item.id === entityId.value) ?? null)
-const graphOrigin = ref<NamedEndpoint | null>(null)
-const entityLoading = ref(false)
-const entityError = ref('')
-const items = ref<TimelineItem[]>([])
-const nextOffset = ref<number | null>(null)
-const applied = ref<TimelineFilters | null>(null)
-const busy = ref(false)
-const pageError = ref('')
-const rangeError = ref('')
+const editing = ref(false)
+const editTitle = ref('')
+const editSummary = ref('')
+const savingEdit = ref(false)
 
-// 时间线横跨三个模块，标签按用户视角命名：知识资料属于知识库。
-const timelineKindLabels: Record<EntryKind, string> = { journal: '日记', note: '知识库', memory: '记忆' }
-const entryKinds: EntryKind[] = ['journal', 'note', 'memory']
-const hasAppliedFilters = computed(() => Boolean(
-  applied.value &&
-  (
-    applied.value.memory_type || applied.value.kind || applied.value.entity_id ||
-    applied.value.date_from || applied.value.date_to || applied.value.q ||
-    applied.value.tag
-  ),
-))
-const entityUnavailable = computed(() => !entityLoading.value && !entities.value.length && Boolean(entityError.value))
+const CNY_MICRO_UNIT = 1_000_000
 
-let entityRequest = 0
-let pageRequest = 0
+const selected = computed(
+  () => timelines.value.find((item) => item.id === selectedId.value) ?? timelines.value[0] ?? null,
+)
+const autoOn = computed(() => settings.value?.auto ?? true)
 
-function entityLabel(item: Entity): string {
-  return `${item.name} · ${entityKinds[item.kind]} · ${item.id.slice(-8)}`
+function pad(value: number): string {
+  return String(value).padStart(2, '0')
 }
 
-function entityOrigin(item: Entity): NamedEndpoint {
-  return { kind: 'entity', id: item.id, label: item.name, item_kind: item.kind }
+function isoDate(value: Date): string {
+  return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`
 }
 
-function itemOrigin(item: TimelineItem): NamedEndpoint {
-  return { kind: 'entry', id: item.id, label: entryDisplayTitle(item), item_kind: item.kind }
+function today(): string {
+  return isoDate(new Date())
 }
 
-function openEntityGraph(): void {
-  if (selectedEntity.value) graphOrigin.value = entityOrigin(selectedEntity.value)
-}
-
-function openItemGraph(item: TimelineItem): void {
-  graphOrigin.value = itemOrigin(item)
-}
-
-function openGraphEndpoint(endpoint: Endpoint): void {
-  if (endpoint.kind === 'entry') {
-    graphOrigin.value = null
-    openEntry(endpoint.id)
-    return
+const range = computed<{ start: string; end: string }>(() => {
+  const end = new Date()
+  if (preset.value === 'month') {
+    return { start: `${end.getFullYear()}-${pad(end.getMonth() + 1)}-01`, end: today() }
   }
-  graphOrigin.value = null
-  entityId.value = endpoint.id
-  if (!entities.value.some((item) => item.id === endpoint.id)) void loadEntities()
-  applyFilters()
-}
-
-function dateSourceLabel(item: TimelineItem): string {
-  return item.date_source === 'event' ? '事件日期' : '记录日期'
-}
-
-function displayTimelineDate(value: string): string {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
-  if (!match) return value
-  return `${match[1]}年${Number(match[2])}月${Number(match[3])}日`
-}
-
-function currentQuery(): TimelineFilters {
-  return {
-    kind: kind.value === 'all' ? null : kind.value,
-    memory_type: kind.value === 'memory' ? memoryType.value || null : null,
-    entity_id: entityId.value || null,
-    date_from: dateFrom.value || null,
-    date_to: dateTo.value || null,
-    q: eventKeyword.value.trim() || null,
-    tag: interestTag.value.trim() || null,
+  if (preset.value === 'custom') {
+    return { start: customStart.value || today(), end: customEnd.value || today() }
   }
-}
-
-function daysInMonth(year: number, month: number): number {
-  if (month === 2) {
-    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
-    return leap ? 29 : 28
-  }
-  return [4, 6, 9, 11].includes(month) ? 30 : 31
-}
-
-function shortcutYearValue(): number | null {
-  const raw = shortcutYear.value.trim()
-  const year = Number(raw)
-  if (!/^\d{4}$/.test(raw) || year < 1) {
-    rangeError.value = '年份需为 0001 至 9999 的四位数字。'
-    return null
-  }
-  return year
-}
-
-function setYearRange(): void {
-  const year = shortcutYearValue()
-  if (year === null) return
-  const value = String(year).padStart(4, '0')
-  dateFrom.value = `${value}-01-01`
-  dateTo.value = `${value}-12-31`
-  rangeError.value = ''
-}
-
-function setMonthRange(): void {
-  const year = shortcutYearValue()
-  if (year === null) return
-  const month = Number(shortcutMonth.value)
-  if (!Number.isInteger(month) || month < 1 || month > 12) {
-    rangeError.value = '请选择 1 至 12 月。'
-    return
-  }
-  const prefix = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}`
-  dateFrom.value = `${prefix}-01`
-  dateTo.value = `${prefix}-${String(daysInMonth(year, month)).padStart(2, '0')}`
-  rangeError.value = ''
-}
-
-async function loadEntities(): Promise<void> {
-  const ticket = ++entityRequest
-  entityError.value = ''
-  entityLoading.value = true
-  try {
-    const result = await listEntities()
-    if (ticket !== entityRequest) return
-    entities.value = result
-    if (entityId.value && !result.some((item) => item.id === entityId.value)) {
-      entityId.value = ''
-    }
-  } catch (reason) {
-    if (ticket === entityRequest) {
-      entityError.value = `无法读取实体列表：${relationshipError(reason)}`
-    }
-  } finally {
-    if (ticket === entityRequest) entityLoading.value = false
-  }
-}
-
-async function loadFirstPage(query: TimelineFilters): Promise<void> {
-  const ticket = ++pageRequest
-  applied.value = query
-  items.value = []
-  nextOffset.value = null
-  pageError.value = ''
-  busy.value = true
-  try {
-    const page = await timelineEntries({ ...query, offset: 0 })
-    if (ticket !== pageRequest) return
-    items.value = page.results
-    nextOffset.value = page.next_offset
-  } catch {
-    if (ticket !== pageRequest) return
-    pageError.value = '无法读取时间线，请重试。'
-  } finally {
-    if (ticket === pageRequest) busy.value = false
-  }
-}
-
-async function loadMore(): Promise<void> {
-  const query = applied.value
-  const offset = nextOffset.value
-  if (!query || offset === null || busy.value) return
-
-  const ticket = ++pageRequest
-  pageError.value = ''
-  busy.value = true
-  try {
-    const page = await timelineEntries({ ...query, offset })
-    if (ticket !== pageRequest) return
-    items.value = [...items.value, ...page.results]
-    nextOffset.value = page.next_offset
-  } catch {
-    if (ticket === pageRequest) pageError.value = '加载更多条目失败，请重试。'
-  } finally {
-    if (ticket === pageRequest) busy.value = false
-  }
-}
-
-function applyFilters(): void {
-  if (dateFrom.value && dateTo.value && dateFrom.value > dateTo.value) {
-    rangeError.value = '开始日期不能晚于结束日期。'
-    void nextTick(() => dateToInput.value?.focus())
-    return
-  }
-  rangeError.value = ''
-  void loadFirstPage(currentQuery())
-}
-
-function resetFilters(): void {
-  entityId.value = ''
-  kind.value = 'all'
-  memoryType.value = ''
-  eventKeyword.value = ''
-  interestTag.value = ''
-  dateFrom.value = ''
-  dateTo.value = ''
-  shortcutYear.value = ''
-  shortcutMonth.value = ''
-  rangeError.value = ''
-  void loadFirstPage(currentQuery())
-}
-
-function retryResults(): void {
-  if (items.value.length && nextOffset.value !== null) {
-    void loadMore()
-  } else if (applied.value) {
-    void loadFirstPage(applied.value)
-  } else {
-    applyFilters()
-  }
-}
-
-function openEntry(id: string): void {
-  dialog.value?.close()
-  emit('openEntry', id)
-}
-
-watch([dateFrom, dateTo, shortcutYear, shortcutMonth], () => {
-  if (rangeError.value) rangeError.value = ''
+  const start = new Date(end)
+  start.setDate(start.getDate() - 6)
+  return { start: isoDate(start), end: today() }
 })
+
+function formatAmount(value: number): string {
+  return new Intl.NumberFormat('zh-CN', {
+    style: 'currency',
+    currency: 'CNY',
+    currencyDisplay: 'narrowSymbol',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(value / CNY_MICRO_UNIT)
+}
+
+function reason(cause: unknown): string {
+  if (isWorkspaceError(cause, 'SUMMARY_BUDGET_EXCEEDED')) return '可用额度不足，请在「设置 → 模型与预算」调整预算后重试。'
+  if (isWorkspaceError(cause, 'SUMMARY_CLOUD_CONFIG_UNAVAILABLE')) return '还没有配置可用的模型，请先在「设置 → 模型与预算」完成配置。'
+  if (isWorkspaceError(cause, 'TIMELINE_INVALID_RESPONSE')) return '模型返回的时间线内容无法解析，请稍后重试。'
+  if (isWorkspaceError(cause, 'TIMELINE_SOURCES_CHANGED')) return '所选时间段内的日记刚刚有变化，请重新预览。'
+  if (isWorkspaceError(cause, 'TIMELINE_NO_ENTRIES')) return '这段时间没有可整理的普通日记。'
+  if (isWorkspaceError(cause, 'SUMMARY_UNCERTAIN')) return '这次请求是否已扣费无法确认，请稍后刷新预算再重试。'
+  return cause instanceof Error ? cause.message : '操作失败，请稍后重试。'
+}
+
+async function load(): Promise<void> {
+  loading.value = true
+  error.value = ''
+  try {
+    const result = await loadEventTimelines()
+    timelines.value = result.timelines
+    settings.value = result.settings
+    if (selectedId.value && !result.timelines.some((t) => t.id === selectedId.value)) {
+      selectedId.value = result.timelines[0]?.id ?? null
+    } else if (!selectedId.value && result.timelines.length > 0) {
+      selectedId.value = result.timelines[0].id
+    }
+  } catch (cause) {
+    error.value = reason(cause)
+  } finally {
+    loading.value = false
+  }
+}
+
+async function toggleAuto(): Promise<void> {
+  if (savingAuto.value) return
+  savingAuto.value = true
+  error.value = ''
+  try {
+    const res = await saveTimelineSettings(!autoOn.value)
+    settings.value = res.settings
+    notice.value = res.settings.auto ? '已开启每周自动整理时间线。' : '已暂停每周自动整理时间线。'
+  } catch (cause) {
+    error.value = reason(cause)
+  } finally {
+    savingAuto.value = false
+  }
+}
+
+async function runPreview(): Promise<void> {
+  error.value = ''
+  notice.value = ''
+  try {
+    preview.value = await previewEventTimeline(range.value.start, range.value.end)
+    previewOpen.value = true
+  } catch (cause) {
+    error.value = reason(cause)
+  }
+}
+
+async function confirmGenerate(): Promise<void> {
+  if (generating.value) return
+  generating.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await generateEventTimeline(range.value.start, range.value.end)
+    timelines.value = res.timelines
+    settings.value = res.settings
+    previewOpen.value = false
+    preview.value = null
+    if (!selectedId.value && res.timelines.length > 0) selectedId.value = res.timelines[0].id
+    const { created_timelines, updated_timelines, added_nodes } = res.result
+    notice.value =
+      added_nodes > 0
+        ? `整理完成：新增 ${created_timelines} 条时间线、更新 ${updated_timelines} 条，共记录 ${added_nodes} 个事件节点。`
+        : '这段日记里没有需要新增的事件节点。'
+  } catch (cause) {
+    error.value = reason(cause)
+  } finally {
+    generating.value = false
+  }
+}
+
+function startEdit(): void {
+  if (!selected.value) return
+  editTitle.value = selected.value.title
+  editSummary.value = selected.value.summary
+  editing.value = true
+}
+
+async function saveEdit(): Promise<void> {
+  if (!selected.value || savingEdit.value || !editTitle.value.trim()) return
+  savingEdit.value = true
+  error.value = ''
+  try {
+    await updateEventTimeline(selected.value.id, editTitle.value.trim(), editSummary.value.trim())
+    editing.value = false
+    await load()
+  } catch (cause) {
+    error.value = reason(cause)
+  } finally {
+    savingEdit.value = false
+  }
+}
+
+async function removeTimeline(id: string): Promise<void> {
+  error.value = ''
+  try {
+    await deleteEventTimeline(id)
+    if (selectedId.value === id) selectedId.value = null
+    editing.value = false
+    await load()
+  } catch (cause) {
+    error.value = reason(cause)
+  }
+}
+
+async function removeNode(nodeId: string): Promise<void> {
+  error.value = ''
+  try {
+    await deleteEventTimelineNode(nodeId)
+    await load()
+  } catch (cause) {
+    error.value = reason(cause)
+  }
+}
+
+function openSource(entryId: string | null): void {
+  if (!entryId) return
+  emit('openEntry', entryId)
+}
+
+function close(): void {
+  emit('close')
+}
 
 onMounted(() => {
+  const end = new Date()
+  const start = new Date(end)
+  start.setDate(start.getDate() - 6)
+  customStart.value = isoDate(start)
+  customEnd.value = isoDate(end)
   showPage(dialog.value)
-  void loadEntities()
-  void loadFirstPage(currentQuery())
-})
-onBeforeUnmount(() => {
-  entityRequest += 1
-  pageRequest += 1
+  void load()
 })
 </script>
 
@@ -281,351 +229,334 @@ onBeforeUnmount(() => {
     <dialog
       ref="dialog"
       class="confirmation-dialog timeline-dialog"
-      aria-labelledby="timeline-dialog-title"
-      @close="emit('close')"
+      aria-labelledby="timeline-page-title"
+      @close="close"
     >
-      <header class="dialog__header">
-        <h2 id="timeline-dialog-title">个人时间线</h2>
-        <button type="button" class="button" @click="dialog?.close()">关闭</button>
-      </header>
+    <header class="dialog__header timeline-header">
+      <div>
+        <h2 id="timeline-page-title">事件时间线</h2>
+        <p class="timeline-subtitle">每周自动从普通日记中梳理相关事件，追加到已有脉络或建立新脉络。</p>
+      </div>
+      <div class="timeline-header-actions">
+        <button type="button" class="button" :disabled="savingAuto" @click="toggleAuto">
+          {{ autoOn ? '每周自动整理：开' : '每周自动整理：关' }}
+        </button>
+        <button type="button" class="button" @click="close">返回</button>
+      </div>
+    </header>
 
-      <div class="timeline-layout">
-        <form class="timeline-filters" aria-label="时间线筛选" @submit.prevent="applyFilters">
-          <div class="timeline-tabs">
-            <button type="button" class="button" :aria-pressed="kind === 'all'" @click="resetFilters">全部</button>
-            <button v-for="value in entryKinds" :key="value" class="button" type="button" :aria-pressed="kind === value"
-              @click="kind = value; memoryType = ''; applyFilters()">{{ timelineKindLabels[value] }}</button>
-            <button type="button" class="command-button" :aria-expanded="advanced" @click="advanced = !advanced">
-              <NavIcon name="search" />{{ advanced ? '收起筛选' : '更多筛选' }}
+    <div class="timeline-toolbar">
+      <div class="timeline-presets" role="group" aria-label="整理范围">
+        <button type="button" :aria-pressed="preset === 'week'" @click="preset = 'week'">近一周</button>
+        <button type="button" :aria-pressed="preset === 'month'" @click="preset = 'month'">本月</button>
+        <button type="button" :aria-pressed="preset === 'custom'" @click="preset = 'custom'">自定义</button>
+      </div>
+      <div v-if="preset === 'custom'" class="timeline-custom-range">
+        <input v-model="customStart" type="date" aria-label="开始日期" />
+        <span>至</span>
+        <input v-model="customEnd" type="date" aria-label="结束日期" />
+      </div>
+      <button type="button" class="button button--primary" :disabled="generating" @click="runPreview">
+        整理这段日记
+      </button>
+    </div>
+
+    <p v-if="error" class="timeline-alert timeline-alert--error" role="alert">{{ error }}</p>
+    <p v-if="notice" class="timeline-alert timeline-alert--info" role="status">{{ notice }}</p>
+
+    <section v-if="previewOpen && preview" class="timeline-preview">
+      <header class="timeline-preview-head">
+        <strong>整理预览（{{ preview.start }} 至 {{ preview.end }}）</strong>
+        <button type="button" class="button" @click="previewOpen = false">取消</button>
+      </header>
+      <p>
+        将发送 <strong>{{ preview.entry_count }}</strong> 篇普通日记（约 {{ preview.characters }} 字），
+        已跳过 <strong>{{ preview.private_count }}</strong> 篇私密日记；
+        参考当前 <strong>{{ preview.existing_timeline_count }}</strong> 条已有时间线。
+      </p>
+      <p class="timeline-preview-meta">
+        模型：{{ preview.model }} · 预估费用约 {{ formatAmount(preview.estimated_microusd) }}
+      </p>
+      <p v-if="!preview.configured" class="timeline-alert timeline-alert--error">
+        还没有配置可用的模型，请先在「设置 → 模型与预算」完成配置。
+      </p>
+      <p v-else-if="preview.entry_count === 0" class="timeline-alert timeline-alert--info">
+        这段时间没有可整理的普通日记。
+      </p>
+      <div class="timeline-preview-actions">
+        <button
+          type="button"
+          class="button button--primary"
+          :disabled="generating || !preview.configured || preview.entry_count === 0"
+          @click="confirmGenerate"
+        >
+          {{ generating ? '正在整理…' : '确认整理' }}
+        </button>
+      </div>
+    </section>
+
+    <div class="timeline-body">
+      <aside class="timeline-list">
+        <p v-if="loading" class="timeline-empty">正在读取事件时间线…</p>
+        <p v-else-if="!timelines.length" class="timeline-empty">
+          还没有事件时间线。点击上方「整理这段日记」生成第一批事件脉络。
+        </p>
+        <ul v-else>
+          <li v-for="item in timelines" :key="item.id">
+            <button
+              type="button"
+              :aria-current="selected?.id === item.id ? 'true' : undefined"
+              @click="selectedId = item.id; editing = false"
+            >
+              <strong>{{ item.title }}</strong>
+              <small>
+                {{ item.node_count }} 个节点
+                <template v-if="item.start_date"> · {{ item.start_date }}</template>
+              </small>
             </button>
-          </div>
-          <div class="timeline-shortcuts" role="group" aria-label="按年份或月份设置日期范围">
-            <label class="timeline-field">
-              <span>年份</span>
-              <input
-                v-model.trim="shortcutYear"
-                type="text"
-                inputmode="numeric"
-                maxlength="4"
-                autocomplete="off"
-                placeholder="如 2026"
-                @keydown.enter.prevent="setYearRange"
-              />
+          </li>
+        </ul>
+      </aside>
+
+      <main class="timeline-detail">
+        <template v-if="selected">
+          <div v-if="editing" class="timeline-edit-form">
+            <label>
+              <span>时间线标题</span>
+              <input v-model="editTitle" type="text" maxlength="80" />
             </label>
-            <label class="timeline-field">
-              <span>月份</span>
-              <select v-model="shortcutMonth">
-                <option value="">选择月份</option>
-                <option v-for="month in 12" :key="month" :value="String(month)">{{ month }} 月</option>
-              </select>
+            <label>
+              <span>一句话概要</span>
+              <textarea v-model="editSummary" rows="2" maxlength="200" />
             </label>
-            <div class="timeline-shortcut-actions">
-              <button type="button" class="button" @click="setYearRange">设为全年</button>
-              <button type="button" class="button" @click="setMonthRange">设为该月</button>
+            <div class="timeline-edit-actions">
+              <button type="button" class="button button--primary" :disabled="savingEdit" @click="saveEdit">保存</button>
+              <button type="button" class="button" @click="editing = false">取消</button>
             </div>
           </div>
+          <header v-else class="timeline-detail-head">
+            <div>
+              <h3>{{ selected.title }}</h3>
+              <p v-if="selected.summary">{{ selected.summary }}</p>
+            </div>
+            <div class="timeline-detail-actions">
+              <button type="button" class="button" @click="startEdit">编辑</button>
+              <button type="button" class="button" @click="removeTimeline(selected.id)">删除时间线</button>
+            </div>
+          </header>
 
-          <div v-show="advanced" class="timeline-fields">
-            <label class="timeline-field">
-              <span>实体</span>
-              <select
-                v-model="entityId"
-                :disabled="entityLoading || entityUnavailable"
-                :aria-busy="entityLoading"
-              >
-                <option value="">全部实体</option>
-                <option v-for="item in entities" :key="item.id" :value="item.id">
-                  {{ entityLabel(item) }}
-                </option>
-              </select>
-            </label>
-            <label class="timeline-field">
-              <span>条目类型</span>
-              <select v-model="kind">
-                <option value="all">全部类型</option>
-                <option v-for="value in entryKinds" :key="value" :value="value">
-                  {{ timelineKindLabels[value] }}
-                </option>
-              </select>
-            </label>
-            <label v-if="kind === 'memory'" class="timeline-field">
-              <span>记忆类型</span>
-              <select v-model="memoryType">
-                <option value="">全部记忆类型</option>
-                <option v-for="(label, value) in memoryTypeLabels" :key="value" :value="value">{{ label }}</option>
-              </select>
-            </label>
-            <label class="timeline-field">
-              <span>事件关键词</span>
-              <input
-                v-model="eventKeyword"
-                type="search"
-                maxlength="256"
-                autocomplete="off"
-                placeholder="标题或正文"
-              />
-            </label>
-            <label class="timeline-field">
-              <span>兴趣标签</span>
-              <input
-                v-model="interestTag"
-                type="text"
-                maxlength="64"
-                autocomplete="off"
-                placeholder="精确标签"
-              />
-            </label>
-            <label class="timeline-field">
-              <span>开始日期</span>
-              <input
-                v-model="dateFrom"
-                type="date"
-                :aria-invalid="rangeError ? 'true' : undefined"
-                :aria-describedby="rangeError ? 'timeline-range-error' : undefined"
-              />
-            </label>
-            <label class="timeline-field">
-              <span>结束日期</span>
-              <input
-                ref="dateToInput"
-                v-model="dateTo"
-                type="date"
-                :aria-invalid="rangeError ? 'true' : undefined"
-                :aria-describedby="rangeError ? 'timeline-range-error' : undefined"
-              />
-            </label>
-          </div>
-
-          <p v-if="entityLoading" class="timeline-status" role="status">正在读取实体…</p>
-          <div v-else-if="entityError" class="timeline-entity-error">
-            <p class="timeline-error" role="alert">{{ entityError }}</p>
-            <button type="button" class="button" @click="loadEntities">重试读取实体</button>
-          </div>
-          <p v-if="rangeError" id="timeline-range-error" class="timeline-error" role="alert">
-            {{ rangeError }}
-          </p>
-
-          <div v-show="advanced" class="timeline-actions">
-            <button type="submit" class="button button--primary" :disabled="busy">应用</button>
-            <button type="button" class="button" :disabled="busy" @click="resetFilters">清空</button>
-            <button
-              v-if="!hideGraph"
-              type="button"
-              class="button"
-              :disabled="busy || !selectedEntity"
-              @click="openEntityGraph"
-            >
-              查看实体图谱
-            </button>
-          </div>
-        </form>
-
-        <div class="timeline-results" :aria-busy="busy">
-          <p v-if="busy && !items.length" class="timeline-status" role="status">正在读取时间线…</p>
-          <div v-else-if="pageError && !items.length" class="timeline-message" role="alert">
-            <p>{{ pageError }}</p>
-            <button type="button" class="button" @click="retryResults">重试</button>
-          </div>
-          <p v-else-if="!items.length" class="timeline-message" role="status">
-            {{ hasAppliedFilters ? '没有符合筛选条件的时间线条目。' : '时间线暂无条目。' }}
-          </p>
-
-          <ol v-if="items.length" class="timeline-list">
-            <li v-for="item in items" :key="item.id">
-              <button
-                type="button"
-                class="timeline-row"
-                :title="entryDisplayTitle(item)"
-                @click="openEntry(item.id)"
-              >
-                <time class="timeline-date" :datetime="item.timeline_date">{{ displayTimelineDate(item.timeline_date) }}</time>
-                <span class="timeline-text"><NavIcon :name="item.kind" />
-                  <span class="timeline-title">{{ entryDisplayTitle(item) }}</span>
-                  <span class="timeline-meta">
-                    <span>{{ dateSourceLabel(item) }}</span>
-                    <span>{{ entryTypeLabel(item) }}</span>
-                    <span v-if="item.private">私密</span>
-                  </span>
-                </span>
-              </button>
-              <button
-                v-if="!hideGraph"
-                type="button"
-                class="button timeline-graph"
-                :aria-label="`查看${entryDisplayTitle(item)}的知识图谱`"
-                @click="openItemGraph(item)"
-              >
-                图谱
-              </button>
+          <p v-if="!selected.nodes.length" class="timeline-empty">这条时间线还没有节点。</p>
+          <ol v-else class="timeline-rail">
+            <li v-for="node in selected.nodes" :key="node.id" class="timeline-node">
+              <time :datetime="node.date">{{ node.date }}</time>
+              <div class="timeline-node-card">
+                <div class="timeline-node-head">
+                  <strong>{{ node.title }}</strong>
+                  <button type="button" class="timeline-node-remove" @click="removeNode(node.id)">删除</button>
+                </div>
+                <p v-if="node.detail" class="timeline-node-detail">{{ node.detail }}</p>
+                <button
+                  v-if="node.source_entry_id && node.source_available"
+                  type="button"
+                  class="timeline-node-source"
+                  @click="openSource(node.source_entry_id)"
+                >
+                  查看原日记：{{ node.source_title || node.date }}
+                </button>
+              </div>
             </li>
           </ol>
-
-          <div v-if="items.length && pageError" class="timeline-message" role="alert">
-            <p>{{ pageError }}</p>
-            <button type="button" class="button" @click="retryResults">重试</button>
-          </div>
-          <button
-            v-if="items.length && nextOffset !== null && !pageError"
-            type="button"
-            class="button timeline-more"
-            :disabled="busy"
-            @click="loadMore"
-          >
-            {{ busy ? '正在加载…' : '加载更多' }}
-          </button>
-        </div>
-      </div>
-    </dialog>
-
-    <RelationGraph
-      v-if="graphOrigin && !hideGraph"
-      :origin="graphOrigin"
-      :hide-timeline="true"
-      @close="graphOrigin = null"
-      @open="openGraphEndpoint"
-    />
+        </template>
+        <p v-else-if="!loading" class="timeline-empty">选择左侧一条时间线查看详情。</p>
+      </main>
+    </div>
+  </dialog>
   </Teleport>
 </template>
 
-<style>
-.confirmation-dialog.timeline-dialog {
-  width: min(760px, calc(100vw - 2rem));
-  max-height: calc(100dvh - 2rem);
-}
-.timeline-dialog[open] {
+<style scoped>
+.timeline-page,
+.timeline-dialog {
   display: flex;
   flex-direction: column;
-}
-.timeline-dialog .dialog__header { flex-shrink: 0; }
-.timeline-layout {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
+  height: 100%;
   min-height: 0;
+  background: var(--paper, var(--surface));
 }
-.timeline-filters {
-  flex: none;
-  padding: .8rem 1rem .7rem;
-  border-bottom: 1px solid var(--line);
-}
-.timeline-fields,
-.timeline-shortcuts {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: end;
-  gap: .55rem .75rem;
-}
-.timeline-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 10px; }
-.timeline-text > svg { float: left; width: 34px; height: 34px; padding: 8px; border-radius: 10px; margin-right: 12px; background: var(--active); color: var(--accent); }
-.timeline-shortcuts { margin-bottom: .55rem; }
-.timeline-shortcuts .timeline-field { flex: 0 1 8rem; }
-.timeline-shortcut-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: end;
-  gap: .4rem;
-}
-.timeline-field {
-  display: grid;
-  flex: 1 1 10rem;
-  gap: .25rem;
-  min-width: 0;
-}
-.timeline-field span { color: var(--muted); font-size: 12px; }
-.timeline-field :is(select, input) {
-  width: 100%;
-  min-width: 0;
-  min-height: 32px;
-  padding: 3px 7px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--surface);
-}
-.timeline-field input[aria-invalid="true"] { border-color: var(--error); }
-.timeline-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: .5rem;
-  margin-top: .7rem;
-}
-.timeline-entity-error {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: .4rem .7rem;
-  margin-top: .55rem;
-}
-.timeline-status { margin: .45rem 0 0; color: var(--muted); font-size: 13px; }
-.timeline-error { margin: .45rem 0 0; color: var(--error); font-size: 13px; }
-.timeline-entity-error .timeline-error { margin: 0; }
-.timeline-results {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  padding: .35rem 1rem .9rem;
-  scrollbar-gutter: stable;
-}
-.timeline-list { margin: 0; padding: 0; list-style: none; }
-.timeline-list > li {
-  display: flex;
-  align-items: center;
-  gap: .45rem;
-}
-.timeline-list > li .timeline-row { flex: 1; min-width: 0; }
-.timeline-graph { flex: none; font-size: 12px; }
-.timeline-row {
-  display: grid;
-  grid-template-columns: 7.6rem minmax(0, 1fr);
-  gap: .75rem;
-  width: 100%;
-  padding: .62rem .3rem;
-  border: 0;
-  border-bottom: 1px solid var(--line);
-  background: transparent;
-  color: inherit;
-  text-align: start;
-  border-radius: 3px;
-}
-.timeline-row:hover { background: var(--hover); }
-.timeline-row:focus-visible { outline-offset: -3px; }
-.timeline-date {
-  color: var(--muted);
-  font-size: 13px;
-  font-variant-numeric: tabular-nums;
-}
-.timeline-text { display: grid; gap: .25rem; min-width: 0; }
-.timeline-title {
+.timeline-dialog {
+  width: min(1080px, calc(100vw - 2rem));
+  height: min(760px, calc(100dvh - 2rem));
+  max-height: none;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 13px;
-  font-weight: 550;
 }
-.timeline-meta {
+.timeline-header {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: .35rem .8rem;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--line);
+}
+.timeline-header h2 { margin: 0; font: 600 18px/1.3 var(--serif); }
+.timeline-subtitle { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
+.timeline-header-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.timeline-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 22px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+.timeline-presets { display: flex; gap: 6px; }
+.timeline-presets button {
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--paper);
   color: var(--muted);
   font-size: 12px;
 }
-.timeline-message {
-  margin: .75rem 0;
-  padding: .7rem .8rem;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  background: var(--sidebar);
+.timeline-presets button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--active);
+  color: var(--accent);
+  font-weight: 600;
 }
-.timeline-message p { margin: 0 0 .55rem; overflow-wrap: anywhere; }
-.timeline-message p:last-child { margin-bottom: 0; }
-.timeline-more { margin: .7rem auto 0; color: var(--accent); }
-@media (max-width: 600px) {
-  .timeline-layout { display: block; overflow: auto; }
-  .timeline-fields,
-  .timeline-shortcuts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .timeline-shortcuts .timeline-field { flex: none; }
-  .timeline-shortcut-actions { grid-column: 1 / -1; }
-  .timeline-results { overflow: visible; }
-  .timeline-row { grid-template-columns: minmax(0, 1fr); gap: .2rem; }
+.timeline-custom-range { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.timeline-custom-range input {
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--paper);
+  color: var(--text);
+}
+.timeline-alert { margin: 10px 22px 0; padding: 9px 12px; border-radius: 8px; font-size: 12px; }
+.timeline-alert--error { border: 1px solid var(--error-line); background: var(--error-bg); color: var(--error); }
+.timeline-alert--info { border: 1px solid var(--line); background: var(--panel); color: var(--text); }
+.timeline-preview {
+  margin: 12px 22px 0;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  font-size: 12px;
+}
+.timeline-preview-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.timeline-preview p { margin: 4px 0; line-height: 1.6; }
+.timeline-preview-meta { color: var(--muted); }
+.timeline-preview-actions { margin-top: 10px; display: flex; gap: 8px; }
+.timeline-body {
+  display: grid;
+  flex: 1;
+  min-height: 0;
+  grid-template-columns: 260px minmax(0, 1fr);
+}
+.timeline-list {
+  min-height: 0;
+  overflow: auto;
+  padding: 14px 12px;
+  border-right: 1px solid var(--line);
+  background: var(--panel);
+}
+.timeline-list ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.timeline-list button {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+.timeline-list button:hover { background: color-mix(in srgb, var(--paper) 65%, transparent); }
+.timeline-list button[aria-current="true"] {
+  border-color: var(--line);
+  background: var(--paper);
+  color: var(--accent);
+  box-shadow: var(--shadow-sm);
+}
+.timeline-list strong { display: block; font: 600 14px/1.4 var(--serif); }
+.timeline-list small { display: block; margin-top: 3px; color: var(--faint); font-size: 11px; }
+.timeline-detail { min-height: 0; overflow: auto; padding: 24px clamp(20px, 4vw, 48px) 36px; }
+.timeline-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 22px;
+}
+.timeline-detail-head h3 { margin: 0 0 6px; font: 600 22px/1.35 var(--serif); }
+.timeline-detail-head p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.65; }
+.timeline-detail-actions { display: flex; gap: 8px; }
+.timeline-edit-form { display: grid; gap: 10px; max-width: 560px; margin-bottom: 20px; }
+.timeline-edit-form label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+.timeline-edit-form input,
+.timeline-edit-form textarea {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+}
+.timeline-edit-actions { display: flex; gap: 8px; }
+.timeline-rail {
+  position: relative;
+  display: grid;
+  gap: 14px;
+  margin: 0 0 0 8px;
+  padding: 0 0 0 24px;
+  border-left: 1px solid var(--line-strong);
+  list-style: none;
+}
+.timeline-node { position: relative; display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 12px; }
+.timeline-node::before {
+  position: absolute;
+  top: 8px;
+  left: -29px;
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--paper);
+  border-radius: 50%;
+  background: var(--warm);
+  box-shadow: 0 0 0 1px var(--warm);
+  content: "";
+}
+.timeline-node time { padding-top: 4px; color: var(--faint); font-size: 12px; }
+.timeline-node-card {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+.timeline-node-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.timeline-node-head strong { font: 600 14px/1.45 var(--serif); }
+.timeline-node-remove {
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+  font-size: 11px;
+}
+.timeline-node-remove:hover { color: var(--error); }
+.timeline-node-detail { margin: 6px 0 0; color: var(--muted); font-size: 12px; line-height: 1.65; }
+.timeline-node-source {
+  margin-top: 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  text-decoration: underline;
+}
+.timeline-empty { color: var(--muted); font-size: 12px; }
+@media (max-width: 760px) {
+  .timeline-body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
+  .timeline-list { max-height: 180px; border-right: 0; border-bottom: 1px solid var(--line); }
+  .timeline-node { grid-template-columns: 1fr; gap: 4px; }
 }
 </style>

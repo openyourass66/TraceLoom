@@ -3,11 +3,8 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   entryDisplayTitle,
   entryTypeLabel,
-  getAutomaticOrganization,
   materialContentUrl,
-  pendingReviews,
   type EntrySummary,
-  type PendingReview,
 } from './workspace'
 import NavIcon from './NavIcon.vue'
 
@@ -38,11 +35,7 @@ const emit = defineEmits<{
 }>()
 
 const now = ref(new Date())
-const pending = ref<PendingReview[]>([])
-const pendingOrganization = ref<number | null>(null)
-const reviewError = ref(false)
 const loaded = ref(false)
-let request = 0
 
 const dateLabel = computed(() =>
   new Intl.DateTimeFormat('zh-CN', { dateStyle: 'full' }).format(now.value),
@@ -62,17 +55,10 @@ const counts = computed(() => {
   return result
 })
 const archivedCount = computed(() => (props.archived?.journal ?? 0) + (props.archived?.note ?? 0))
-const pendingCount = computed(() => pending.value.length + (pendingOrganization.value ?? 0))
-const pendingHeadline = computed(() => {
-  const first = pending.value[0]
-  if (!first) return ''
-  if (!first.source) return '有一条待确认记忆需要重新核对来源'
-  return first.private ? '有一条私密待确认记忆' : first.title
-})
 const recentKnowledge = computed(() => props.entries.filter(entry => entry.kind === 'note').slice(0, 4))
 const recentJournals = computed(() => props.entries.filter(entry => entry.kind === 'journal').slice(0, 4))
 const hasAnyMetrics = computed(() =>
-  counts.value.journal + counts.value.note + counts.value.memory + archivedCount.value + pendingCount.value > 0,
+  counts.value.journal + counts.value.note + counts.value.memory + archivedCount.value > 0,
 )
 const recentFeed = computed(() => {
   const resumeId = props.resumeEntry?.id
@@ -101,26 +87,6 @@ function dayNumber(value: string): string {
 }
 
 async function refreshReviews(): Promise<void> {
-  const ticket = ++request
-  loaded.value = false
-  reviewError.value = false
-  pending.value = []
-  pendingOrganization.value = null
-  if (!props.ready || props.loading) return
-
-  const [reviewResult, organizationResult] = await Promise.allSettled([
-    pendingReviews(),
-    getAutomaticOrganization(0),
-  ])
-  if (ticket !== request) return
-
-  if (reviewResult.status === 'fulfilled') pending.value = reviewResult.value ?? []
-  if (organizationResult.status === 'fulfilled') {
-    pendingOrganization.value = organizationResult.value.records.filter(record =>
-      record.status === 'ready' || record.status === 'failed',
-    ).length
-  }
-  reviewError.value = reviewResult.status === 'rejected' && organizationResult.status === 'rejected'
   loaded.value = true
 }
 
@@ -132,7 +98,6 @@ onMounted(() => {
   timer = window.setInterval(() => { now.value = new Date() }, 60_000)
 })
 onBeforeUnmount(() => {
-  request++
   if (timer !== undefined) window.clearInterval(timer)
 })
 </script>
@@ -162,11 +127,7 @@ onBeforeUnmount(() => {
         <div v-if="hasAnyMetrics" class="home-metrics" aria-label="资料库真实统计">
           <div class="home-metric"><strong>{{ counts.journal }}</strong><span>生活日记</span></div>
           <div class="home-metric"><strong>{{ counts.note }}</strong><span>知识资料</span></div>
-          <div class="home-metric"><strong>{{ counts.memory }}</strong><span>长期记忆</span></div>
           <div class="home-metric"><strong>{{ archivedCount }}</strong><span>已归档</span></div>
-          <button type="button" class="home-metric home-metric--action" @click="emit('review')">
-            <strong>{{ loaded ? pendingCount : '—' }}</strong><span>待确认</span>
-          </button>
         </div>
       </section>
 
@@ -256,35 +217,12 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <section class="home-panel home-pending" aria-labelledby="home-pending-title">
-          <div class="home-pending__head">
-            <div><h2 id="home-pending-title">待你确认</h2></div>
-            <span>{{ loaded ? pendingCount : '—' }} 条</span>
-          </div>
-          <p v-if="reviewError" role="alert">待确认内容读取失败。<button type="button" @click="refreshReviews">重试</button></p>
-          <template v-else-if="pending.length">
-            <strong>{{ pendingHeadline }}</strong>
-            <p>待确认记忆会保留原文和来源，只有确认后才会成为正式记忆。</p>
-            <button type="button" class="home-action" @click="emit('review')">查看并确认</button>
-          </template>
-          <template v-else-if="pendingOrganization">
-            <strong>{{ pendingOrganization }} 条整理建议待查看</strong>
-            <p>自动整理结果不会覆盖原文，可以逐条核对、编辑、撤销或锁定。</p>
-            <button type="button" class="home-action" @click="emit('autoOrganize')">查看整理结果</button>
-          </template>
-          <template v-else>
-            <strong>{{ loaded ? '现在没有待确认的内容' : '正在读取…' }}</strong>
-            <p>新的待确认记忆和整理建议会连同原文、来源和隐私限制出现在这里。</p>
-          </template>
-        </section>
-
         <section class="home-panel home-quick-panel" aria-labelledby="home-quick-title">
           <header class="home-panel__heading">
             <div><h2 id="home-quick-title">继续往前</h2></div>
           </header>
           <div class="home-actions home-actions--grid">
-            <button type="button" class="home-action" @click="emit('timeline')"><NavIcon name="timeline" />时间线</button>
-            <button type="button" class="home-action" @click="emit('relations')"><NavIcon name="graph" />关系</button>
+            <button type="button" class="home-action" @click="emit('timeline')"><NavIcon name="timeline" />事件时间线</button>
             <button type="button" class="home-action" @click="emit('ask')"><NavIcon name="assistant" />问问知迹</button>
           </div>
           <p v-if="recentJournals.length" class="home-quick-note">

@@ -17,7 +17,6 @@ from bisect import bisect_left
 from datetime import date
 from typing import TYPE_CHECKING, Any, Literal
 
-from memory_types import MemoryType
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -219,14 +218,12 @@ class SearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     q: str = Field(default="", max_length=256)
-    memory_type: MemoryType | None = None
-    kind: Literal["note", "journal", "memory"] | None = None
+    kind: Literal["note", "journal"] | None = None
     date_from: str | None = None
     date_to: str | None = None
     tag: str | None = Field(default=None, max_length=64)
     category: str | None = Field(default=None, max_length=100)
     organization: Literal["active", "favorite", "archived"] | None = None
-    related: bool = False
     semantic: bool = False
     limit: int = Field(default=30, ge=1, le=50)
     offset: int = Field(default=0, ge=0, le=2_147_483_647)
@@ -252,8 +249,6 @@ class SearchRequest(BaseModel):
             and self.date_from > self.date_to
         ):
             raise ValueError("date_from must not be after date_to")
-        if self.related and self.semantic:
-            raise ValueError("semantic cannot be combined with related")
         return self
 
 
@@ -281,12 +276,9 @@ def create_search_router(workspace: Workspace) -> APIRouter:
             "limit": payload.limit + 1,
             "offset": payload.offset,
         }
-        visible_clauses = ["e.deleted_at IS NULL"]
+        visible_clauses = ["e.deleted_at IS NULL", "e.kind IN ('note', 'journal')"]
         filter_clauses: list[str] = []
         uses_fts = len(query_norm) >= 3 and "\0" not in query_norm
-        if payload.memory_type is not None:
-            filter_clauses.append("EXISTS (SELECT 1 FROM memory_types t WHERE t.entry_id = e.id AND t.memory_type = :memory_type)")
-            params["memory_type"] = payload.memory_type
         if payload.kind is not None:
             filter_clauses.append("e.kind = :kind")
             params["kind"] = payload.kind
@@ -315,11 +307,7 @@ def create_search_router(workspace: Workspace) -> APIRouter:
         if payload.organization == "archived":
             filter_clauses.append("EXISTS (SELECT 1 FROM entry_organization o WHERE o.entry_id = e.id AND o.archived = 1)")
         if payload.semantic and query_norm:
-            active_clauses = [
-                *visible_clauses,
-                "NOT EXISTS (SELECT 1 FROM memory_state m "
-                "WHERE m.entry_id = e.id AND m.forgotten_at IS NOT NULL)",
-            ]
+            active_clauses = [*visible_clauses]
             try:
                 with read_connection(workspace) as connection:
                     active_versions = {
@@ -382,7 +370,6 @@ def create_search_router(workspace: Workspace) -> APIRouter:
                     placeholders = ", ".join("?" for _ in page_ids)
                     rows = connection.execute(
                         f"SELECT {summary_columns}, "
-                        "(SELECT memory_type FROM memory_types WHERE entry_id = e.id) AS memory_type, "
                         f"substr(e.body, 1, {SNIPPET_LENGTH + 1}) AS snippet_source "
                         "FROM entries e "
                         f"WHERE e.id IN ({placeholders})",
@@ -431,108 +418,29 @@ def create_search_router(workspace: Workspace) -> APIRouter:
             if query_norm:
                 direct_clauses.append(literal_match)
 
-        if payload.related and query_norm:
-            # Seeds are every direct query hit, before metadata filters, so an
-            # associated entry can still match the requested filters.
-            seed_clauses = [
-                *visible_clauses,
-                "NOT EXISTS (SELECT 1 FROM memory_state m "
-                "WHERE m.entry_id = e.id AND m.forgotten_at IS NOT NULL)",
-            ]
-            if not uses_fts:
-                seed_clauses.append(literal_match)
-            seed_select = f"SELECT e.id AS id {source} WHERE {' AND '.join(seed_clauses)}"
-            association_sql = (
-                "SELECT id, 0 AS recall_rank, 'direct' AS recall_reason FROM seeds "
-                "UNION ALL "
-                "SELECT r.to_id AS id, 1 AS recall_rank, 'relation' AS recall_reason "
-                "FROM seeds sd JOIN relations r "
-                "ON r.from_kind = 'entry' AND r.from_id = sd.id "
-                "WHERE r.removed_at IS NULL AND r.to_kind = 'entry' "
-                "UNION ALL "
-                "SELECT r.from_id AS id, 1 AS recall_rank, 'relation' AS recall_reason "
-                "FROM seeds sd JOIN relations r "
-                "ON r.to_kind = 'entry' AND r.to_id = sd.id "
-                "WHERE r.removed_at IS NULL AND r.from_kind = 'entry' "
-                "UNION ALL "
-                "SELECT r.from_id AS id, 1 AS recall_rank, 'entity' AS recall_reason "
-                "FROM entities en JOIN relations r "
-                "ON r.to_kind = 'entity' AND r.to_id = en.id "
-                "WHERE en.archived_at IS NULL AND r.removed_at IS NULL "
-                "AND r.from_kind = 'entry' "
-                "AND instr(zhiji_normalize(en.name), :q) > 0 "
-                "UNION ALL "
-                "SELECT r.to_id AS id, 1 AS recall_rank, 'entity' AS recall_reason "
-                "FROM entities en JOIN relations r "
-                "ON r.from_kind = 'entity' AND r.from_id = en.id "
-                "WHERE en.archived_at IS NULL AND r.removed_at IS NULL "
-                "AND r.to_kind = 'entry' "
-                "AND instr(zhiji_normalize(en.name), :q) > 0 "
-                "UNION ALL "
-                "SELECT json_extract(src.value, '$.entry_id') AS id, "
-                "1 AS recall_rank, 'source' AS recall_reason "
-                "FROM seeds sd JOIN memory_state m ON m.entry_id = sd.id "
-                "JOIN json_each(m.sources) AS src "
-                "WHERE m.forgotten_at IS NULL "
-                "AND json_extract(src.value, '$.entry_id') IS NOT NULL "
-                "UNION ALL "
-                "SELECT m.entry_id AS id, 1 AS recall_rank, 'source' AS recall_reason "
-                "FROM memory_state m JOIN json_each(m.sources) AS src "
-                "JOIN seeds sd ON sd.id = json_extract(src.value, '$.entry_id') "
-                "WHERE m.forgotten_at IS NULL"
-            )
-            statement = (
-                "WITH seeds AS MATERIALIZED ("
-                f"{seed_select}), "
-                "candidates AS MATERIALIZED ("
-                "SELECT id, MIN(recall_rank) AS recall_rank, "
-                "MIN(recall_reason) AS recall_reason "
-                f"FROM ({association_sql}) GROUP BY id) "
-                f"SELECT {summary_columns}, "
-                "(SELECT memory_type FROM memory_types WHERE entry_id = e.id) AS memory_type, "
-                "c.recall_reason AS recall_reason, "
-                "CASE WHEN instr(s.title_norm, :q) > 0 THEN 0 "
-                "ELSE instr(s.body_norm, :q) - 1 END AS body_position, "
-                "CASE WHEN (c.recall_rank > 0 OR instr(s.title_norm, :q) > 0) AND s.has_nul = 0 "
-                f"THEN substr(e.body, 1, {SNIPPET_LENGTH + 1}) ELSE e.body END AS snippet_source "
-                "FROM candidates c JOIN entries e ON e.id = c.id "
-                "JOIN entry_search s ON s.entry_id = e.id "
-                f"WHERE {' AND '.join([*visible_clauses, *filter_clauses])} "
-                "AND NOT EXISTS (SELECT 1 FROM memory_state m "
-                "WHERE m.entry_id = e.id AND m.forgotten_at IS NOT NULL) "
-                "ORDER BY c.recall_rank ASC, (instr(s.title_norm, :q) > 0) DESC, "
-                "e.updated_at DESC, e.id ASC "
-                "LIMIT :limit OFFSET :offset"
-            )
-        else:
-            # Sort only the lightweight rows. Read excerpt sources for the selected page.
-            statement = (
-                "WITH hits AS MATERIALIZED ("
-                "SELECT e.id AS id, s.rowid AS projection_id, e.updated_at AS updated_at, "
-                "CASE WHEN :q <> '' AND instr(s.title_norm, :q) > 0 THEN 1 ELSE 0 END AS title_hit "
-                f"{source} "
-                f"WHERE {' AND '.join(direct_clauses)} "
-                "ORDER BY title_hit DESC, e.updated_at DESC, e.id ASC "
-                "LIMIT :limit OFFSET :offset) "
-                f"SELECT {summary_columns}, "
-                "(SELECT memory_type FROM memory_types WHERE entry_id = e.id) AS memory_type, "
-                "'direct' AS recall_reason, "
-                "CASE WHEN hits.title_hit = 1 OR :q = '' THEN 0 "
-                "ELSE instr(s.body_norm, :q) - 1 END AS body_position, "
-                "CASE WHEN (hits.title_hit = 1 OR :q = '') AND s.has_nul = 0 "
-                f"THEN substr(e.body, 1, {SNIPPET_LENGTH + 1}) ELSE e.body END AS snippet_source "
-                "FROM hits JOIN entries e ON e.id = hits.id "
-                "JOIN entry_search s ON s.rowid = hits.projection_id "
-                "ORDER BY hits.title_hit DESC, hits.updated_at DESC, hits.id ASC"
-            )
+        # Sort only the lightweight rows. Read excerpt sources for the selected page.
+        statement = (
+            "WITH hits AS MATERIALIZED ("
+            "SELECT e.id AS id, s.rowid AS projection_id, e.updated_at AS updated_at, "
+            "CASE WHEN :q <> '' AND instr(s.title_norm, :q) > 0 THEN 1 ELSE 0 END AS title_hit "
+            f"{source} "
+            f"WHERE {' AND '.join(direct_clauses)} "
+            "ORDER BY title_hit DESC, e.updated_at DESC, e.id ASC "
+            "LIMIT :limit OFFSET :offset) "
+            f"SELECT {summary_columns}, "
+            "'direct' AS recall_reason, "
+            "CASE WHEN hits.title_hit = 1 OR :q = '' THEN 0 "
+            "ELSE instr(s.body_norm, :q) - 1 END AS body_position, "
+            "CASE WHEN (hits.title_hit = 1 OR :q = '') AND s.has_nul = 0 "
+            f"THEN substr(e.body, 1, {SNIPPET_LENGTH + 1}) ELSE e.body END AS snippet_source "
+            "FROM hits JOIN entries e ON e.id = hits.id "
+            "JOIN entry_search s ON s.rowid = hits.projection_id "
+            "ORDER BY hits.title_hit DESC, hits.updated_at DESC, hits.id ASC"
+        )
         results: list[dict[str, Any]] = []
         has_more = False
         try:
             with read_connection(workspace) as connection:
-                if payload.related and query_norm:
-                    connection.create_function(
-                        "zhiji_normalize", 1, _normalize, deterministic=True
-                    )
                 for row in connection.execute(statement, params):
                     if len(results) == payload.limit:
                         has_more = True

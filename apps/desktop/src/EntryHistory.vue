@@ -5,12 +5,7 @@ import {
   entryRevision,
   getEntry,
   isWorkspaceError,
-  memoryHistory,
-  memoryNatureLabels,
-  memoryTypeLabels,
-  memoryRevision,
   restoreEntryRevision,
-  restoreMemoryRevision,
   type Entry,
   type EntryKind,
 } from './workspace'
@@ -19,8 +14,8 @@ const props = defineProps<{ entryId: string; entryKind: EntryKind; expectedVersi
 const emit = defineEmits<{ close: []; restored: [entry: Entry] }>()
 const dialog = ref<HTMLDialogElement | null>(null)
 const current = ref<Entry | null>(null)
-const versions = ref<Awaited<ReturnType<typeof memoryHistory>>>([])
-const revision = ref<Awaited<ReturnType<typeof memoryRevision | typeof entryRevision>> | null>(null)
+const versions = ref<Awaited<ReturnType<typeof entryHistory>>>([])
+const revision = ref<Awaited<ReturnType<typeof entryRevision>> | null>(null)
 const selected = ref<number | null>(null)
 const loading = ref(false)
 const restoring = ref(false)
@@ -28,7 +23,6 @@ const confirming = ref(false)
 const error = ref('')
 let request = 0
 
-const memory = computed(() => props.entryKind === 'memory')
 const canUseRevision = computed(() => props.canRestore && !loading.value && !restoring.value &&
   revision.value && revision.value.version !== versions.value[0]?.version)
 
@@ -42,11 +36,9 @@ const orderedVersions = computed(() => {
 
 const comparison = computed(() => {
   if (!current.value || !revision.value) return []
-  const { memory, ...entry } = current.value
-  const active = memory ? { ...entry, memory_type: memory.memory_type, nature: memory.nature, sources: memory.sources } : entry
   return [
     { label: '所选版本', content: revision.value.snapshot, time: revision.value.saved_at },
-    { label: '当前已保存版本', content: active, time: entry.updated_at },
+    { label: '当前已保存版本', content: current.value, time: current.value.updated_at },
   ]
 })
 
@@ -62,8 +54,7 @@ async function selectVersion(version: number): Promise<void> {
   error.value = ''
   loading.value = true
   try {
-    const getRevision = memory.value ? memoryRevision : entryRevision
-    const result = await getRevision(props.entryId, version)
+    const result = await entryRevision(props.entryId, version)
     if (ticket === request) revision.value = result
   } catch {
     if (ticket === request) error.value = '无法读取所选版本，请重试。'
@@ -77,8 +68,7 @@ async function load(): Promise<void> {
   loading.value = true
   error.value = ''
   try {
-    const getHistory = memory.value ? memoryHistory : entryHistory
-    const [entry, history] = await Promise.all([getEntry(props.entryId), getHistory(props.entryId)])
+    const [entry, history] = await Promise.all([getEntry(props.entryId), entryHistory(props.entryId)])
     if (ticket !== request) return
     current.value = entry
     versions.value = history
@@ -96,8 +86,7 @@ async function restore(): Promise<void> {
   restoring.value = true
   error.value = ''
   try {
-    const restoreRevision = memory.value ? restoreMemoryRevision : restoreEntryRevision
-    const entry = await restoreRevision(props.entryId, revision.value.version, props.expectedVersion)
+    const entry = await restoreEntryRevision(props.entryId, revision.value.version, props.expectedVersion)
     emit('restored', entry)
   } catch (cause) {
     error.value = isWorkspaceError(cause, 'VERSION_CONFLICT')
@@ -126,15 +115,12 @@ onBeforeUnmount(() => { request += 1 })
       @cancel="restoring && $event.preventDefault()"
     >
       <header class="dialog__header">
-        <h2 id="entry-history-title">{{ memory ? '记忆历史' : '条目历史' }}</h2>
+        <h2 id="entry-history-title">条目历史</h2>
         <button type="button" class="button" :disabled="restoring" @click="dialog?.close()">关闭</button>
       </header>
       <div class="dialog__body">
         <p v-if="error" class="history-error" role="alert">{{ error }}</p>
         <button v-if="error && !current" type="button" class="button" @click="load">重试</button>
-        <label v-if="memory && versions.length > 1" class="private-field">
-          <input v-model="byEvent" type="checkbox" /> 按事件日期从早到晚排列，缺失时用保存日期
-        </label>
         <div v-if="versions.length" class="property-field">
           <label for="entry-history-version">要查看的版本</label>
           <select
@@ -157,25 +143,12 @@ onBeforeUnmount(() => { request += 1 })
             <small>{{ formatTime(side.time) }}</small>
             <p><strong>{{ side.content.title }}</strong></p>
             <p>
-              <span v-if="'nature' in side.content">{{ side.content.memory_type ? memoryTypeLabels[side.content.memory_type] : '未分类' }} · {{ memoryNatureLabels[side.content.nature] }} · </span>
               事件日期 {{ side.content.event_date || '未填写' }}
               <span v-if="side.content.private"> · 私密</span>
             </p>
-            <p v-if="'review' in side.content && side.content.review">已审核 · 提交于 {{ formatTime(side.content.review.queued_at) }}</p>
             <p v-if="side.content.category">分类 · {{ side.content.category }}</p>
             <p v-if="side.content.tags.length">标签 · {{ side.content.tags.join('、') }}</p>
             <pre class="history-text">{{ side.content.body }}</pre>
-            <template v-if="'sources' in side.content">
-              <h4>来源</h4>
-              <ul class="history-sources">
-                <li v-for="source in side.content.sources" :key="`${source.entry_id}-${source.start}-${source.end}`">
-                  {{ source.title }} · 第 {{ source.version }} 版
-                  <span v-if="source.status === 'changed'"> · 原文已更新</span>
-                  <span v-if="source.status === 'unavailable'"> · 来源不可用</span>
-                  <pre v-if="source.excerpt" class="history-text">{{ source.excerpt }}</pre>
-                </li>
-              </ul>
-            </template>
           </section>
         </div>
       </div>

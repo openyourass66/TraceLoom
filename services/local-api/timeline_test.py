@@ -1,331 +1,237 @@
-"""Verify the timeline against an isolated library through the local API.
+"""Tests for Option C AI-summarized multi-thread event timelines."""
 
-Run from the project root with ``python services/local-api/timeline_test.py``.
-Pass a packaged sidecar executable as the first argument to exercise a build.
-"""
+from __future__ import annotations
 
-from contextlib import closing
-from pathlib import Path
-import sqlite3
+import json
 import sys
-from tempfile import TemporaryDirectory
-from uuid import uuid4
+import tempfile
+from datetime import date, timedelta
+from pathlib import Path
 
-from workspace_test import backend, call
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from cloud_workflow import open_cloud_ledger
+from entries import EntryCreate, insert_entry, open_workspace, write_transaction
+from main import create_app
+from model_settings import ModelSettings
+from summary_deepseek import DeepSeekProfile, DeepSeekResult
+from timeline import TimelineAnalysis, create_timeline_router
 
 
-def verify(command, root):
-    data = root / "时间线 测试库"
-    data.mkdir()
-    database = data / "zhiji.sqlite3"
-    with closing(sqlite3.connect(database)) as connection:
-        connection.execute("PRAGMA user_version = 0")
+def _profile() -> DeepSeekProfile:
+    return DeepSeekProfile(
+        token="test-key",
+        model="deepseek-chat",
+        fingerprint="fp-timeline-test",
+        url="https://api.deepseek.com/responses",
+        provider="DeepSeek",
+        input_price=100,
+        output_price=200,
+        input_limit=32_000,
+    )
 
-    def create_entry(body, expect=201):
-        return call(port, "POST", "/entries", body, expect=expect)
 
-    with backend(command, data) as port:
-        private_note = create_entry({
-            "kind": "note", "title": "私密记录", "body": "高度私密内容",
-            "event_date": "2026-02-03", "category": "生活", "tags": ["私密"],
-            "private": True,
-        })
-        event_note = create_entry({
-            "kind": "note", "title": "事件日笔记", "body": "时间线正文提到周岚",
-            "event_date": "2026-02-02", "category": "工作",
-            "tags": ["阅读", "时间线"],
-        })
-        created_note = create_entry({
-            "kind": "note", "title": "创建日笔记", "body": "创建日正文提到周岚",
-            "category": "生活", "tags": ["Ｒｅａｄ"],
-        })
-        same_a = create_entry({
-            "kind": "note", "title": "同日甲", "body": "共同关键词",
-            "event_date": "2026-02-01", "category": "工作", "tags": ["时间线"],
-        })
-        same_b = create_entry({
-            "kind": "journal", "title": "同日乙", "body": "共同关键词",
-            "event_date": "2026-02-01", "category": "生活", "tags": ["阅读"],
-        })
-        earlier = create_entry({
-            "kind": "note", "title": "更早记录", "body": "归档内容",
-            "event_date": "2026-01-31", "category": "工作", "tags": ["归档"],
-        })
-        assert call(port, "POST", "/timeline", expect=401, authorized=False)["detail"]
+def _ok_result(payload: dict) -> DeepSeekResult:
+    return DeepSeekResult(
+        text=json.dumps(payload, ensure_ascii=False),
+        input_tokens=120,
+        output_tokens=180,
+        cached_input_tokens=0,
+        estimated_microusd=50,
+    )
 
-    # Creation timestamps are server-generated; pin them while the backend is
-    # stopped so event-day and UTC-created-day cases are deterministic.
-    with closing(sqlite3.connect(database)) as connection, connection:
-        connection.executemany(
-            "UPDATE entries SET created_at = ? WHERE id = ?",
-            [
-                ("2026-02-03T00:00:00.000000Z", private_note["id"]),
-                ("2026-02-02T08:00:00.000000Z", event_note["id"]),
-                ("2026-02-02T09:00:00.000000Z", created_note["id"]),
-                ("2026-02-01T10:00:00.000000Z", same_a["id"]),
-                ("2026-02-01T10:00:00.000000Z", same_b["id"]),
-                ("2026-01-31T00:00:00.000000Z", earlier["id"]),
-            ],
+
+def test_incremental_extraction_privacy_and_crud() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        workspace = open_workspace(root / "data")
+        usage_dir = root / "usage"
+        open_cloud_ledger(usage_dir).set_monthly_limit(1_000_000)
+        settings = ModelSettings(usage_dir)
+
+        with write_transaction(workspace) as conn:
+            e1 = insert_entry(
+                conn,
+                EntryCreate(
+                    kind="journal",
+                    title="量房",
+                    body="今天和设计师去新房量房，敲定了基本动线。",
+                    event_date="2026-12-01",
+                    private=False,
+                ),
+            )
+            e2 = insert_entry(
+                conn,
+                EntryCreate(
+                    kind="journal",
+                    title="私密心情",
+                    body="这条私密日记绝不应该发送给模型。",
+                    event_date="2026-12-02",
+                    private=True,
+                ),
+            )
+            e3 = insert_entry(
+                conn,
+                EntryCreate(
+                    kind="journal",
+                    title="定设计方案",
+                    body="确认了客厅和书房的最终方案，下周准备开工。",
+                    event_date="2026-12-08",
+                    private=False,
+                ),
+            )
+
+        captured: list[dict] = []
+
+        def fake_generate(_profile_arg, document, *, send_guard=None):
+            captured.append(document)
+            if send_guard is not None:
+                with send_guard():
+                    pass
+            if not document["existing_timelines"]:
+                return _ok_result(
+                    {
+                        "updates": [],
+                        "new_timelines": [
+                            {
+                                "title": "装修新房",
+                                "summary": "从量房开始推进新房装修。",
+                                "nodes": [
+                                    {
+                                        "date": "2026-12-01",
+                                        "title": "新房量房",
+                                        "detail": "和设计师完成量房并确定基本动线。",
+                                        "entry_index": 1,
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                )
+            return _ok_result(
+                {
+                    "updates": [
+                        {
+                            "timeline_id": "T1",
+                            "summary": "量房并敲定设计方案，准备开工。",
+                            "nodes": [
+                                {
+                                    "date": "2026-12-08",
+                                    "title": "确认设计方案",
+                                    "detail": "确定客厅和书房方案，准备下周开工。",
+                                    "entry_index": 1,
+                                }
+                            ],
+                        }
+                    ],
+                    "new_timelines": [],
+                }
+            )
+
+        from fastapi import FastAPI
+
+        app = FastAPI()
+        app.include_router(
+            create_timeline_router(
+                workspace,
+                usage_dir,
+                load_cloud=_profile,
+                model_settings=settings,
+                generate_cloud=fake_generate,
+            )
         )
+        client = TestClient(app)
 
-    with backend(command, data) as port:
-        def timeline(payload=None, expect=200, authorized=True):
-            return call(port, "POST", "/timeline", payload or {}, expect=expect,
-                        authorized=authorized)
+        # 1. Preview skips private journal and counts it
+        preview = client.post(
+            "/timelines/preview",
+            json={"start": "2026-12-01", "end": "2026-12-05"},
+        )
+        assert preview.status_code == 200, preview.text
+        pdata = preview.json()
+        assert pdata["entry_count"] == 1
+        assert pdata["private_count"] == 1
+        assert pdata["existing_timeline_count"] == 0
 
-        def ids(result):
-            return [row["id"] for row in result["results"]]
+        # 2. First generation creates a new timeline linked to e1
+        gen1 = client.post(
+            "/timelines/generate",
+            json={"start": "2026-12-01", "end": "2026-12-05"},
+        )
+        assert gen1.status_code == 200, gen1.text
+        g1 = gen1.json()
+        assert g1["result"]["created_timelines"] == 1
+        assert g1["result"]["added_nodes"] == 1
+        assert len(g1["timelines"]) == 1
+        t1 = g1["timelines"][0]
+        assert t1["title"] == "装修新房"
+        assert t1["nodes"][0]["source_entry_id"] == e1["id"]
+        assert all(e2["title"] not in json.dumps(captured[0], ensure_ascii=False) for _ in [1])
 
-        assert call(port, "POST", "/timeline", {}, expect=401, authorized=False)
-        with closing(sqlite3.connect(database)) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone() == (22,)
-        assert not list((data / "backups").glob("pre-v5-*"))
+        # 3. Second generation merges into existing timeline T1 incrementally
+        gen2 = client.post(
+            "/timelines/generate",
+            json={"start": "2026-12-06", "end": "2026-12-10"},
+        )
+        assert gen2.status_code == 200, gen2.text
+        g2 = gen2.json()
+        assert g2["result"]["updated_timelines"] == 1
+        assert g2["result"]["created_timelines"] == 0
+        assert g2["result"]["added_nodes"] == 1
+        assert len(captured[1]["existing_timelines"]) == 1
+        assert captured[1]["existing_timelines"][0]["id"] == "T1"
+        t1_after = g2["timelines"][0]
+        assert len(t1_after["nodes"]) == 2
+        assert t1_after["nodes"][1]["source_entry_id"] == e3["id"]
+        assert t1_after["summary"] == "量房并敲定设计方案，准备开工。"
 
-        tied = sorted([same_a["id"], same_b["id"]])
-        expected = [
-            private_note["id"], created_note["id"], event_note["id"], *tied, earlier["id"],
-        ]
-        full = timeline({"limit": 50})
-        assert ids(full) == expected, full
-        assert full["next_offset"] is None
-        by_id = {row["id"]: row for row in full["results"]}
-        assert by_id[event_note["id"]]["timeline_date"] == "2026-02-02"
-        assert by_id[event_note["id"]]["date_source"] == "event"
-        assert by_id[created_note["id"]]["timeline_date"] == "2026-02-02"
-        assert by_id[created_note["id"]]["date_source"] == "created"
-        assert by_id[private_note["id"]]["timeline_date"] == "2026-02-03"
-        assert by_id[private_note["id"]]["date_source"] == "event"
-        assert by_id[earlier["id"]]["timeline_date"] == "2026-01-31"
-        assert by_id[earlier["id"]]["date_source"] == "event"
-        assert all("body" not in row for row in full["results"])
-        assert by_id[private_note["id"]]["private"]
+        # 4. Re-running same range deduplicates existing node
+        gen2_dup = client.post(
+            "/timelines/generate",
+            json={"start": "2026-12-06", "end": "2026-12-10"},
+        )
+        assert gen2_dup.status_code == 200
+        assert gen2_dup.json()["result"]["added_nodes"] == 0
 
-        page_ids, offset, pages = [], 0, 0
-        while True:
-            page = timeline({"limit": 2, "offset": offset})
-            pages += 1
-            page_ids.extend(ids(page))
-            if page["next_offset"] is None:
-                assert len(page["results"]) <= 2
-                break
-            offset = page["next_offset"]
-        assert page_ids == expected and pages == 3
-        print("PASS event and UTC-created days, order, private visibility and stable pagination", flush=True)
+        # 5. Rename, delete node, toggle settings, delete timeline
+        upd = client.patch(
+            f"/timelines/{t1['id']}",
+            json={"title": "新家装修全记录", "summary": "装修关键节点"},
+        )
+        assert upd.status_code == 200
+        assert upd.json()["timeline"]["title"] == "新家装修全记录"
 
-        same_day = timeline({"date_from": "2026-02-02", "date_to": "2026-02-02"})
-        assert ids(same_day) == [created_note["id"], event_note["id"]]
-        assert ids(timeline({"date_to": "2026-02-01"})) == [*tied, earlier["id"]]
-        assert ids(timeline({"date_from": "2026-02-02"})) == [
-            private_note["id"], created_note["id"], event_note["id"],
-        ]
-        assert ids(timeline({"kind": "journal", "date_from": "2026-02-01",
-                             "date_to": "2026-02-02"})) == [same_b["id"]]
-        assert ids(timeline({"kind": "note", "date_from": "2026-02-01",
-                             "date_to": "2026-02-02"})) == [
-            created_note["id"], event_note["id"], same_a["id"],
-        ]
-        print("PASS inclusive date boundaries and combined kind/date filters", flush=True)
+        node_id = t1_after["nodes"][0]["id"]
+        dn = client.delete(f"/timelines/nodes/{node_id}")
+        assert dn.status_code == 200 and dn.json()["deleted"] is True
 
-        assert ids(timeline({"q": "笔记"})) == [created_note["id"], event_note["id"]]
-        assert ids(timeline({"q": "周岚"})) == [created_note["id"], event_note["id"]]
-        assert ids(timeline({"q": "共同", "kind": "journal"})) == [same_b["id"]]
-        assert ids(timeline({"tag": "read"})) == [created_note["id"]]
-        assert ids(timeline({"tag": "时间线"})) == [event_note["id"], same_a["id"]]
-        assert ids(timeline({"tag": "阅读"})) == [event_note["id"], same_b["id"]]
-        assert ids(timeline({"tag": "工作"})) == [
-            event_note["id"], same_a["id"], earlier["id"],
-        ]
-        assert ids(timeline({"category": "生活"})) == [
-            same_b["id"],
-        ]
-        call(port, "POST", "/organization", {
-            "action": "add_category", "ids": [same_a["id"]], "category": "阅读与兴趣",
-        })
-        assert ids(timeline({"category": "阅读与兴趣"})) == [same_a["id"]]
-        assert ids(timeline({
-            "q": "共同", "tag": "时间线", "category": "阅读与兴趣",
-            "date_from": "2026-02-01", "date_to": "2026-02-01",
-        })) == [same_a["id"]]
-        assert ids(timeline({
-            "q": "共同", "tag": "阅读", "category": "生活",
-        })) == [same_b["id"]]
-        assert timeline({"q": "共同", "tag": "时间线", "category": "生活"})[
-            "results"
-        ] == []
-        assert ids(timeline({"q": "私密", "tag": "私密"})) == [private_note["id"]]
-        assert timeline({"tag": ""})["results"] == []
-        # A subsequent unfiltered request is the API-side reset baseline.
-        assert ids(timeline({"limit": 50})) == expected
-        print("PASS normalized keyword, exact knowledge tags, legacy journal categories and AND combinations", flush=True)
+        st = client.put("/timelines/settings", json={"auto": False})
+        assert st.status_code == 200 and st.json()["settings"]["auto"] is False
 
-        def entity(name, kind="person"):
-            return call(port, "POST", "/relationships/entity-create", {
-                "kind": kind, "name": name, "description": "", "private": False,
-            })
+        dt = client.delete(f"/timelines/{t1['id']}")
+        assert dt.status_code == 200 and dt.json()["deleted"] is True
 
-        def endpoint(kind, item):
-            return {"kind": kind, "id": item["id"]}
-
-        def relate(left, right, relation_type="involves"):
-            return call(port, "POST", "/relationships/create", {
-                "from": left, "to": right, "type": relation_type, "description": "",
-            })
-
-        person = entity("时间线人物")
-        archived_person = entity("已归档人物")
-        person_end = endpoint("entity", person)
-        archived_end = endpoint("entity", archived_person)
-        linked = {
-            "event": endpoint("entry", event_note),
-            "created": endpoint("entry", created_note),
-            "same_a": endpoint("entry", same_a),
-            "same_b": endpoint("entry", same_b),
-            "earlier": endpoint("entry", earlier),
-        }
-        relate(linked["event"], person_end)
-        # A second relation to the same entity must not duplicate the entry.
-        relate(linked["event"], person_end, "related")
-        # Reverse direction: the relation is stored canonicalized for ``related``.
-        relate(person_end, linked["created"], "related")
-        relate(linked["same_a"], person_end)
-        relate(linked["same_b"], person_end)
-        removed = relate(linked["earlier"], person_end)
-        relate(linked["earlier"], archived_end)
-        archived_person = call(port, "POST", "/relationships/entity-archive", {
-            "id": archived_person["id"], "expected_version": archived_person["version"],
-        })
-        call(port, "POST", "/relationships/remove", {
-            "id": removed["id"], "expected_version": removed["version"],
-        })
-
-        person_rows = timeline({"entity_id": person["id"]})
-        person_ids = ids(person_rows)
-        assert person_ids == [
-            created_note["id"], event_note["id"], *tied,
-        ], person_rows
-        assert len(person_ids) == len(set(person_ids))
-        assert timeline({"entity_id": archived_person["id"]})["results"] == []
-        assert timeline({"entity_id": str(uuid4())})["results"] == []
-        combined = timeline({
-            "entity_id": person["id"], "kind": "note",
-            "date_from": "2026-02-01", "date_to": "2026-02-02",
-        })
-        assert ids(combined) == [created_note["id"], event_note["id"], same_a["id"]]
-        print("PASS bidirectional entity relations, dedup, removed and archived filtering", flush=True)
-
-        call(port, "PUT", f"/entries/{created_note['id']}", {
-            "kind": "note", "title": created_note["title"], "body": "正文已经修改",
-            "expected_version": created_note["version"],
-        })
-        unchanged = timeline({"limit": 50})
-        assert ids(unchanged) == expected
-        assert {row["id"]: row for row in unchanged["results"]}[created_note["id"]][
-            "timeline_date"
-        ] == "2026-02-02"
-
-        call(port, "PUT", f"/entries/{event_note['id']}", {
-            "kind": "note", "title": event_note["title"], "event_date": "2026-02-04",
-            "expected_version": event_note["version"],
-        })
-        after_move = timeline({"limit": 50})
-        assert ids(after_move) == [
-            event_note["id"], private_note["id"], created_note["id"], *tied, earlier["id"],
-        ]
-        assert {row["id"]: row for row in after_move["results"]}[event_note["id"]][
-            "timeline_date"
-        ] == "2026-02-04"
-        print("PASS body edits keep position and event-date edits move the entry", flush=True)
-
-        trashed = call(port, "POST", f"/entries/{private_note['id']}/trash", {
-            "expected_version": private_note["version"],
-        })
-        assert private_note["id"] not in ids(timeline({"limit": 50}))
-        call(port, "POST", f"/entries/{private_note['id']}/restore", {
-            "expected_version": trashed["version"],
-        })
-        assert private_note["id"] in ids(timeline({"limit": 50}))
-
-        trashed = call(port, "POST", f"/entries/{same_a['id']}/trash", {
-            "expected_version": same_a["version"],
-        })
-        assert same_a["id"] not in ids(timeline({"entity_id": person["id"]}))
-        call(port, "POST", f"/entries/{same_a['id']}/restore", {
-            "expected_version": trashed["version"],
-        })
-        assert same_a["id"] in ids(timeline({"entity_id": person["id"]}))
-        print("PASS trash hides timeline rows and restore returns them", flush=True)
-
-        memory = call(port, "POST", "/memories", {
-            "kind": "memory", "title": "时间线记忆", "body": "长期内容", "nature": "fact",
-            "event_date": "2026-02-05",
-            "sources": [{
-                "entry_id": same_b["id"], "version": same_b["version"],
-                "start": None, "end": None,
-            }],
-        }, expect=201)
-        relate(endpoint("entry", memory), person_end)
-        memory_row = next(row for row in timeline({"limit": 50})["results"]
-                          if row["id"] == memory["id"])
-        assert memory_row["timeline_date"] == "2026-02-05"
-        assert memory_row["date_source"] == "event"
-        assert memory["id"] in ids(timeline({"entity_id": person["id"]}))
-        call(port, "POST", f"/memories/{memory['id']}/forget", {
-            "expected_version": memory["version"],
-        })
-        assert memory["id"] not in ids(timeline({"limit": 50}))
-        assert memory["id"] not in ids(timeline({"entity_id": person["id"]}))
-        print("PASS memory appears on its event day and forgetting hides it everywhere", flush=True)
-
-        for invalid in [
-            {"date_from": "2026-02-02", "date_to": "2026-02-01"},
-            {"date_from": "2026-02-30"},
-            {"date_to": "2026-2-1"},
-            {"kind": "diary"},
-            {"limit": 0},
-            {"limit": 51},
-            {"offset": -1},
-            {"entity_id": "../person"},
-            {"q": "字" * 257},
-            {"tag": "字" * 65},
-            {"category": "字" * 101},
-            {"deleted": True},
-        ]:
-            timeline(invalid, expect=422)
-        assert timeline({"limit": 1})["next_offset"] == 1
-        assert timeline({"limit": 50})["next_offset"] is None
-        print("PASS authentication, strict request fields and rejected invalid filters", flush=True)
-
-    with backend(command, data) as port:
-        persisted = call(port, "POST", "/timeline", {"limit": 50})
-        assert persisted["results"][0]["id"] == event_note["id"]
-        assert memory["id"] not in [row["id"] for row in persisted["results"]]
-    print("PASS the current library reopens without migration and keeps the timeline stable", flush=True)
+        listed = client.get("/timelines")
+        assert listed.status_code == 200
+        assert listed.json()["timelines"] == []
 
 
-def verify_material(command, root):
-    data = root / "资料时间线"
-    source = root / "外部资料"
-    data.mkdir()
-    source.mkdir()
-    (source / "湖边.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"linked-image-bytes")
-    with backend(command, data) as port:
-        started = call(port, "POST", "/knowledge/sources", {
-            "path": str(source), "recursive": False, "index_text": False,
-        })
-        assert started["item_count"] == 1, started
-        entries = call(port, "GET", "/entries")
-        assert len(entries) == 1 and entries[0]["material"]["type"] == "image"
-        results = call(port, "POST", "/timeline", {"limit": 50})["results"]
-        row = next(item for item in results if item["id"] == entries[0]["id"])
-        assert row["material"]["type"] == "image", row
-        assert "body" not in row
-    print("PASS timeline rows expose material details for knowledge items", flush=True)
+def test_app_mounts_timeline_and_budget_routes() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        workspace = open_workspace(root / "data")
+        token = b"a" * 64
+        app = create_app(token, workspace, summary_usage_dir=root / "usage")
+        client = TestClient(app)
+        headers = {"Authorization": f"Bearer {token.decode()}"}
+        assert client.get("/timelines", headers=headers).status_code == 200
+        assert client.get("/period-analyses", headers=headers).status_code == 200
+        assert client.post("/summary/status", json={"mode": "deepseek"}, headers=headers).status_code == 200
 
 
 if __name__ == "__main__":
-    executable = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).with_name("main.py")
-    command = [sys.executable, str(executable)] if executable.suffix == ".py" else [str(executable)]
-    with TemporaryDirectory(prefix="zhiji-timeline-") as scratch:
-        verify(command, Path(scratch))
-    with TemporaryDirectory(prefix="zhiji-timeline-material-") as scratch:
-        verify_material(command, Path(scratch))
+    test_incremental_extraction_privacy_and_crud()
+    test_app_mounts_timeline_and_budget_routes()
+    print("timeline_test: ok")

@@ -1,14 +1,10 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 
-export type EntryKind = 'note' | 'journal' | 'memory'
+export type EntryKind = 'note' | 'journal'
 export type ModelTask =
-  | 'summary'
   | 'question'
-  | 'memory_candidate'
-  | 'organization'
-  | 'review'
-  | 'extraction'
-  | 'duplicate_check'
+  | 'analysis'
+  | 'timeline'
 export type ModelProvider = 'GPT' | 'DeepSeek' | '兼容 API' | '本地模型'
 
 export interface ModelProfile {
@@ -396,13 +392,21 @@ export function generateDuplicates(data: { preview_id: string }): Promise<Duplic
     data,
   })
 }
-export type PrivacyLevel = 'normal' | 'private' | 'local_only'
+export type PrivacyLevel = 'normal' | 'private'
 export type PrivacyFloor = Exclude<PrivacyLevel, 'normal'>
 
 export const privacyLabels: Record<PrivacyLevel, string> = {
   normal: '普通',
-  private: '私人',
-  local_only: '高度私密',
+  private: '私密',
+}
+
+export function normalizePrivacyLevel(
+  level?: string | null,
+  isPrivate = false,
+): PrivacyLevel {
+  if (level === 'normal') return 'normal'
+  if (level === 'private' || level === 'local_only') return 'private'
+  return isPrivate ? 'private' : 'normal'
 }
 
 export const memoryTypeLabels = {
@@ -687,14 +691,12 @@ export function saveAttachment(id: string, attachment: EntryAttachment): Promise
 
 export interface EntrySearchQuery {
   q: string
-  memory_type?: MemoryType | null
   kind: EntryKind | null
   date_from: string | null
   date_to: string | null
   tag: string | null
   category?: string | null
   organization?: OrganizationView
-  related?: boolean
   semantic?: boolean
   offset: number
 }
@@ -790,14 +792,6 @@ export interface EntryUpdateData extends EntryWriteData {
   expected_version: number
 }
 
-export interface MemoryWriteData extends EntryWriteData {
-  review_id?: string
-  kind: 'memory'
-  memory_type: MemoryType | null
-  nature: MemoryNature
-  sources: MemorySourceRequest[]
-}
-
 interface MemoryRevisionSummary {
   event_date?: string | null
   reviewed?: boolean
@@ -881,14 +875,6 @@ export interface SummaryResult {
   usage: SummaryUsage
   mode: SummaryMode
   token_usage?: SummaryTokenUsage | null
-}
-
-export function createMemory(data: MemoryWriteData): Promise<Entry> {
-  return invoke('workspace_memory', { action: 'create', data })
-}
-
-export function updateMemory(id: string, data: MemoryWriteData & { expected_version: number }): Promise<Entry> {
-  return invoke('workspace_memory', { action: 'update', id, data })
 }
 
 export interface MemoryMergeData {
@@ -1363,18 +1349,14 @@ export const materialTypeLabels: Record<MaterialType, string> = {
 export const entryKindLabels: Record<EntryKind, string> = {
   note: '笔记',
   journal: '日记',
-  memory: '记忆',
 }
 
-// 列表、时间线和编辑器统一使用同一个类型与标题口径，避免同一资料在不同页面显示成不同名称。
+// 列表和编辑器统一使用同一个类型与标题口径，避免同一资料在不同页面显示成不同名称。
 export function entryTypeLabel(
-  entry: Pick<EntrySummary, 'kind' | 'material' | 'memory_type'>,
+  entry: Pick<EntrySummary, 'kind' | 'material'>,
 ): string {
   if (entry.kind === 'note' && entry.material) {
     return materialTypeLabels[entry.material.type]
-  }
-  if (entry.kind === 'memory' && entry.memory_type) {
-    return memoryTypeLabels[entry.memory_type] + '记忆'
   }
   return entryKindLabels[entry.kind]
 }
@@ -1384,9 +1366,6 @@ export function entryDisplayTitle(
 ): string {
   if (entry.title?.trim()) {
     return entry.title.trim()
-  }
-  if (entry.kind === 'memory') {
-    return '未命名记忆'
   }
   if (entry.kind !== 'journal') {
     return '未命名资料'
@@ -1429,4 +1408,207 @@ export function foldersInTreeOrder(folders: KnowledgeFolder[]): KnowledgeFolder[
     if (!seen.has(folder.id)) ordered.push(folder)
   }
   return ordered
+}
+
+export interface AnalysisSource {
+  entry_id: string
+  date: string
+  title: string
+}
+
+export interface PeriodAnalysis {
+  id: string
+  start: string
+  end: string
+  title: string
+  body: string
+  themes: string[]
+  questions: string[]
+  sources: AnalysisSource[]
+  model: string
+  automatic: boolean
+  created_at: string
+}
+
+export interface AnalysisSettings {
+  auto: boolean
+  last_run: string | null
+  last_status: string | null
+  last_error: string | null
+}
+
+export interface AnalysisPreview {
+  start: string
+  end: string
+  entry_count: number
+  private_count: number
+  characters: number
+  entries: { date: string; title: string }[]
+  estimated_microusd: number
+  provider: string | null
+  model: string
+  configured: boolean
+  usage: SummaryUsage | null
+}
+
+export interface AnalysisListResult {
+  analyses: PeriodAnalysis[]
+  settings: AnalysisSettings
+}
+
+export function loadPeriodAnalyses(): Promise<AnalysisListResult> {
+  return invoke('workspace_period_analysis', { action: 'list' })
+}
+
+export function previewPeriodAnalysis(
+  start: string,
+  end: string,
+  profileId?: string | null,
+): Promise<AnalysisPreview> {
+  return invoke('workspace_period_analysis', {
+    action: 'preview',
+    data: { start, end, profile_id: profileId ?? null },
+  })
+}
+
+export function generatePeriodAnalysis(
+  start: string,
+  end: string,
+  profileId?: string | null,
+): Promise<{ analysis: PeriodAnalysis }> {
+  return invoke('workspace_period_analysis', {
+    action: 'generate',
+    data: { start, end, profile_id: profileId ?? null },
+  })
+}
+
+export function saveAnalysisSettings(auto: boolean): Promise<{ settings: AnalysisSettings }> {
+  return invoke('workspace_period_analysis', {
+    action: 'settings',
+    data: { auto },
+  })
+}
+
+export function deletePeriodAnalysis(id: string): Promise<{ deleted: boolean }> {
+  return invoke('workspace_period_analysis', {
+    action: 'delete',
+    data: { id },
+  })
+}
+
+export interface EventTimelineNode {
+  id: string
+  timeline_id: string
+  date: string
+  title: string
+  detail: string
+  source_entry_id: string | null
+  source_title: string
+  source_available: boolean
+  created_at: string
+}
+
+export interface EventTimeline {
+  id: string
+  title: string
+  summary: string
+  start_date: string | null
+  end_date: string | null
+  node_count: number
+  nodes: EventTimelineNode[]
+  created_at: string
+  updated_at: string
+}
+
+export interface TimelineSettings {
+  auto: boolean
+  last_run: string | null
+  last_status: string | null
+  last_error: string | null
+}
+
+export interface TimelinePreview {
+  start: string
+  end: string
+  entry_count: number
+  private_count: number
+  existing_timeline_count: number
+  characters: number
+  entries: { date: string; title: string }[]
+  estimated_microusd: number
+  provider: string | null
+  model: string
+  configured: boolean
+  usage: SummaryUsage | null
+}
+
+export interface TimelineListResult {
+  timelines: EventTimeline[]
+  settings: TimelineSettings
+}
+
+export interface TimelineGenerateResult extends TimelineListResult {
+  result: {
+    updated_timelines: number
+    created_timelines: number
+    added_nodes: number
+  }
+}
+
+export function loadEventTimelines(): Promise<TimelineListResult> {
+  return invoke('workspace_timeline', { action: 'list' })
+}
+
+export function previewEventTimeline(
+  start: string,
+  end: string,
+  profileId?: string | null,
+): Promise<TimelinePreview> {
+  return invoke('workspace_timeline', {
+    action: 'preview',
+    data: { start, end, profile_id: profileId ?? null },
+  })
+}
+
+export function generateEventTimeline(
+  start: string,
+  end: string,
+  profileId?: string | null,
+): Promise<TimelineGenerateResult> {
+  return invoke('workspace_timeline', {
+    action: 'generate',
+    data: { start, end, profile_id: profileId ?? null },
+  })
+}
+
+export function updateEventTimeline(
+  id: string,
+  title: string,
+  summary: string,
+): Promise<{ timeline: EventTimeline | null }> {
+  return invoke('workspace_timeline', {
+    action: 'update',
+    data: { id, title, summary },
+  })
+}
+
+export function deleteEventTimeline(id: string): Promise<{ deleted: boolean }> {
+  return invoke('workspace_timeline', {
+    action: 'delete',
+    data: { id },
+  })
+}
+
+export function deleteEventTimelineNode(id: string): Promise<{ deleted: boolean }> {
+  return invoke('workspace_timeline', {
+    action: 'delete-node',
+    data: { id },
+  })
+}
+
+export function saveTimelineSettings(auto: boolean): Promise<{ settings: TimelineSettings }> {
+  return invoke('workspace_timeline', {
+    action: 'settings',
+    data: { auto },
+  })
 }

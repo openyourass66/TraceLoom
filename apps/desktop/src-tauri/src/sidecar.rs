@@ -539,22 +539,86 @@ impl Sidecar {
         session.request(Method::POST, "/search/rebuild", None)
     }
 
-    pub fn relationship(&self, action: &str, data: &Value) -> Result<Value, String> {
-        let (method, path, body) = relationship_target(action, Some(data))?;
+    pub fn timeline(&self, action: &str, data: Option<&Value>) -> Result<Value, String> {
         let session = self.session()?;
-        session.request(method, &path, Some(body))
-    }
-
-    pub fn timeline(&self, data: &Value) -> Result<Value, String> {
-        let (method, path) = timeline_target();
-        let session = self.session()?;
-        session.request(method, path, Some(data))
+        match (action, data) {
+            ("list", None) => session.request(Method::GET, "/timelines", None),
+            ("preview", Some(body)) => {
+                session.request(Method::POST, "/timelines/preview", Some(body))
+            }
+            ("generate", Some(body)) => {
+                session.request_long(Method::POST, "/timelines/generate", Some(body))
+            }
+            ("settings", Some(body)) => {
+                session.request(Method::PUT, "/timelines/settings", Some(body))
+            }
+            ("update", Some(body)) => {
+                let id = body
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| is_entry_id(id))
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                let payload = serde_json::json!({
+                    "title": body.get("title").cloned().unwrap_or(Value::Null),
+                    "summary": body.get("summary").cloned().unwrap_or_else(|| Value::String(String::new())),
+                });
+                session.request(Method::PATCH, &format!("/timelines/{id}"), Some(&payload))
+            }
+            ("delete", Some(body)) => {
+                let id = body
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| is_entry_id(id))
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                session.request(Method::DELETE, &format!("/timelines/{id}"), None)
+            }
+            ("delete-node", Some(body)) => {
+                let id = body
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| is_entry_id(id))
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                session.request(Method::DELETE, &format!("/timelines/nodes/{id}"), None)
+            }
+            _ => Err(VALIDATION_FAILED.to_string()),
+        }
     }
 
     pub fn summary(&self, action: &str, data: &Value) -> Result<Value, String> {
         let path = summary_path(action)?;
         let session = self.session()?;
         session.request(Method::POST, path, Some(data))
+    }
+
+    pub fn period_analysis(&self, action: &str, data: Option<&Value>) -> Result<Value, String> {
+        let session = self.session()?;
+        match (action, data) {
+            ("list", None) => session.request(Method::GET, "/period-analyses", None),
+            ("preview", Some(body)) => {
+                session.request(Method::POST, "/period-analyses/preview", Some(body))
+            }
+            ("generate", Some(body)) => {
+                session.request_long(Method::POST, "/period-analyses", Some(body))
+            }
+            ("settings", Some(body)) => {
+                session.request_long(Method::PUT, "/period-analyses/settings", Some(body))
+            }
+            ("delete", Some(body)) => {
+                let id = body
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| {
+                        !id.is_empty()
+                            && id.len() <= 80
+                            && id.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+                            })
+                    })
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                session.request(Method::DELETE, &format!("/period-analyses/{id}"), None)
+            }
+            _ => Err(VALIDATION_FAILED.to_string()),
+        }
     }
 
     pub fn model_settings(&self, action: &str, data: Option<&Value>) -> Result<Value, String> {
@@ -579,151 +643,10 @@ impl Sidecar {
         self.session()?.request_long(method, route, data)
     }
 
-    pub fn automatic_organization(
-        &self,
-        action: &str,
-        data: Option<&Value>,
-    ) -> Result<Value, String> {
-        let (method, path, body) = match action {
-            "list" => {
-                let offset = data
-                    .and_then(|value| value.get("offset"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let module = data
-                    .and_then(|value| value.get("module"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("knowledge");
-                if !matches!(module, "knowledge" | "journal") {
-                    return Err(VALIDATION_FAILED.to_string());
-                }
-                (
-                    Method::GET,
-                    format!("/automatic-organization?offset={offset}&module={module}"),
-                    None,
-                )
-            }
-            "enable" if data.is_some() => (
-                Method::POST,
-                "/automatic-organization/enable".to_string(),
-                data,
-            ),
-            "disable" => {
-                let module = data
-                    .and_then(|value| value.get("module"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("knowledge");
-                if !matches!(module, "knowledge" | "journal") {
-                    return Err(VALIDATION_FAILED.to_string());
-                }
-                (
-                    Method::POST,
-                    format!("/automatic-organization/disable?module={module}"),
-                    None,
-                )
-            }
-            "result" if data.is_some() => (
-                Method::POST,
-                "/automatic-organization/result".to_string(),
-                data,
-            ),
-            "reports" if data.is_some() => (
-                Method::POST,
-                "/automatic-organization/reports".to_string(),
-                data,
-            ),
-            "report-insights-preview" if data.is_some() => (
-                Method::POST,
-                "/automatic-organization/report-insights/preview".to_string(),
-                data,
-            ),
-            "report-insights-generate" if data.is_some() => (
-                Method::POST,
-                "/automatic-organization/report-insights/generate".to_string(),
-                data,
-            ),
-            "extraction-preview" if data.is_some() => (
-                Method::POST,
-                "/automatic-organization/extraction/preview".to_string(),
-                data,
-            ),
-            "extraction-generate" if data.is_some() => (
-                Method::POST,
-                "/automatic-organization/extraction/generate".to_string(),
-                data,
-            ),
-            "duplicates-preview" if data.is_some() => (
-                Method::POST,
-                "/automatic-organization/duplicates/preview".to_string(),
-                data,
-            ),
-            "duplicates-generate" if data.is_some() => (
-                Method::POST,
-                "/automatic-organization/duplicates/generate".to_string(),
-                data,
-            ),
-            "report-schedule" if data.is_none() => {
-                (Method::GET, "/report-schedule".to_string(), None)
-            }
-            "memory" => {
-                let module = data
-                    .and_then(|value| value.get("module"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("knowledge");
-                if !matches!(module, "knowledge" | "journal") {
-                    return Err(VALIDATION_FAILED.to_string());
-                }
-                (
-                    Method::GET,
-                    format!("/automatic-organization/memory?module={module}"),
-                    None,
-                )
-            }
-            "memory-enable" if data.is_some() => (
-                Method::POST,
-                "/automatic-organization/memory/enable".to_string(),
-                data,
-            ),
-            "memory-disable" => {
-                let module = data
-                    .and_then(|value| value.get("module"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("knowledge");
-                if !matches!(module, "knowledge" | "journal") {
-                    return Err(VALIDATION_FAILED.to_string());
-                }
-                (
-                    Method::POST,
-                    format!("/automatic-organization/memory/disable?module={module}"),
-                    None,
-                )
-            }
-            _ => return Err(VALIDATION_FAILED.to_string()),
-        };
-        self.session()?.request(method, &path, body)
-    }
-
     pub fn questions(&self, action: &str, data: &Value) -> Result<Value, String> {
         let path = questions_path(action)?;
         let session = self.session()?;
         session.request(Method::POST, path, Some(data))
-    }
-
-    pub fn memory_candidate(&self, action: &str, data: &Value) -> Result<Value, String> {
-        let path = memory_candidate_path(action)?;
-        let session = self.session()?;
-        session.request(Method::POST, path, Some(data))
-    }
-
-    pub fn memory(
-        &self,
-        action: &str,
-        id: Option<&str>,
-        data: Option<&Value>,
-    ) -> Result<Value, String> {
-        let (method, path, body) = memory_target(action, id, data)?;
-        let session = self.session()?;
-        session.request(method, &path, body)
     }
 
     fn session(&self) -> Result<Session, String> {
@@ -836,106 +759,11 @@ fn is_entry_id(id: &str) -> bool {
         })
 }
 
-fn memory_target<'a>(
-    action: &str,
-    id: Option<&str>,
-    data: Option<&'a Value>,
-) -> Result<(Method, String, Option<&'a Value>), String> {
-    match action {
-        "create" => {
-            if id.is_some() {
-                return Err(VALIDATION_FAILED.to_string());
-            }
-            Ok((
-                Method::POST,
-                "/memories".to_string(),
-                Some(memory_body(data)?),
-            ))
-        }
-        "update" => Ok((Method::PUT, memory_path(id, "")?, Some(memory_body(data)?))),
-        "merge" => Ok((
-            Method::POST,
-            memory_path(id, "/merge")?,
-            Some(memory_body(data)?),
-        )),
-        "history" => {
-            if data.is_some() {
-                return Err(VALIDATION_FAILED.to_string());
-            }
-            Ok((Method::GET, memory_path(id, "/history")?, None))
-        }
-        "evolution" => Ok((
-            Method::POST,
-            memory_path(id, "/evolution")?,
-            Some(memory_body(data)?),
-        )),
-        "revision" => Ok((
-            Method::POST,
-            memory_path(id, "/revision")?,
-            Some(memory_body(data)?),
-        )),
-        "restore_revision" => Ok((
-            Method::POST,
-            memory_path(id, "/restore-revision")?,
-            Some(memory_body(data)?),
-        )),
-        "lock" => Ok((
-            Method::POST,
-            memory_path(id, "/lock")?,
-            Some(memory_body(data)?),
-        )),
-        "forget" => Ok((
-            Method::POST,
-            memory_path(id, "/forget")?,
-            Some(memory_body(data)?),
-        )),
-        _ => Err(VALIDATION_FAILED.to_string()),
-    }
-}
-
-fn memory_path(id: Option<&str>, suffix: &str) -> Result<String, String> {
-    let id = id.ok_or_else(|| VALIDATION_FAILED.to_string())?;
-    if !is_entry_id(id) {
-        return Err(VALIDATION_FAILED.to_string());
-    }
-    Ok(format!("/memories/{id}{suffix}"))
-}
-
-fn memory_body(data: Option<&Value>) -> Result<&Value, String> {
-    data.filter(|value| value.is_object())
-        .ok_or_else(|| VALIDATION_FAILED.to_string())
-}
-
-fn relationship_target<'a>(
-    action: &str,
-    data: Option<&'a Value>,
-) -> Result<(Method, String, &'a Value), String> {
-    let data = data
-        .filter(|value| value.is_object())
-        .ok_or_else(|| VALIDATION_FAILED.to_string())?;
-    let path = match action {
-        "entity-list" | "entity-create" | "entity-update" | "entity-archive" | "entity-restore"
-        | "list" | "create" | "update" | "remove" | "suggest" | "decide" => {
-            format!("/relationships/{action}")
-        }
-        _ => return Err(VALIDATION_FAILED.to_string()),
-    };
-    Ok((Method::POST, path, data))
-}
-
-/// The timeline has exactly one fixed route and never accepts a path fragment.
-fn timeline_target() -> (Method, &'static str) {
-    (Method::POST, "/timeline")
-}
-
-/// Summary actions map onto fixed routes so IPC can never reach another path.
+/// Budget actions map onto fixed routes so IPC can never reach another path.
 fn summary_path(action: &str) -> Result<&'static str, String> {
     match action {
         "status" => Ok("/summary/status"),
         "budget" => Ok("/summary/budget"),
-        "preview" => Ok("/summary/preview"),
-        "generate" => Ok("/summary/generate"),
-        "cancel" => Ok("/summary/cancel"),
         _ => Err(VALIDATION_FAILED.to_string()),
     }
 }
@@ -948,20 +776,6 @@ fn questions_path(action: &str) -> Result<&'static str, String> {
         "cancel" => Ok("/questions/cancel"),
         "chat" => Ok("/questions/chat"),
         "save-note" => Ok("/questions/save-note"),
-        _ => Err(VALIDATION_FAILED.to_string()),
-    }
-}
-
-/// Memory-candidate actions never accept a caller-supplied path fragment.
-fn memory_candidate_path(action: &str) -> Result<&'static str, String> {
-    match action {
-        "preview" => Ok("/memory-candidates/preview"),
-        "generate" => Ok("/memory-candidates/generate"),
-        "cancel" => Ok("/memory-candidates/cancel"),
-        "queue" => Ok("/memory-candidates/queue"),
-        "reviews" => Ok("/memory-candidates/reviews"),
-        "compare" => Ok("/memory-candidates/compare"),
-        "dismiss" => Ok("/memory-candidates/dismiss"),
         _ => Err(VALIDATION_FAILED.to_string()),
     }
 }
@@ -1166,11 +980,9 @@ fn verify_health(client: &reqwest::blocking::Client, port: u16, token: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        is_entry_id, is_stable_error_code, memory_candidate_path, memory_target, questions_path,
-        read_ready, relationship_target, summary_path, timeline_target, VALIDATION_FAILED,
+        is_entry_id, is_stable_error_code, questions_path,
+        read_ready, summary_path, VALIDATION_FAILED,
     };
-
-    const MEMORY_ID: &str = "123e4567-e89b-12d3-a456-426614174000";
 
     #[test]
     fn validates_the_sidecar_ready_record() {
@@ -1207,171 +1019,14 @@ mod tests {
     }
 
     #[test]
-    fn maps_memory_actions_to_fixed_paths_and_methods() {
-        let data = serde_json::json!({});
-
-        let (method, path, body) = memory_target("create", None, Some(&data)).unwrap();
-        assert_eq!(method.as_str(), "POST");
-        assert_eq!(path, "/memories");
-        assert_eq!(body, Some(&data));
-
-        for (action, suffix) in [
-            ("update", ""),
-            ("merge", "/merge"),
-            ("revision", "/revision"),
-            ("evolution", "/evolution"),
-            ("restore_revision", "/restore-revision"),
-            ("lock", "/lock"),
-            ("forget", "/forget"),
-        ] {
-            let (method, path, body) = memory_target(action, Some(MEMORY_ID), Some(&data)).unwrap();
-            assert_eq!(
-                method.as_str(),
-                if action == "update" { "PUT" } else { "POST" }
-            );
-            assert_eq!(path, format!("/memories/{MEMORY_ID}{suffix}"));
-            assert_eq!(body, Some(&data));
-        }
-
-        let (method, path, body) = memory_target("history", Some(MEMORY_ID), None).unwrap();
-        assert_eq!(method.as_str(), "GET");
-        assert_eq!(path, format!("/memories/{MEMORY_ID}/history"));
-        assert!(body.is_none());
-    }
-
-    #[test]
-    fn rejects_unexpected_memory_arguments() {
-        let data = serde_json::json!({});
-        let validation_error = Some(VALIDATION_FAILED.to_string());
-
-        for (action, id, body) in [
-            ("create", Some(MEMORY_ID), Some(&data)),
-            ("update", None, Some(&data)),
-            ("update", Some(MEMORY_ID), None),
-            ("merge", Some(MEMORY_ID), None),
-            ("history", Some(MEMORY_ID), Some(&data)),
-            ("revision", Some(MEMORY_ID), None),
-            ("restore_revision", Some(MEMORY_ID), None),
-            ("lock", Some(MEMORY_ID), None),
-            ("forget", Some(MEMORY_ID), None),
-            ("unknown", None, None),
-            ("../memories", None, None),
-        ] {
-            assert_eq!(memory_target(action, id, body).err(), validation_error);
-        }
-
-        assert_eq!(
-            memory_target("update", Some("../memory"), Some(&data)).err(),
-            validation_error
-        );
-        assert_eq!(
-            memory_target("create", None, Some(&serde_json::json!([]))).err(),
-            validation_error
-        );
-    }
-
-    #[test]
-    fn maps_relationship_actions_to_fixed_paths_and_methods() {
-        let data = serde_json::json!({ "id": MEMORY_ID });
-
-        for action in [
-            "entity-list",
-            "entity-create",
-            "entity-update",
-            "entity-archive",
-            "entity-restore",
-            "suggest",
-            "decide",
-            "list",
-            "create",
-            "update",
-            "remove",
-        ] {
-            let (method, path, body) = relationship_target(action, Some(&data)).unwrap();
-            assert_eq!(method.as_str(), "POST");
-            assert_eq!(path, format!("/relationships/{action}"));
-            assert_eq!(body, &data);
-        }
-    }
-
-    #[test]
-    fn rejects_unexpected_relationship_arguments() {
-        let data = serde_json::json!({});
-        let validation_error = Some(VALIDATION_FAILED.to_string());
-
-        for action in [
-            "unknown",
-            "../entities",
-            "entity-list/../remove",
-            "entity-list/",
-            "entity-list?x=1",
-            "ENTITY-LIST",
-            "",
-        ] {
-            assert_eq!(
-                relationship_target(action, Some(&data)).err(),
-                validation_error
-            );
-        }
-
-        for value in [
-            serde_json::json!([]),
-            serde_json::json!("id"),
-            serde_json::json!(null),
-        ] {
-            assert_eq!(
-                relationship_target("create", Some(&value)).err(),
-                validation_error
-            );
-        }
-        assert_eq!(relationship_target("create", None).err(), validation_error);
-    }
-
-    #[test]
-    fn maps_timeline_to_the_fixed_post_route() {
-        let (method, path) = timeline_target();
-        assert_eq!(method.as_str(), "POST");
-        assert_eq!(path, "/timeline");
-    }
-
-    #[test]
-    fn maps_memory_candidate_actions_to_fixed_routes() {
-        for (action, path) in [
-            ("preview", "/memory-candidates/preview"),
-            ("generate", "/memory-candidates/generate"),
-            ("queue", "/memory-candidates/queue"),
-            ("reviews", "/memory-candidates/reviews"),
-            ("compare", "/memory-candidates/compare"),
-            ("dismiss", "/memory-candidates/dismiss"),
-        ] {
-            assert_eq!(memory_candidate_path(action).unwrap(), path);
-        }
-        for action in [
-            "unknown",
-            "../entries",
-            "preview?x=1",
-            "",
-            "PREVIEW",
-            "preview/../generate",
-        ] {
-            assert_eq!(
-                memory_candidate_path(action).unwrap_err(),
-                VALIDATION_FAILED
-            );
-        }
-    }
-
-    #[test]
     fn maps_summary_actions_to_fixed_routes() {
         for (action, path) in [
             ("status", "/summary/status"),
             ("budget", "/summary/budget"),
-            ("preview", "/summary/preview"),
-            ("generate", "/summary/generate"),
         ] {
             assert_eq!(summary_path(action).unwrap(), path);
         }
-        for action in ["unknown", "../entries", "status?x=1", "", "STATUS"] {
+        for action in ["unknown", "../entries", "status?x=1", "", "STATUS", "preview", "generate"] {
             assert_eq!(summary_path(action).unwrap_err(), VALIDATION_FAILED);
         }
     }

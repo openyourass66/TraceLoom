@@ -49,20 +49,6 @@ def seed_v19(data: Path) -> tuple[str, str]:
             "knowledge_folders",
         ):
             connection.execute(f"DROP TABLE {table}")
-        connection.execute("DROP TABLE automatic_consent")
-        connection.execute("""
-            CREATE TABLE automatic_consent (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                profile_id TEXT NOT NULL,
-                fingerprint TEXT NOT NULL,
-                since TEXT NOT NULL,
-                categories TEXT NOT NULL
-            )
-        """)
-        connection.execute(
-            "INSERT INTO automatic_consent VALUES "
-            "(1, 'legacy-profile', 'legacy-fingerprint', '2026-12-01T00:00:00.000000Z', '[]')"
-        )
         connection.execute("PRAGMA user_version = 19")
         connection.commit()
     return note_id, journal_id
@@ -81,10 +67,6 @@ def verify(command: list[str], root: Path) -> None:
         note = call(port, "GET", f"/entries/{migrated_note}")
         assert note["category"] is None
         assert set(note["tags"]) == {"原有标签", "学习与技术", "阅读与兴趣"}
-        with closing(sqlite3.connect(data / "zhiji.sqlite3")) as connection:
-            assert connection.execute(
-                "SELECT module, profile_id FROM automatic_consent"
-            ).fetchall() == [("knowledge", "legacy-profile")]
         print("PASS v19 categories migrate to knowledge tags and inbox placement", flush=True)
 
         created = call(
