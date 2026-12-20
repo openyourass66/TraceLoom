@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import FileContextMenu from './FileContextMenu.vue'
 import NavIcon from './NavIcon.vue'
 import {
@@ -39,7 +39,7 @@ const emit = defineEmits<{
   source: [value: string]
   sources: []
   renameFolder: [folder: KnowledgeFolder]
-  moveFolder: [id: string, parentId: string | null]
+  moveFolder: [folder: KnowledgeFolder]
   dissolveFolder: [folder: KnowledgeFolder]
   deleteFolder: [folder: KnowledgeFolder]
 }>()
@@ -47,11 +47,10 @@ const emit = defineEmits<{
 const categorySearch = ref('')
 const newFolderOpen = ref(false)
 const newFolderName = ref('')
-const folderSettingsOpen = ref(false)
-const folderParentId = ref('')
 const folderMenu = ref<{ folder: KnowledgeFolder; x: number; y: number; trigger: HTMLElement } | null>(null)
 const folderMenuItems = [
   { id: 'rename', label: '重命名…', icon: 'pen' },
+  { id: 'move', label: '移动文件夹…', icon: 'graph' },
   { id: 'dissolve', label: '解散文件夹…', icon: 'folder' },
   { id: 'delete', label: '删除文件夹…', icon: 'trash', danger: true, separatorBefore: true },
 ]
@@ -77,27 +76,9 @@ const folderRows = computed(() => {
   return foldersInTreeOrder(props.folders.filter(folder => visible.has(folder.id)))
 })
 
-const activeFolderRecord = computed(() =>
-  props.folders.find(folder => folder.id === props.activeFolder) ?? null,
-)
-function isInsideActiveFolder(folder: KnowledgeFolder): boolean {
-  const active = activeFolderRecord.value
-  if (!active) return false
-  let parent = folder.parent_id
-  for (let depth = 0; parent && depth < 32; depth += 1) {
-    if (parent === active.id) return true
-    parent = props.folders.find(candidate => candidate.id === parent)?.parent_id ?? null
-  }
-  return false
-}
 const newFolderParent = computed(() => {
   if (!props.activeFolder) return null
   return props.folders.find(folder => folder.id === props.activeFolder)?.id ?? null
-})
-
-watch(() => props.activeFolder, () => {
-  folderParentId.value = activeFolderRecord.value?.parent_id ?? ''
-  folderSettingsOpen.value = false
 })
 
 function openFolderMenu(event: MouseEvent | KeyboardEvent, folder: KnowledgeFolder): void {
@@ -127,13 +108,9 @@ function runFolderAction(action: string): void {
   if (!folder) return
   closeFolderMenu(true)
   if (action === 'rename') emit('renameFolder', folder)
+  if (action === 'move') emit('moveFolder', folder)
   if (action === 'dissolve') emit('dissolveFolder', folder)
   if (action === 'delete') emit('deleteFolder', folder)
-}
-
-function moveActiveFolder(): void {
-  if (!activeFolderRecord.value) return
-  emit('moveFolder', activeFolderRecord.value.id, folderParentId.value || null)
 }
 
 function submitFolder(): void {
@@ -231,31 +208,6 @@ const tags = computed(() => {
         <small>{{ folder.total_count }}</small>
       </button>
       <p v-if="!folderRows.length" class="collection-empty">{{ folders.length ? '没有匹配的资料文件夹' : '还没有资料文件夹' }}</p>
-      <button
-        v-if="activeFolderRecord"
-        type="button"
-        class="collection-folder-manage"
-        :aria-expanded="folderSettingsOpen"
-        @click="folderSettingsOpen = !folderSettingsOpen"
-      >
-        <NavIcon name="settings" />
-        <span>移动当前文件夹</span>
-      </button>
-      <div v-if="folderSettingsOpen && activeFolderRecord" class="collection-folder-settings">
-        <label>
-          <span>父文件夹</span>
-          <select v-model="folderParentId" :disabled="busy">
-            <option value="">根级</option>
-            <option
-              v-for="folder in folders"
-              :key="folder.id"
-              :value="folder.id"
-              :disabled="folder.id === activeFolderRecord.id || isInsideActiveFolder(folder)"
-            >{{ '　'.repeat(folder.depth) }}{{ folder.name }}</option>
-          </select>
-        </label>
-        <button type="button" class="command-button" :disabled="busy" @click="moveActiveFolder">移动</button>
-      </div>
       <FileContextMenu
         v-if="folderMenu"
         :key="`${folderMenu.folder.id}-${folderMenu.x}-${folderMenu.y}`"

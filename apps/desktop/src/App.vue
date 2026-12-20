@@ -257,6 +257,10 @@ const renameFolderDialog = ref<HTMLDialogElement | null>(null)
 const folderToRename = ref<KnowledgeFolder | null>(null)
 const folderRenameValue = ref('')
 const folderRenameError = ref('')
+const moveFolderDialog = ref<HTMLDialogElement | null>(null)
+const folderToMove = ref<KnowledgeFolder | null>(null)
+const moveFolderParent = ref('')
+const folderMoveError = ref('')
 const knowledgeOrganization = ref<KnowledgeOrganization>({
   folders: [],
   assignments: {},
@@ -484,6 +488,12 @@ function folderScope(folderId: string): Set<string> {
   return ids
 }
 const activeFolderScope = computed(() => activeFolder.value ? folderScope(activeFolder.value) : null)
+const moveFolderScope = computed(() => folderToMove.value ? folderScope(folderToMove.value.id) : null)
+const canSubmitFolderMove = computed(() => {
+  const folder = folderToMove.value
+  return folder && moveFolderParent.value !== (folder.parent_id ?? '')
+    && !moveFolderScope.value?.has(moveFolderParent.value)
+})
 const filteredEntries = computed<DisplayEntry[]>(() => {
   if (showingSearch.value) {
     return searchResults.value
@@ -1526,18 +1536,30 @@ async function renameFolder(): Promise<void> {
   }
 }
 
-async function moveFolder(folderId: string, parentId: string | null): Promise<void> {
-  if (!isReady.value || organizationBusy.value) return
+function openFolderMove(folder: KnowledgeFolder): void {
+  if (folderActionBlocked()) return
+  folderToMove.value = folder
+  moveFolderParent.value = folder.parent_id ?? ''
+  folderMoveError.value = ''
+  moveFolderDialog.value?.showModal()
+}
+
+async function moveFolder(): Promise<void> {
+  const folder = folderToMove.value
+  if (!folder || !canSubmitFolderMove.value || folderActionBlocked()) return
   organizationBusy.value = true
+  folderMoveError.value = ''
   try {
-    knowledgeOrganization.value = await updateKnowledgeFolder(folderId, { parent_id: parentId })
-    feedback.value = { text: '资料文件夹位置已更新。', tone: 'success' }
+    knowledgeOrganization.value = await updateKnowledgeFolder(folder.id, { parent_id: moveFolderParent.value || null })
+    moveFolderDialog.value?.close()
+    setFeedback(`已移动文件夹「${folder.name}」。`, 'success')
   } catch (cause) {
-    feedback.value = {
-      text: isWorkspaceError(cause, 'KNOWLEDGE_FOLDER_CYCLE')
-        ? '不能把资料文件夹移动到自身或其子文件夹中。'
-        : '资料文件夹移动失败。',
-      tone: 'error',
+    if (isWorkspaceError(cause, 'KNOWLEDGE_FOLDER_EXISTS')) {
+      folderMoveError.value = '目标位置已有同名文件夹。'
+    } else if (isWorkspaceError(cause, 'KNOWLEDGE_FOLDER_CYCLE')) {
+      folderMoveError.value = '请选择文件夹自身和子文件夹以外的位置。'
+    } else {
+      folderMoveError.value = '资料文件夹移动失败。'
     }
   } finally {
     organizationBusy.value = false
@@ -3861,7 +3883,7 @@ onBeforeUnmount(() => {
         @folder="activeFolder = $event"
         @create-folder="createFolder"
         @rename-folder="openFolderRename"
-        @move-folder="moveFolder"
+        @move-folder="openFolderMove"
         @dissolve-folder="dissolveFolder"
         @delete-folder="deleteFolder"
         @organization="organizationView = $event"
@@ -4763,6 +4785,30 @@ onBeforeUnmount(() => {
         <div class="confirmation-dialog__actions">
           <button type="button" class="button" :disabled="organizationBusy" @click="renameFolderDialog?.close()">取消</button>
           <button type="submit" class="button button--primary" :disabled="organizationBusy || !folderRenameValue.trim()">保存名称</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog ref="moveFolderDialog" class="confirmation-dialog" aria-labelledby="folder-move-title"
+      @cancel="organizationBusy && $event.preventDefault()">
+      <form @submit.prevent="moveFolder">
+        <header class="dialog__header"><h2 id="folder-move-title">移动资料文件夹</h2></header>
+        <div class="dialog__body property-field">
+          <label for="folder-move-parent">将「{{ folderToMove?.name }}」移动到</label>
+          <select id="folder-move-parent" v-model="moveFolderParent" :disabled="organizationBusy" autofocus>
+            <option value="">根级（最外层）</option>
+            <option
+              v-for="folder in orderedKnowledgeFolders"
+              :key="folder.id"
+              :value="folder.id"
+              :disabled="moveFolderScope?.has(folder.id)"
+            >{{ '　'.repeat(folder.depth) }}{{ folder.name }}</option>
+          </select>
+          <p v-if="folderMoveError" role="alert">{{ folderMoveError }}</p>
+        </div>
+        <div class="confirmation-dialog__actions">
+          <button type="button" class="button" :disabled="organizationBusy" @click="moveFolderDialog?.close()">取消</button>
+          <button type="submit" class="button button--primary" :disabled="organizationBusy || !canSubmitFolderMove">移动</button>
         </div>
       </form>
     </dialog>

@@ -1182,27 +1182,6 @@ kbd {
   font-size: 11px;
 }
 .collection-new-folder button { white-space: nowrap; }
-.collection-folder-settings {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 6px;
-  margin: 2px 6px 7px;
-  padding: 8px;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--paper) 72%, transparent);
-}
-.collection-folder-settings label { display: grid; gap: 3px; min-width: 0; }
-.collection-folder-settings label > span { color: var(--faint); font-size: 11px; }
-.collection-folder-settings input,
-.collection-folder-settings select {
-  min-width: 0;
-  padding: 4px 6px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--surface);
-  font-size: 11px;
-}
 .entry-list-group { display: grid; gap: 5px; }
 .entry-annotation {
   max-width: 100%;
