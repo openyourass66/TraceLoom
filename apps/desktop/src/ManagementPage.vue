@@ -55,7 +55,6 @@ const modes: ReadonlyArray<{ value: Mode; label: string }> = [
 
 const palette = ref<Palette>('dai')
 const mode = ref<Mode>('system')
-const reduceMotion = ref(false)
 const systemDark = ref(false)
 const storageFailed = ref(false)
 const encrypted = ref<boolean | null>(null)
@@ -90,8 +89,6 @@ function readAppearance(): void {
     const nextPalette = normalizePalette(saved.palette)
     if (nextPalette) palette.value = nextPalette
     if (saved.mode === 'system' || saved.mode === 'light' || saved.mode === 'dark') mode.value = saved.mode
-    if (saved.motion === 'reduce') reduceMotion.value = true
-    else if (saved.motion === 'full') reduceMotion.value = false
   } catch {
     // 存储不可读时沿用默认外观。
   }
@@ -101,7 +98,6 @@ function applyAppearance(): void {
   const root = document.documentElement
   root.dataset.palette = palette.value
   root.dataset.mode = mode.value === 'system' ? (systemDark.value ? 'dark' : 'light') : mode.value
-  root.dataset.motion = reduceMotion.value ? 'reduce' : 'full'
 }
 
 function saveAppearance(): void {
@@ -110,7 +106,6 @@ function saveAppearance(): void {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({
       palette: palette.value,
       mode: mode.value,
-      motion: reduceMotion.value ? 'reduce' : 'full',
     }))
   } catch {
     storageFailed.value = true
@@ -131,7 +126,7 @@ function onAppearanceChanged(): void {
   })
 }
 
-watch([palette, mode, reduceMotion], () => {
+watch([palette, mode], () => {
   applyAppearance()
   if (syncingExternal) return
   saveAppearance()
@@ -397,16 +392,6 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <label class="settings-row settings-row--toggle">
-                <span class="settings-row__info">
-                  <strong>减少界面动效</strong>
-                  <small>关闭页面过渡与微动画，降低视觉干扰。</small>
-                </span>
-                <span class="switch">
-                  <input v-model="reduceMotion" type="checkbox" />
-                  <span class="switch__track" aria-hidden="true"></span>
-                </span>
-              </label>
               <p v-if="storageFailed" class="settings-warn" role="alert">本机存储不可用，外观设置仅在本次运行中生效。</p>
             </section>
 

@@ -18,6 +18,7 @@ const props = defineProps<{
   activeFolder: string
   organizationView: OrganizationView
   dropFolderId: string
+  droppedFolderId: string
   ready: boolean
   busy: boolean
   trashCount: number
@@ -197,7 +198,10 @@ const tags = computed(() => {
         aria-haspopup="menu"
         aria-keyshortcuts="Shift+F10"
         :data-knowledge-folder="folder.id"
-        :class="{ 'collection-folder--drop': dropFolderId === folder.id }"
+        :class="{
+          'collection-folder--drop': dropFolderId === folder.id,
+          'collection-folder--dropped': droppedFolderId === folder.id,
+        }"
         :style="{ paddingInlineStart: `${10 + folder.depth * 14}px` }"
         @click="emit('organization', 'active'); emit('folder', folder.id); emit('source', '')"
         @contextmenu="openFolderMenu($event, folder)"
@@ -205,7 +209,11 @@ const tags = computed(() => {
       >
         <NavIcon name="folder" />
         <span>{{ folder.name }}</span>
-        <small>{{ folder.total_count }}</small>
+        <span class="collection-folder-meta">
+          <span v-if="dropFolderId === folder.id" class="collection-folder-drop-label">松手放入</span>
+          <span v-else-if="droppedFolderId === folder.id" class="collection-folder-drop-label">已放入</span>
+          <small>{{ folder.total_count }}</small>
+        </span>
       </button>
       <p v-if="!folderRows.length" class="collection-empty">{{ folders.length ? '没有匹配的资料文件夹' : '还没有资料文件夹' }}</p>
       <FileContextMenu

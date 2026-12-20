@@ -249,9 +249,12 @@ const organizationView = ref<OrganizationView>('active')
 const evolutionId = ref<string | null>(null)
 const categoryFilter = ref('')
 const activeFolder = ref('')
-const draggingEntry = ref(false)
+const draggingEntry = ref<DisplayEntry | null>(null)
+const entryDragPreview = ref<HTMLElement | null>(null)
 const dropFolderId = ref('')
-let entryPointer: { id: number; entryId: string; x: number; y: number; row: HTMLElement } | null = null
+const droppedFolderId = ref('')
+let dropFeedbackTimer: ReturnType<typeof setTimeout> | undefined
+let entryPointer: { id: number; entry: DisplayEntry; x: number; y: number; row: HTMLElement } | null = null
 let suppressDragClick = false
 const renameFolderDialog = ref<HTMLDialogElement | null>(null)
 const folderToRename = ref<KnowledgeFolder | null>(null)
@@ -1624,17 +1627,29 @@ async function deleteFolder(folder: KnowledgeFolder): Promise<void> {
   }
 }
 
-async function moveKnowledgeEntry(entryId: string, folderId: string): Promise<void> {
+async function moveKnowledgeEntry(entryId: string, folderId: string, dragged = false): Promise<void> {
   if (folderActionBlocked() || (knowledgeOrganization.value.assignments[entryId] ?? '') === folderId) return
   organizationBusy.value = true
   try {
     knowledgeOrganization.value = await assignKnowledgeFolder(folderId || null, [entryId])
-    setFeedback(folderId ? '已移动资料。' : '已移出资料文件夹。', 'success')
+    if (dragged && folderId) {
+      clearFolderDropFeedback()
+      droppedFolderId.value = folderId
+      dropFeedbackTimer = setTimeout(clearFolderDropFeedback, 1100)
+    }
+    const folder = knowledgeOrganization.value.folders.find(candidate => candidate.id === folderId)
+    setFeedback(folder ? `已移入「${folder.name}」。` : '已移出资料文件夹。', 'success')
   } catch {
     setFeedback('移动资料失败，请刷新后重试。', 'error')
   } finally {
     organizationBusy.value = false
   }
+}
+
+function clearFolderDropFeedback(): void {
+  clearTimeout(dropFeedbackTimer)
+  dropFeedbackTimer = undefined
+  droppedFolderId.value = ''
 }
 
 async function moveCurrentToFolder(event: Event): Promise<void> {
@@ -1652,7 +1667,7 @@ function canDragEntry(entry: DisplayEntry): boolean {
 function startEntryDrag(event: PointerEvent, entry: DisplayEntry): void {
   if (!event.isPrimary || event.button !== 0 || event.pointerType === 'touch'
     || !canDragEntry(entry) || !(event.currentTarget instanceof HTMLElement)) return
-  entryPointer = { id: event.pointerId, entryId: entry.id, x: event.clientX, y: event.clientY, row: event.currentTarget }
+  entryPointer = { id: event.pointerId, entry, x: event.clientX, y: event.clientY, row: event.currentTarget }
 }
 
 function updateEntryDrag(event: PointerEvent): void {
@@ -1669,32 +1684,35 @@ function updateEntryDrag(event: PointerEvent): void {
       return
     }
     start.row.setPointerCapture(event.pointerId)
-    draggingEntry.value = true
+    clearFolderDropFeedback()
+    draggingEntry.value = start.entry
   }
   event.preventDefault()
+  entryDragPreview.value?.style.setProperty('--entry-drag-x', `${event.clientX}px`)
+  entryDragPreview.value?.style.setProperty('--entry-drag-y', `${event.clientY}px`)
   const element = document.elementFromPoint(event.clientX, event.clientY)
   const target = element?.closest<HTMLElement>('button[data-knowledge-folder]')?.dataset.knowledgeFolder ?? ''
-  dropFolderId.value = target === knowledgeOrganization.value.assignments[start.entryId] ? '' : target
+  dropFolderId.value = target === knowledgeOrganization.value.assignments[start.entry.id] ? '' : target
 }
 
 function cancelEntryDrag(): void {
   const start = entryPointer
   entryPointer = null
   if (start?.row.hasPointerCapture(start.id)) start.row.releasePointerCapture(start.id)
-  draggingEntry.value = false
+  draggingEntry.value = null
   dropFolderId.value = ''
 }
 
 function finishEntryDrag(event: PointerEvent): void {
   if (!entryPointer || event.pointerId !== entryPointer.id) return
-  const { entryId } = entryPointer
+  const { entry } = entryPointer
   const target = dropFolderId.value
   if (draggingEntry.value) {
     suppressDragClick = true
     window.requestAnimationFrame(() => { suppressDragClick = false })
   }
   cancelEntryDrag()
-  if (target) void moveKnowledgeEntry(entryId, target)
+  if (target) void moveKnowledgeEntry(entry.id, target, true)
 }
 
 function blockEntryDragClick(event: MouseEvent): void {
@@ -3789,6 +3807,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointercancel', cancelEntryDrag)
   window.removeEventListener('blur', cancelEntryDrag)
   cancelEntryDrag()
+  clearFolderDropFeedback()
   document.removeEventListener('visibilitychange', flushDraftWhenHidden)
   compactQuery.removeEventListener('change', updateCompactMode)
   if (updateCheckTimer !== undefined) {
@@ -3807,6 +3826,20 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <Teleport to="body">
+    <div
+      v-show="draggingEntry"
+      ref="entryDragPreview"
+      class="entry-drag-preview"
+      :class="{ 'entry-drag-preview--over-folder': dropFolderId }"
+      aria-hidden="true"
+    >
+      <div v-if="draggingEntry" class="entry-drag-preview__card">
+        <span class="entry-drag-preview__icon"><NavIcon :name="draggingEntry.kind" /></span>
+        <span class="entry-drag-preview__title">{{ entryDisplayTitle(draggingEntry) }}</span>
+      </div>
+    </div>
+  </Teleport>
   <Transition name="splash-fade">
     <SplashScreen v-if="bootSplashVisible" :status="status" @finished="bootSplashVisible = false" />
   </Transition>
@@ -3875,6 +3908,7 @@ onBeforeUnmount(() => {
         :active-folder="activeFolder"
         :organization-view="organizationView"
         :drop-folder-id="dropFolderId"
+        :dropped-folder-id="droppedFolderId"
         :ready="isReady"
         :busy="folderActionBlocked()"
         :trash-count="trashedEntries.length"
@@ -4116,7 +4150,10 @@ onBeforeUnmount(() => {
               v-for="entry in group.entries"
               :key="entry.id"
               class="entry-row"
-              :class="{ 'entry-row--movable': canDragEntry(entry) }"
+              :class="{
+                'entry-row--movable': canDragEntry(entry),
+                'entry-row--dragging': draggingEntry?.id === entry.id,
+              }"
               @pointerdown="startEntryDrag($event, entry)"
               @contextmenu="openEntryContextMenu($event, entry)"
             >

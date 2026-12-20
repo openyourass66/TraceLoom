@@ -9,7 +9,6 @@ function initAppearance(): void {
   const apply = (systemDark: boolean): void => {
     let palette = 'dai'
     let mode = 'system'
-    let motion = 'full'
     try {
       const raw = localStorage.getItem('zhiji.appearance')
       if (raw) {
@@ -24,7 +23,6 @@ function initAppearance(): void {
         if (saved.mode === 'system' || saved.mode === 'light' || saved.mode === 'dark') {
           mode = saved.mode
         }
-        if (saved.motion === 'reduce') motion = 'reduce'
       }
     } catch {
       // 存储不可读时沿用默认外观。
@@ -32,7 +30,6 @@ function initAppearance(): void {
     const root = document.documentElement
     root.dataset.palette = palette
     root.dataset.mode = mode === 'system' ? (systemDark ? 'dark' : 'light') : mode
-    root.dataset.motion = motion
   }
 
   const media = typeof window.matchMedia === 'function'
@@ -40,6 +37,14 @@ function initAppearance(): void {
     : null
   apply(media?.matches ?? false)
   media?.addEventListener('change', (event) => apply(event.matches))
+
+  const motion = typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-reduced-motion: reduce)')
+    : null
+  document.documentElement.dataset.motion = motion?.matches ? 'reduce' : 'full'
+  motion?.addEventListener('change', (event) => {
+    document.documentElement.dataset.motion = event.matches ? 'reduce' : 'full'
+  })
 }
 
 initAppearance()

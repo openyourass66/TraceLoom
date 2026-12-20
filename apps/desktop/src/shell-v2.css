@@ -1160,10 +1160,34 @@ kbd {
 }
 .collection-block > button:hover { background: color-mix(in srgb, var(--paper) 65%, transparent); color: var(--text); }
 .collection-block > button[aria-pressed="true"] { background: var(--active); color: var(--accent); font-weight: 650; }
-.collection-block > button.collection-folder--drop {
-  background: var(--active);
+.collection-block > button:is(.collection-folder--drop, .collection-folder--dropped) {
+  background: color-mix(in srgb, var(--active) 78%, var(--accent));
   color: var(--accent);
+  font-weight: 650;
   box-shadow: inset 0 0 0 2px var(--accent);
+}
+.collection-folder--drop > svg { animation: folder-drop-lift 260ms cubic-bezier(.2, .8, .3, 1.2); }
+.collection-block > button.collection-folder--dropped {
+  background: var(--active);
+  animation: folder-drop-arrival 500ms ease-out;
+}
+.collection-folder-meta { display: flex; align-items: center; gap: 5px; }
+.collection-folder-drop-label {
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--paper);
+  color: var(--accent);
+  font-size: 11px;
+  line-height: 1.35;
+}
+@keyframes folder-drop-lift {
+  0% { transform: translateY(0) rotate(0); }
+  55% { transform: translateY(-3px) rotate(-12deg); }
+  100% { transform: translateY(0) rotate(0); }
+}
+@keyframes folder-drop-arrival {
+  from { box-shadow: inset 0 0 0 2px var(--accent), 0 0 0 2px var(--accent); }
+  to { box-shadow: inset 0 0 0 2px var(--accent), 0 0 0 7px transparent; }
 }
 .collection-block > button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .collection-block > button small { color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; }
@@ -1282,8 +1306,65 @@ kbd {
 .workspace--knowledge .entry-title { font-size: 12px; white-space: normal; line-height: 1.4; }
 .workspace--knowledge .entry-detail { flex-wrap: wrap; font-size: 11px; white-space: normal; }
 .entry-row--movable .entry-open { cursor: grab; user-select: none; }
+.workspace--knowledge .entry-row--dragging .entry-open {
+  opacity: .48;
+  border-color: var(--accent);
+  border-style: dashed;
+}
 .workspace--dragging-entry,
 .workspace--dragging-entry button { cursor: grabbing; }
+.entry-drag-preview {
+  --entry-drag-width: min(230px, calc(100vw - 16px));
+  position: fixed;
+  z-index: 1100;
+  inset: 0 auto auto 0;
+  width: var(--entry-drag-width);
+  pointer-events: none;
+  transform: translate3d(
+    clamp(8px, calc(var(--entry-drag-x, 0px) + 14px), calc(100vw - var(--entry-drag-width) - 8px)),
+    clamp(8px, calc(var(--entry-drag-y, 0px) + 16px), calc(100vh - 52px)),
+    0
+  );
+}
+.entry-drag-preview__card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 62%, var(--line));
+  border-radius: 10px;
+  background: var(--paper);
+  color: var(--text);
+  box-shadow: var(--shadow-md);
+  animation: entry-drag-lift 160ms cubic-bezier(.2, .8, .3, 1.1) both;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+.entry-drag-preview--over-folder .entry-drag-preview__card {
+  border-color: var(--accent);
+  background: var(--active);
+}
+.entry-drag-preview__icon {
+  display: grid;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  place-items: center;
+  border-radius: 7px;
+  background: var(--active);
+  color: var(--accent);
+}
+.entry-drag-preview__title {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@keyframes entry-drag-lift {
+  from { opacity: 0; transform: translateY(5px) scale(.96); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
 .workspace--knowledge .entry-folder-path {
   display: flex;
   align-items: flex-start;
