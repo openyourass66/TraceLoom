@@ -24,12 +24,12 @@ const props = defineProps<{
   trashCount: number
   sources: KnowledgeSource[]
   activeSource: string
+  createFolder: (name: string, parentId: string | null) => Promise<string | null>
 }>()
 
 const emit = defineEmits<{
   category: [value: string]
   folder: [value: string]
-  createFolder: [name: string, parentId: string | null]
   organization: [value: OrganizationView]
   addMaterial: []
   newNote: []
@@ -46,11 +46,16 @@ const emit = defineEmits<{
 }>()
 
 const categorySearch = ref('')
-const newFolderOpen = ref(false)
+const newFolderTarget = ref<{ parent: KnowledgeFolder | null } | null>(null)
 const newFolderName = ref('')
+const newFolderError = ref('')
+const newFolderInput = ref<HTMLInputElement | null>(null)
+const rootFolderButton = ref<HTMLButtonElement | null>(null)
+let newFolderTrigger: HTMLElement | null = null
 const folderMenu = ref<{ folder: KnowledgeFolder; x: number; y: number; trigger: HTMLElement } | null>(null)
 const folderMenuItems = [
-  { id: 'rename', label: '重命名…', icon: 'pen' },
+  { id: 'create-child', label: '新建子文件夹…', icon: 'plus' },
+  { id: 'rename', label: '重命名…', icon: 'pen', separatorBefore: true },
   { id: 'move', label: '移动文件夹…', icon: 'graph' },
   { id: 'dissolve', label: '解散文件夹…', icon: 'folder' },
   { id: 'delete', label: '删除文件夹…', icon: 'trash', danger: true, separatorBefore: true },
@@ -77,10 +82,27 @@ const folderRows = computed(() => {
   return foldersInTreeOrder(props.folders.filter(folder => visible.has(folder.id)))
 })
 
-const newFolderParent = computed(() => {
-  if (!props.activeFolder) return null
-  return props.folders.find(folder => folder.id === props.activeFolder)?.id ?? null
+const newFolderLocation = computed(() => {
+  const parent = newFolderTarget.value?.parent
+  return parent ? `在「${parent.name}」下新建子文件夹` : '在根目录新建文件夹'
 })
+
+function openNewFolder(parent: KnowledgeFolder | null, trigger: HTMLElement | null): void {
+  if (!props.ready || props.busy) return
+  newFolderTarget.value = { parent }
+  newFolderTrigger = trigger
+  newFolderError.value = ''
+  void nextTick(() => newFolderInput.value?.focus({ preventScroll: true }))
+}
+
+function closeNewFolder(): void {
+  const trigger = newFolderTrigger
+  newFolderTarget.value = null
+  newFolderName.value = ''
+  newFolderError.value = ''
+  newFolderTrigger = null
+  void nextTick(() => trigger?.focus({ preventScroll: true }))
+}
 
 function openFolderMenu(event: MouseEvent | KeyboardEvent, folder: KnowledgeFolder): void {
   if (event instanceof KeyboardEvent && event.key !== 'ContextMenu' && event.key !== 'Apps'
@@ -105,21 +127,29 @@ function closeFolderMenu(restoreFocus: boolean): void {
 }
 
 function runFolderAction(action: string): void {
-  const folder = folderMenu.value?.folder
-  if (!folder) return
-  closeFolderMenu(true)
+  const menu = folderMenu.value
+  if (!menu) return
+  const { folder, trigger } = menu
+  closeFolderMenu(action !== 'create-child')
+  if (action === 'create-child') openNewFolder(folder, trigger)
   if (action === 'rename') emit('renameFolder', folder)
   if (action === 'move') emit('moveFolder', folder)
   if (action === 'dissolve') emit('dissolveFolder', folder)
   if (action === 'delete') emit('deleteFolder', folder)
 }
 
-function submitFolder(): void {
+async function submitFolder(): Promise<void> {
+  const target = newFolderTarget.value
   const name = newFolderName.value.trim()
-  if (!name) return
-  emit('createFolder', name, newFolderParent.value)
-  newFolderName.value = ''
-  newFolderOpen.value = false
+  if (!target || !name || !props.ready || props.busy) return
+  newFolderError.value = ''
+  const error = await props.createFolder(name, target.parent?.id ?? null)
+  if (error) {
+    newFolderError.value = error
+    void nextTick(() => newFolderInput.value?.focus({ preventScroll: true }))
+  } else {
+    closeNewFolder()
+  }
 }
 
 const tags = computed(() => {
@@ -175,20 +205,38 @@ const tags = computed(() => {
     <section class="collection-block">
       <header>
         <h2>资料文件夹</h2>
-        <button type="button" aria-label="新建资料文件夹" :disabled="!ready || busy" @click="newFolderOpen = !newFolderOpen">
-          <NavIcon name="folder" />
+        <button
+          ref="rootFolderButton"
+          type="button"
+          aria-label="新建资料文件夹"
+          title="在根目录新建文件夹"
+          :aria-expanded="Boolean(newFolderTarget && !newFolderTarget.parent)"
+          :disabled="!ready || busy"
+          @click="openNewFolder(null, rootFolderButton)"
+        >
+          <NavIcon name="plus" />
         </button>
       </header>
-      <form v-if="newFolderOpen" class="collection-new-folder" @submit.prevent="submitFolder">
+      <form
+        v-if="newFolderTarget"
+        class="collection-new-folder"
+        @submit.prevent="submitFolder"
+        @keydown.esc.stop.prevent="!busy && closeNewFolder()"
+      >
+        <p id="knowledge-new-folder-location" class="collection-new-folder__location" :title="newFolderLocation">{{ newFolderLocation }}</p>
         <input
+          ref="newFolderInput"
           v-model="newFolderName"
           type="text"
           maxlength="100"
-          :placeholder="newFolderParent ? '在所选文件夹中新建' : '新建根级文件夹'"
+          placeholder="文件夹名称"
           aria-label="资料文件夹名称"
-          autofocus
+          aria-describedby="knowledge-new-folder-location"
+          :disabled="busy"
         />
         <button type="submit" class="command-button" :disabled="busy || !newFolderName.trim()">创建</button>
+        <button type="button" class="command-button" :disabled="busy" @click="closeNewFolder">取消</button>
+        <p v-if="newFolderError" class="collection-new-folder__error" role="alert">{{ newFolderError }}</p>
       </form>
       <button
         v-for="folder in folderRows"

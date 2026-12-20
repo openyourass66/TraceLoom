@@ -1490,24 +1490,26 @@ async function applyOrganization(next: Organization): Promise<void> {
   }
 }
 
-async function createFolder(name: string, parentId: string | null): Promise<void> {
-  if (!isReady.value || organizationBusy.value) return
+async function createFolder(name: string, parentId: string | null): Promise<string | null> {
+  if (folderActionBlocked()) return '暂时无法创建文件夹，请稍后重试。'
   organizationBusy.value = true
   feedback.value = null
   try {
     const next = await createKnowledgeFolder(name, parentId)
     knowledgeOrganization.value = next
-    const created = [...next.folders]
-      .filter(folder => folder.name === name.trim() && folder.parent_id === parentId)
-      .sort((left, right) => right.created_at.localeCompare(left.created_at))[0]
+    const created = next.folders.find(folder => folder.name === name && folder.parent_id === parentId)
     if (created) {
       organizationView.value = 'active'
       activeKnowledgeSource.value = ''
       activeFolder.value = created.id
     }
-    feedback.value = { text: `已创建资料文件夹「${name.trim()}」。`, tone: 'success' }
-  } catch {
-    feedback.value = { text: '资料文件夹创建失败，请检查名称或父文件夹。', tone: 'error' }
+    setFeedback(`已创建资料文件夹「${name}」。`, 'success')
+    return null
+  } catch (cause) {
+    if (isWorkspaceError(cause, 'KNOWLEDGE_FOLDER_EXISTS')) return '此位置已有同名文件夹。'
+    if (isWorkspaceError(cause, 'KNOWLEDGE_FOLDER_DEPTH')) return '此位置已达到文件夹层级上限。'
+    if (isWorkspaceError(cause, 'KNOWLEDGE_FOLDER_NOT_FOUND')) return '上级文件夹已不存在，请重新选择创建位置。'
+    return '资料文件夹创建失败，请稍后重试。'
   } finally {
     organizationBusy.value = false
   }
@@ -3915,7 +3917,7 @@ onBeforeUnmount(() => {
         :sources="knowledgeSources"
         :active-source="activeKnowledgeSource"
         @folder="activeFolder = $event"
-        @create-folder="createFolder"
+        :create-folder="createFolder"
         @rename-folder="openFolderRename"
         @move-folder="openFolderMove"
         @dissolve-folder="dissolveFolder"

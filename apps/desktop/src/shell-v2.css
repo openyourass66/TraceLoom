@@ -1193,10 +1193,23 @@ kbd {
 .collection-block > button small { color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; }
 .collection-new-folder {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   gap: 5px;
   margin: 2px 6px 6px;
 }
+.collection-new-folder__location,
+.collection-new-folder__error {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 11px;
+}
+.collection-new-folder__location {
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.collection-new-folder__error { color: var(--error); }
 .collection-new-folder input {
   min-width: 0;
   padding: 5px 7px;
