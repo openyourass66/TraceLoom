@@ -15,7 +15,6 @@ const props = defineProps<{
   entries: EntrySummary[]
   organization: Organization
   folders: KnowledgeFolder[]
-  inboxId: string
   initialId: string | null
 }>()
 const emit = defineEmits<{
@@ -30,15 +29,14 @@ const initial = props.entries.find((item) => item.id === props.initialId)
 const selected = ref(initial ? [initial.id] : [])
 const query = ref('')
 const limit = ref(60)
-const action = ref<'favorite' | 'unfavorite' | 'archive' | 'unarchive'>('favorite')
-const folderId = ref(props.inboxId)
+const action = ref<'favorite' | 'unfavorite'>('favorite')
+const folderId = ref('')
 const busy = ref(false)
 const error = ref('')
 const message = ref('')
 
 const actions = [
   { id: 'favorite', label: '收藏' }, { id: 'unfavorite', label: '取消收藏' },
-  { id: 'archive', label: '归档' }, { id: 'unarchive', label: '取消归档' },
 ] as const
 const matching = computed(() => {
   const term = query.value.trim().normalize('NFKC').toLocaleLowerCase()
@@ -71,15 +69,17 @@ async function applyToSelection(): Promise<void> {
 }
 
 async function moveSelection(): Promise<void> {
-  if (!selected.value.length || !folderId.value || busy.value) return
+  if (!selected.value.length || busy.value) return
   busy.value = true
   error.value = ''
   message.value = ''
   emit('busy', true)
   try {
-    const next = await assignKnowledgeFolder(folderId.value, selected.value)
+    const next = await assignKnowledgeFolder(folderId.value || null, selected.value)
     emit('foldersChanged', next)
-    message.value = `已将 ${selected.value.length} 条资料移入所选文件夹。`
+    message.value = folderId.value
+      ? `已将 ${selected.value.length} 条资料移入所选文件夹。`
+      : `已清除 ${selected.value.length} 条资料的文件夹归属。`
   } catch {
     error.value = '资料文件夹移动失败，请刷新后重试。'
   } finally {
@@ -103,7 +103,7 @@ onMounted(() => showPage(dialog.value))
       <header class="dialog__header organization-header">
         <div class="organization-heading">
           <h2 id="organization-title">批量整理</h2>
-          <p class="organization-subtitle">搜索并勾选资料，统一移动资料文件夹或调整收藏、归档状态。</p>
+          <p class="organization-subtitle">搜索并勾选资料，批量移动或调整收藏状态。</p>
         </div>
         <button type="button" class="button" :disabled="busy" @click="dialog?.close()">关闭</button>
       </header>
@@ -148,7 +148,6 @@ onMounted(() => showPage(dialog.value))
                     <span class="organization-entry__title">{{ entry.title }}</span>
                     <span class="organization-entry__meta">
                       <small v-if="organization.entries[entry.id]?.favorite">收藏</small>
-                      <small v-if="organization.entries[entry.id]?.archived">已归档</small>
                     </span>
                   </span>
                 </label>
@@ -165,18 +164,19 @@ onMounted(() => showPage(dialog.value))
             <label class="organization-field">
               <span>目标文件夹</span>
               <select v-model="folderId" :disabled="busy">
+                <option value="">不放入文件夹</option>
                 <option v-for="folder in folders" :key="folder.id" :value="folder.id">
                   {{ '　'.repeat(folder.depth) }}{{ folder.name }}
                 </option>
               </select>
             </label>
-            <button type="button" class="button button--primary organization-apply" :disabled="busy || !selected.length || !folderId" @click="moveSelection">
+            <button type="button" class="button button--primary organization-apply" :disabled="busy || !selected.length" @click="moveSelection">
               移动 {{ selected.length }} 条资料
             </button>
           </section>
 
           <form class="organization-panel-section organization-batch" @submit.prevent="applyToSelection">
-            <h3>收藏与归档状态</h3>
+            <h3>收藏状态</h3>
             <div class="organization-selection">
               <span>{{ selected.length }} / 100 条已选</span>
               <button v-if="selected.length" type="button" class="command-button" :disabled="busy" @click="selected = []">清除选择</button>

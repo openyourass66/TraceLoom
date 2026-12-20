@@ -16,6 +16,8 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
+from entries import DATA_VERSION
+
 TOKEN = secrets.token_hex(32)
 MODIFY_DATE = "2026-12-12"
 BODY = "# 周岚\r\n\r\n- [ ] 中文\r\n\r\n"
@@ -95,7 +97,7 @@ def verify(command, root):
         backup_files = [p for p in data.rglob("*") if p.is_file() and p != database and "backup" in p.parent.name.lower()]
         assert backup_files, "Existing v0 DB has no migration backup"
         with closing(sqlite3.connect(database)) as con:
-            assert con.execute("pragma user_version").fetchone() == (24,)
+            assert con.execute("pragma user_version").fetchone() == (DATA_VERSION,)
             assert con.execute("pragma journal_mode").fetchone() == ("wal",)
         print("PASS v0 migration, backup, schema version, WAL and authenticated entry API", flush=True)
         draft = {

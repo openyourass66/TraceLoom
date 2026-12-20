@@ -304,6 +304,19 @@ impl Sidecar {
                     .ok_or_else(|| VALIDATION_FAILED.to_string())?;
                 session.request(Method::DELETE, &format!("/knowledge/folders/{id}"), None)
             }
+            "dissolve_folder" | "trash_folder" => {
+                let id = source_id
+                    .filter(|value| is_entry_id(value))
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                if action == "dissolve_folder" {
+                    session.request(Method::POST, &format!("/knowledge/folders/{id}/dissolve"), None)
+                } else {
+                    let data = data
+                        .filter(|value| value.is_object())
+                        .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                    session.request_long(Method::POST, &format!("/knowledge/folders/{id}/trash"), Some(data))
+                }
+            }
             "assign_folder" => {
                 let id = source_id
                     .filter(|value| is_entry_id(value))
@@ -316,6 +329,12 @@ impl Sidecar {
                     &format!("/knowledge/folders/{id}/assign"),
                     Some(data),
                 )
+            }
+            "unassign_folder" => {
+                let data = data
+                    .filter(|value| value.is_object())
+                    .ok_or_else(|| VALIDATION_FAILED.to_string())?;
+                session.request(Method::POST, "/knowledge/folders/unassign", Some(data))
             }
             "copy_journal" => {
                 let data = data

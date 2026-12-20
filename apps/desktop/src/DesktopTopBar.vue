@@ -18,7 +18,6 @@ interface NavCount {
   journal: number
   knowledge: number
   archivedJournal?: number
-  archivedNote?: number
 }
 
 defineProps<{
@@ -102,8 +101,8 @@ function navTitle(active: number, archived: number): string {
         <button
           type="button"
           :aria-current="active === 'knowledge' ? 'page' : undefined"
-          :title="navTitle(counts.knowledge, counts.archivedNote ?? 0)"
-          :aria-label="`知识库，${navTitle(counts.knowledge, counts.archivedNote ?? 0)}`"
+          :title="`资料 ${counts.knowledge}`"
+          :aria-label="`知识库，资料 ${counts.knowledge}`"
           :disabled="disabled"
           @click="emit('knowledge')"
         >

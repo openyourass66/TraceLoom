@@ -132,6 +132,8 @@ def create_organization_router(workspace: Workspace) -> APIRouter:
                 raise HTTPException(status_code=422, detail="ORGANIZATION_SCOPE_INVALID")
             if any(row["deleted_at"] is not None for row in rows):
                 raise HTTPException(status_code=409, detail="ENTRY_STATE_CONFLICT")
+            if payload.action in ("archive", "unarchive") and any(row["kind"] == "note" for row in rows):
+                raise HTTPException(status_code=422, detail="ORGANIZATION_SCOPE_INVALID")
             if payload.action in ("add_category", "remove_category"):
                 if name is None or name not in _categories(connection):
                     raise HTTPException(status_code=422, detail="CATEGORY_REQUIRED")

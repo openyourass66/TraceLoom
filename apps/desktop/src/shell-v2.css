@@ -1160,6 +1160,11 @@ kbd {
 }
 .collection-block > button:hover { background: color-mix(in srgb, var(--paper) 65%, transparent); color: var(--text); }
 .collection-block > button[aria-pressed="true"] { background: var(--active); color: var(--accent); font-weight: 650; }
+.collection-block > button.collection-folder--drop {
+  background: var(--active);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
 .collection-block > button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .collection-block > button small { color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; }
 .collection-new-folder {
@@ -1198,7 +1203,6 @@ kbd {
   background: var(--surface);
   font-size: 11px;
 }
-.collection-folder-delete { grid-column: 1 / -1; color: var(--error) !important; }
 .entry-list-group { display: grid; gap: 5px; }
 .entry-annotation {
   max-width: 100%;
@@ -1298,6 +1302,18 @@ kbd {
 .workspace--knowledge .entry-text { gap: 3px; }
 .workspace--knowledge .entry-title { font-size: 12px; white-space: normal; line-height: 1.4; }
 .workspace--knowledge .entry-detail { flex-wrap: wrap; font-size: 11px; white-space: normal; }
+.entry-row--movable .entry-open { cursor: grab; user-select: none; }
+.workspace--dragging-entry,
+.workspace--dragging-entry button { cursor: grabbing; }
+.workspace--knowledge .entry-folder-path {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.workspace--knowledge .entry-folder-path svg { flex: none; width: 13px; height: 13px; }
 .workspace--knowledge .reading-area { background: color-mix(in srgb, var(--bg) 82%, transparent); }
 .workspace--knowledge .reading-area { animation: view-enter 210ms cubic-bezier(.2, .8, .2, 1) both; }
 .workspace--knowledge .document-scroll { padding: 24px clamp(28px, 5vw, 76px) 42px; }

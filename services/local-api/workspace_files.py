@@ -388,11 +388,6 @@ def _commit_import(
                 sync_search_entry(connection, entry_id)
                 if privacy_level != "normal":
                     set_entry_privacy(connection, entry_id, privacy_level)
-                # Imported materials are knowledge entries too: place them in the
-                # system inbox so folder counts and the viewer agree with the list.
-                from knowledge_organization import assign_entry_if_missing
-
-                assign_entry_if_missing(connection, entry_id)
         except sqlite3.IntegrityError:
             try:
                 existing = _lookup_original(workspace, sha256)

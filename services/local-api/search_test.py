@@ -11,7 +11,7 @@ import sqlite3
 import sys
 import uuid
 
-from entries import SCHEMA_V1
+from entries import DATA_VERSION, SCHEMA_V1
 from workspace_test import backend, call
 
 
@@ -66,7 +66,7 @@ def verify(command, root):
             assert connection.execute("PRAGMA user_version").fetchone() == (1,)
             assert connection.execute("SELECT body FROM entries WHERE id=?", (LEGACY_ID,)).fetchone() == (legacy_body,)
         with closing(sqlite3.connect(database)) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone() == (24,)
+            assert connection.execute("PRAGMA user_version").fetchone() == (DATA_VERSION,)
         print("PASS v1 migration, backup, private local search and excluded legacy trash", flush=True)
 
         body = "旧册" * 100 + "末尾 Straße 与 ＡＢＣ，其中有 “甲” 和 \"乙%_、(OR)。周岚读中文资料。"

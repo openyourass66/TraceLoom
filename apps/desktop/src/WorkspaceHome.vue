@@ -10,7 +10,7 @@ import NavIcon from './NavIcon.vue'
 
 const props = defineProps<{
   entries: EntrySummary[]
-  archived?: { journal: number; note: number }
+  archivedJournals: number
   resumeEntry?: EntrySummary | null
   draftToday?: boolean
   ready: boolean
@@ -54,11 +54,10 @@ const counts = computed(() => {
   for (const entry of props.entries) result[entry.kind]++
   return result
 })
-const archivedCount = computed(() => (props.archived?.journal ?? 0) + (props.archived?.note ?? 0))
 const recentKnowledge = computed(() => props.entries.filter(entry => entry.kind === 'note').slice(0, 4))
 const recentJournals = computed(() => props.entries.filter(entry => entry.kind === 'journal').slice(0, 4))
 const hasAnyMetrics = computed(() =>
-  counts.value.journal + counts.value.note + counts.value.memory + archivedCount.value > 0,
+  counts.value.journal + counts.value.note + counts.value.memory + props.archivedJournals > 0,
 )
 const recentFeed = computed(() => {
   const resumeId = props.resumeEntry?.id
@@ -127,7 +126,7 @@ onBeforeUnmount(() => {
         <div v-if="hasAnyMetrics" class="home-metrics" aria-label="资料库真实统计">
           <div class="home-metric"><strong>{{ counts.journal }}</strong><span>生活日记</span></div>
           <div class="home-metric"><strong>{{ counts.note }}</strong><span>知识资料</span></div>
-          <div class="home-metric"><strong>{{ archivedCount }}</strong><span>已归档</span></div>
+          <div v-if="archivedJournals" class="home-metric"><strong>{{ archivedJournals }}</strong><span>归档日记</span></div>
         </div>
       </section>
 

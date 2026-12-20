@@ -521,7 +521,6 @@ export interface KnowledgeFolder {
 export interface KnowledgeOrganization {
   folders: KnowledgeFolder[]
   assignments: Record<string, string>
-  inbox_id: string
 }
 
 export interface KnowledgeCopyDetails {
@@ -597,14 +596,22 @@ export function updateKnowledgeFolder(
   })
 }
 
-export function deleteKnowledgeFolder(id: string): Promise<KnowledgeOrganization> {
-  return invoke('workspace_knowledge_source', { action: 'delete_folder', source_id: id })
+export function dissolveKnowledgeFolder(id: string): Promise<KnowledgeOrganization> {
+  return invoke('workspace_knowledge_source', { action: 'dissolve_folder', source_id: id })
 }
 
-export function assignKnowledgeFolder(id: string, entryIds: string[]): Promise<KnowledgeOrganization> {
+export function trashKnowledgeFolder(id: string, entryCount: number, subfolderCount: number): Promise<KnowledgeOrganization> {
   return invoke('workspace_knowledge_source', {
-    action: 'assign_folder',
+    action: 'trash_folder',
     source_id: id,
+    data: { entry_count: entryCount, subfolder_count: subfolderCount },
+  })
+}
+
+export function assignKnowledgeFolder(id: string | null, entryIds: string[]): Promise<KnowledgeOrganization> {
+  return invoke('workspace_knowledge_source', {
+    action: id ? 'assign_folder' : 'unassign_folder',
+    source_id: id ?? undefined,
     data: { ids: entryIds },
   })
 }
@@ -701,8 +708,8 @@ export interface EntrySearchQuery {
   offset: number
 }
 
-export type OrganizationView = 'active' | 'favorite' | 'archived'
-export type OrganizationAction = 'create_category' | 'add_category' | 'remove_category' | 'favorite' | 'unfavorite' | 'archive' | 'unarchive'
+export type OrganizationView = 'active' | 'favorite' | 'private'
+export type OrganizationAction = 'create_category' | 'add_category' | 'remove_category' | 'favorite' | 'unfavorite'
 
 export interface Organization {
   categories: string[]

@@ -11,14 +11,13 @@ import {
 const props = defineProps<{
   journal: { id: string; title: string; event_date: string | null }
   folders: KnowledgeFolder[]
-  inboxId: string
   ready: boolean
 }>()
 const emit = defineEmits<{ close: []; copied: [entry: Entry] }>()
 
 const dialog = ref<HTMLDialogElement | null>(null)
 const title = ref(props.journal.title.trim() || `${props.journal.event_date || '未标日期'} 日记`)
-const folderId = ref(props.inboxId)
+const folderId = ref('')
 const includeSummary = ref(false)
 const busy = ref(false)
 const error = ref('')
@@ -86,6 +85,7 @@ onMounted(async () => {
         <label>
           <span>放入资料文件夹</span>
           <select v-model="folderId" :disabled="busy">
+            <option value="">不放入文件夹</option>
             <option v-for="folder in folderOptions" :key="folder.id" :value="folder.id">
               {{ '　'.repeat(folder.depth) }}{{ folder.name }}
             </option>

@@ -1,4 +1,4 @@
-"""Verify knowledge folders, v19 migration and journal snapshots."""
+"""Verify optional knowledge folders, library migration and journal snapshots."""
 
 from __future__ import annotations
 
@@ -12,8 +12,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from entries import open_workspace, write_transaction
-from knowledge_organization import INBOX_ID
 from workspace_test import backend, call
+
+LEGACY_INBOX_ID = "00000000-0000-4000-8000-000000000001"
 
 
 def seed_v19(data: Path) -> tuple[str, str]:
@@ -54,7 +55,113 @@ def seed_v19(data: Path) -> tuple[str, str]:
     return note_id, journal_id
 
 
+def verify_v24_upgrade(command: list[str], data: Path) -> None:
+    with backend(command, data) as port:
+        note_ids = [
+            call(port, "POST", "/entries", {
+                "kind": "note", "title": title, "private": private,
+            }, expect=201)["id"]
+            for title, private in (("旧收集箱私密资料", True), ("已整理私密资料", True), ("普通资料", False))
+        ]
+        assert call(port, "GET", "/knowledge/folders") == {"folders": [], "assignments": {}}
+    unfiled, filed, ordinary = note_ids
+    retained = str(uuid.uuid4())
+    promoted = str(uuid.uuid4())
+    similarly_named = str(uuid.uuid4())
+    stamp = "2026-12-13T00:00:00.000000Z"
+    with closing(sqlite3.connect(data / "zhiji.sqlite3")) as connection:
+        connection.executemany(
+            "INSERT INTO knowledge_folders VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (LEGACY_INBOX_ID, "收集箱", None, "inbox", stamp, stamp),
+                (retained, "项目", None, None, stamp, stamp),
+                (promoted, "项目", LEGACY_INBOX_ID, None, stamp, stamp),
+                (similarly_named, "项目 (2)", LEGACY_INBOX_ID, None, stamp, stamp),
+            ],
+        )
+        connection.executemany(
+            "INSERT INTO knowledge_folder_entries VALUES (?, ?, ?)",
+            [(unfiled, LEGACY_INBOX_ID, stamp), (filed, promoted, stamp)],
+        )
+        connection.execute("INSERT INTO entry_organization VALUES (?, 1, 1)", (unfiled,))
+        connection.execute("PRAGMA user_version = 24")
+        connection.commit()
+
+    with backend(command, data) as port:
+        folders = call(port, "GET", "/knowledge/folders")
+        assert folders["assignments"] == {filed: promoted}
+        assert {folder["id"]: (folder["name"], folder["parent_id"], folder["total_count"])
+                for folder in folders["folders"]} == {
+            retained: ("项目", None, 0),
+            promoted: ("项目 (3)", None, 1),
+            similarly_named: ("项目 (2)", None, 0),
+        }
+        for view, expected in {
+            "active": {unfiled, filed, ordinary},
+            "private": {unfiled, filed},
+            "favorite": {unfiled},
+            "archived": set(),
+        }.items():
+            search = call(port, "POST", "/search", {"kind": "note", "organization": view})
+            assert {entry["id"] for entry in search["results"]} == expected
+        assert call(port, "GET", f"/entries/{unfiled}")["private"]
+        backup_file = data.parent / "v25资料库.zip"
+        restore_parent = data.parent / "还原测试"
+        restore_parent.mkdir()
+        call(port, "POST", "/backups/create", {"path": str(backup_file), "include_private": True})
+        restored = call(port, "POST", "/backups/restore", {"path": str(backup_file), "parent": str(restore_parent)})
+
+    (migration_backup,) = (data / "backups").glob("pre-v25-*.sqlite3")
+    with closing(sqlite3.connect(migration_backup)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (24,)
+    with backend(command, Path(restored["path"])) as port:
+        assert call(port, "GET", "/knowledge/folders") == folders
+        assert call(port, "GET", f"/entries/{unfiled}")["private"]
+    print("PASS v24 migration backup, folder promotion, privacy, favorites and v25 backup restore", flush=True)
+
+
+def verify_folder_actions(port: int, entry_id: str) -> None:
+    def create(name: str, parent_id: str | None = None) -> str:
+        snapshot = call(port, "POST", "/knowledge/folders", {"name": name, "parent_id": parent_id}, expect=201)
+        return next(folder["id"] for folder in snapshot["folders"]
+                    if folder["name"] == name and folder["parent_id"] == parent_id)
+
+    outer = create("待解散")
+    child = create("待提升", outer)
+    conflict = create("待提升")
+    top_entry = call(port, "POST", "/entries", {"kind": "note", "title": "直接归属"}, expect=201)["id"]
+    call(port, "POST", f"/knowledge/folders/{outer}/assign", {"ids": [top_entry]})
+    call(port, "POST", f"/knowledge/folders/{child}/assign", {"ids": [entry_id]})
+    call(port, "POST", f"/knowledge/folders/{outer}/dissolve", expect=409)
+    before = call(port, "GET", "/knowledge/folders")
+    assert before["assignments"][top_entry] == outer and before["assignments"][entry_id] == child
+    call(port, "PATCH", f"/knowledge/folders/{conflict}", {"name": "重命名避让"})
+    dissolved = call(port, "POST", f"/knowledge/folders/{outer}/dissolve")
+    assert top_entry not in dissolved["assignments"]
+    assert dissolved["assignments"][entry_id] == child
+    assert next(folder for folder in dissolved["folders"] if folder["id"] == child)["parent_id"] is None
+
+    nested = create("待删除子文件夹", child)
+    call(port, "POST", f"/knowledge/folders/{nested}/assign", {"ids": [top_entry]})
+    unassigned = call(port, "POST", "/knowledge/folders/unassign", {"ids": [top_entry]})
+    assert top_entry not in unassigned["assignments"]
+    call(port, "POST", f"/knowledge/folders/{nested}/assign", {"ids": [top_entry]})
+    call(port, "POST", f"/knowledge/folders/{child}/trash", {"entry_count": 1, "subfolder_count": 1}, expect=409)
+    assert {entry_id, top_entry}.isdisjoint(entry["id"] for entry in call(port, "GET", "/entries?deleted=true"))
+    trashed = call(port, "POST", f"/knowledge/folders/{child}/trash", {"entry_count": 2, "subfolder_count": 1})
+    assert {child, nested}.isdisjoint(folder["id"] for folder in trashed["folders"])
+    assert {entry_id, top_entry}.isdisjoint(trashed["assignments"])
+    search = call(port, "POST", "/search", {"kind": "note", "organization": "active"})
+    assert {entry_id, top_entry}.isdisjoint(entry["id"] for entry in search["results"])
+    deleted = {entry["id"]: entry["version"] for entry in call(port, "GET", "/entries?deleted=true")}
+    for id_ in (entry_id, top_entry):
+        call(port, "POST", f"/entries/{id_}/restore", {"expected_version": deleted[id_]})
+    assert {entry_id, top_entry}.isdisjoint(call(port, "GET", "/knowledge/folders")["assignments"])
+    print("PASS dissolve, rename, recursive trash, stale confirmation and unfiled restore", flush=True)
+
+
 def verify(command: list[str], root: Path) -> None:
+    verify_v24_upgrade(command, root / "旧版资料库")
     data = root / "资料库"
     attachment = root / "附件.txt"
     attachment.write_text("附件字节复用", encoding="utf-8")
@@ -62,18 +169,17 @@ def verify(command: list[str], root: Path) -> None:
 
     with backend(command, data) as port:
         folders = call(port, "GET", "/knowledge/folders")
-        assert folders["inbox_id"] == INBOX_ID
-        assert folders["assignments"][migrated_note] == INBOX_ID
+        assert folders == {"folders": [], "assignments": {}}
         note = call(port, "GET", f"/entries/{migrated_note}")
         assert note["category"] is None
         assert set(note["tags"]) == {"原有标签", "学习与技术", "阅读与兴趣"}
-        print("PASS v19 categories migrate to knowledge tags and inbox placement", flush=True)
+        print("PASS v19 categories migrate to tags with optional folder placement", flush=True)
 
         created = call(
             port,
             "POST",
             "/knowledge/folders",
-            {"name": "项目资料", "parent_id": INBOX_ID},
+            {"name": "项目资料", "parent_id": None},
             expect=201,
         )
         parent = next(folder for folder in created["folders"] if folder["name"] == "项目资料")
@@ -101,14 +207,9 @@ def verify(command: list[str], root: Path) -> None:
         )[0]
         assert imported["status"] == "imported"
         placement = call(port, "GET", "/knowledge/folders")
-        assert placement["assignments"][imported["id"]] == INBOX_ID
-        inbox = next(folder for folder in placement["folders"] if folder["id"] == INBOX_ID)
-        assert inbox["direct_count"] == 1
-        call(port, "POST", "/organization", {"action": "archive", "ids": [imported["id"]]})
-        hidden = call(port, "GET", "/knowledge/folders")
-        hidden_inbox = next(folder for folder in hidden["folders"] if folder["id"] == INBOX_ID)
-        assert hidden_inbox["direct_count"] == 0
-        print("PASS imported materials enter the inbox and archived rows leave folder counts", flush=True)
+        assert imported["id"] not in placement["assignments"]
+        call(port, "POST", "/organization", {"action": "archive", "ids": [imported["id"]]}, expect=422)
+        print("PASS imports start unfiled and knowledge archive actions are rejected", flush=True)
 
         journal = call(
             port,
@@ -225,31 +326,16 @@ def verify(command: list[str], root: Path) -> None:
         after_delete = call(port, "DELETE", f"/knowledge/folders/{empty_folder['id']}")
         assert all(folder["id"] != empty_folder["id"] for folder in after_delete["folders"])
         print("PASS empty user folders can be deleted explicitly", flush=True)
+        verify_folder_actions(port, imported["id"])
 
     with backend(command, data) as port:
         persisted = call(port, "GET", "/knowledge/folders")
         assert persisted["assignments"][migrated_note] == parent["id"]
+        assert imported["id"] not in persisted["assignments"]
         copy = call(port, "GET", f"/entries/{copied['id']}")
         assert copy["knowledge_copy"]["status"] == "unavailable"
         assert copy["body"] == "第二版日记正文。"
     print("PASS knowledge folders and journal snapshots persist across restart", flush=True)
-
-    # A library already at the current version still repairs unplaced knowledge
-    # entries when it is opened again.
-    with closing(sqlite3.connect(data / "zhiji.sqlite3")) as connection:
-        connection.execute(
-            "DELETE FROM knowledge_folder_entries WHERE entry_id = ?", (imported["id"],)
-        )
-        connection.commit()
-    open_workspace(data)
-    with closing(sqlite3.connect(data / "zhiji.sqlite3")) as connection:
-        placed = connection.execute(
-            "SELECT folder_id FROM knowledge_folder_entries WHERE entry_id = ?",
-            (imported["id"],),
-        ).fetchone()
-    assert placed == (INBOX_ID,), placed
-    print("PASS reopening a current library repairs unplaced knowledge entries", flush=True)
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

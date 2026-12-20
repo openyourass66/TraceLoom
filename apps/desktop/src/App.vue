@@ -51,6 +51,7 @@ import {
   assignKnowledgeFolder,
   createEntry,
   createKnowledgeFolder,
+  dissolveKnowledgeFolder,
   encryptWorkspaceLibrary,
   entryDisplayTitle,
   entryTypeLabel,
@@ -58,7 +59,6 @@ import {
   foldersInTreeOrder,
   getEntry,
   getKnowledgeOrganization,
-  deleteKnowledgeFolder,
   getOrganization,
   importEntries,
   importLinkedMaterial,
@@ -78,6 +78,7 @@ import {
   restoreEntry,
   restoreWorkspaceBackup,
   trashEntry,
+  trashKnowledgeFolder,
   updateEntry,
   updateKnowledgeFolder,
   workspaceErrorText,
@@ -180,7 +181,7 @@ interface EntryContextMenuState {
 }
 
 interface EntryContextMenuItem {
-  id: 'open' | 'favorite' | 'unfavorite' | 'archive' | 'unarchive' | 'trash'
+  id: 'open' | 'favorite' | 'unfavorite' | 'trash'
   label: string
   icon: string
   disabled?: boolean
@@ -248,10 +249,17 @@ const organizationView = ref<OrganizationView>('active')
 const evolutionId = ref<string | null>(null)
 const categoryFilter = ref('')
 const activeFolder = ref('')
+const draggingEntry = ref(false)
+const dropFolderId = ref('')
+let entryPointer: { id: number; entryId: string; x: number; y: number; row: HTMLElement } | null = null
+let suppressDragClick = false
+const renameFolderDialog = ref<HTMLDialogElement | null>(null)
+const folderToRename = ref<KnowledgeFolder | null>(null)
+const folderRenameValue = ref('')
+const folderRenameError = ref('')
 const knowledgeOrganization = ref<KnowledgeOrganization>({
   folders: [],
   assignments: {},
-  inbox_id: '00000000-0000-4000-8000-000000000001',
 })
 // 文件夹树和所有下拉统一按父子顺序展示，父文件夹不能排到自己的子文件夹后面。
 const orderedKnowledgeFolders = computed(() => foldersInTreeOrder(knowledgeOrganization.value.folders))
@@ -270,11 +278,13 @@ const folderPaths = computed(() => {
   }
   return paths
 })
-const currentFolderPath = computed(() => {
-  const id = draft.value?.id
-  if (!id || draft.value?.kind !== 'note') return ''
+function entryFolderPath(id: string): string {
   const folderId = knowledgeOrganization.value.assignments[id]
   return folderId ? folderPaths.value.get(folderId) ?? '' : ''
+}
+const currentFolderPath = computed(() => {
+  const id = draft.value?.id
+  return id && draft.value?.kind === 'note' ? entryFolderPath(id) : ''
 })
 // 首页“继续上次记录”取最近编辑的活动日记或资料；“写日记”在有当日草稿时改为继续写。
 const resumeEntry = computed(() =>
@@ -387,12 +397,10 @@ const entryMenuItems = computed<EntryContextMenuItem[]>(() => {
   if (!current) return []
   const state = organization.value.entries[current.entry.id]
   const favorite = Boolean(state?.favorite)
-  const archived = Boolean(state?.archived)
   const busy = !isReady.value || organizationBusy.value || libraryWriteBusy.value || fileTransferBusy.value || libraryActionBusy.value
   return [
     { id: 'open', label: '打开', icon: 'eye', disabled: busy },
     { id: favorite ? 'unfavorite' : 'favorite', label: favorite ? '取消收藏' : '收藏', icon: 'star', disabled: busy },
-    { id: archived ? 'unarchive' : 'archive', label: archived ? '取消归档' : '归档', icon: 'archive', disabled: busy },
     { id: 'trash', label: '移至废纸篓…', icon: 'trash', danger: true, separatorBefore: true, disabled: busy },
   ]
 })
@@ -454,39 +462,28 @@ let documentSequence = 0
 
 const recentEntries = computed(() => activeEntries.value.filter((entry) => !organization.value.entries[entry.id]?.archived))
 const knowledgeEntries = computed(() => activeEntries.value.filter(entry => entry.kind === 'note'))
-// 全应用只保留一套数量口径：活动内容不含归档，归档单独计数。
-// 顶栏、首页统计和模块列表都从这里取值。
 const entryStats = computed(() => {
-  const stats = { journal: 0, note: 0, archivedJournal: 0, archivedNote: 0 }
+  const stats = { journal: 0, note: 0, archivedJournal: 0 }
   for (const entry of activeEntries.value) {
     if (entry.kind !== 'journal' && entry.kind !== 'note') continue
     const archived = Boolean(organization.value.entries[entry.id]?.archived)
     if (entry.kind === 'journal') {
       if (archived) stats.archivedJournal += 1
       else stats.journal += 1
-    } else if (archived) {
-      stats.archivedNote += 1
     } else {
       stats.note += 1
     }
   }
   return stats
 })
-const activeFolderScope = computed(() => {
-  if (!activeFolder.value) return null
-  const ids = new Set([activeFolder.value])
-  let changed = true
-  while (changed) {
-    changed = false
-    for (const folder of knowledgeOrganization.value.folders) {
-      if (folder.parent_id && ids.has(folder.parent_id) && !ids.has(folder.id)) {
-        ids.add(folder.id)
-        changed = true
-      }
-    }
+function folderScope(folderId: string): Set<string> {
+  const ids = new Set([folderId])
+  for (const folder of orderedKnowledgeFolders.value) {
+    if (folder.parent_id && ids.has(folder.parent_id)) ids.add(folder.id)
   }
   return ids
-})
+}
+const activeFolderScope = computed(() => activeFolder.value ? folderScope(activeFolder.value) : null)
 const filteredEntries = computed<DisplayEntry[]>(() => {
   if (showingSearch.value) {
     return searchResults.value
@@ -495,8 +492,9 @@ const filteredEntries = computed<DisplayEntry[]>(() => {
   return activeEntries.value.filter((entry) => {
     const state = organization.value.entries[entry.id]
     return (kindFilter.value === 'all' || entry.kind === kindFilter.value)
-      && (Boolean(state?.archived) === (organizationView.value === 'archived'))
+      && !state?.archived
       && (organizationView.value !== 'favorite' || state?.favorite)
+      && (organizationView.value !== 'private' || entry.private)
       && (!activeKnowledgeSource.value || entry.material?.source_id === activeKnowledgeSource.value)
       && (!activeFolderScope.value || (
         entry.kind === 'note'
@@ -1489,7 +1487,11 @@ async function createFolder(name: string, parentId: string | null): Promise<void
     const created = [...next.folders]
       .filter(folder => folder.name === name.trim() && folder.parent_id === parentId)
       .sort((left, right) => right.created_at.localeCompare(left.created_at))[0]
-    if (created) activeFolder.value = created.id
+    if (created) {
+      organizationView.value = 'active'
+      activeKnowledgeSource.value = ''
+      activeFolder.value = created.id
+    }
     feedback.value = { text: `已创建资料文件夹「${name.trim()}」。`, tone: 'success' }
   } catch {
     feedback.value = { text: '资料文件夹创建失败，请检查名称或父文件夹。', tone: 'error' }
@@ -1498,19 +1500,27 @@ async function createFolder(name: string, parentId: string | null): Promise<void
   }
 }
 
-async function renameFolder(folderId: string, name: string): Promise<void> {
-  if (!isReady.value || organizationBusy.value) return
+function openFolderRename(folder: KnowledgeFolder): void {
+  if (folderActionBlocked()) return
+  folderToRename.value = folder
+  folderRenameValue.value = folder.name
+  folderRenameError.value = ''
+  renameFolderDialog.value?.showModal()
+}
+
+async function renameFolder(): Promise<void> {
+  const folder = folderToRename.value
+  const name = folderRenameValue.value.trim()
+  if (!folder || !name || folderActionBlocked()) return
   organizationBusy.value = true
   try {
-    knowledgeOrganization.value = await updateKnowledgeFolder(folderId, { name })
-    feedback.value = { text: `资料文件夹已重命名为「${name.trim()}」。`, tone: 'success' }
+    knowledgeOrganization.value = await updateKnowledgeFolder(folder.id, { name })
+    renameFolderDialog.value?.close()
+    setFeedback(`资料文件夹已重命名为「${name}」。`, 'success')
   } catch (cause) {
-    feedback.value = {
-      text: isWorkspaceError(cause, 'KNOWLEDGE_FOLDER_EXISTS')
-        ? '同一层级已有同名资料文件夹。'
-        : '资料文件夹重命名失败。',
-      tone: 'error',
-    }
+    folderRenameError.value = isWorkspaceError(cause, 'KNOWLEDGE_FOLDER_EXISTS')
+      ? '同一层级已有同名资料文件夹。'
+      : '资料文件夹重命名失败。'
   } finally {
     organizationBusy.value = false
   }
@@ -1534,27 +1544,72 @@ async function moveFolder(folderId: string, parentId: string | null): Promise<vo
   }
 }
 
-async function deleteFolder(folderId: string, name: string): Promise<void> {
-  if (!isReady.value || organizationBusy.value) return
+function folderActionBlocked(): boolean {
+  return !isReady.value || organizationBusy.value || libraryActionBusy.value
+    || libraryWriteBusy.value || fileTransferBusy.value || trashing.value
+}
+
+async function dissolveFolder(folder: KnowledgeFolder): Promise<void> {
+  if (folderActionBlocked()) return
   if (!(await askConfirmation(
-    '删除资料文件夹',
-    `仅空文件夹可以删除。确认删除「${name}」？其中的资料和子文件夹不会被静默删除。`,
-    '删除空文件夹',
+    '解散资料文件夹',
+    `解散「${folder.name}」？其中的资料仍可在「全部资料」中找到，子文件夹将提升一级。`,
+    '解散文件夹',
   ))) return
+  if (folderActionBlocked()) return
   organizationBusy.value = true
   try {
-    knowledgeOrganization.value = await deleteKnowledgeFolder(folderId)
-    if (activeFolder.value === folderId) activeFolder.value = ''
-    feedback.value = { text: `已删除空资料文件夹「${name}」。`, tone: 'success' }
+    knowledgeOrganization.value = await dissolveKnowledgeFolder(folder.id)
+    if (activeFolder.value === folder.id) activeFolder.value = ''
+    setFeedback(`已解散「${folder.name}」。`, 'success')
   } catch (cause) {
-    feedback.value = {
-      text: isWorkspaceError(cause, 'KNOWLEDGE_FOLDER_NOT_EMPTY')
-        ? '该资料文件夹仍包含资料或子文件夹，请先移动或处理其中的内容。'
-        : isWorkspaceError(cause, 'KNOWLEDGE_FOLDER_SYSTEM')
-          ? '收集箱是系统文件夹，不能删除。'
-          : '资料文件夹删除失败。',
-      tone: 'error',
+    setFeedback(isWorkspaceError(cause, 'KNOWLEDGE_FOLDER_EXISTS')
+      ? '上一级已有同名子文件夹。请先处理重名，再解散。'
+      : '资料文件夹解散失败，请刷新后重试。', 'error')
+  } finally {
+    organizationBusy.value = false
+  }
+}
+
+async function deleteFolder(folder: KnowledgeFolder): Promise<void> {
+  if (folderActionBlocked()) return
+  const subtree = folderScope(folder.id)
+  const selected = selectedId.value
+  const selectedInFolder = selected && subtree.has(knowledgeOrganization.value.assignments[selected] ?? '')
+  if (selectedInFolder && !(await confirmDiscardIfNeeded('删除资料文件夹'))) return
+  if (!(await askConfirmation(
+    '删除资料文件夹',
+    `删除「${folder.name}」和其中的 ${subtree.size - 1} 个子文件夹，并将 ${folder.total_count} 条资料移入回收站？恢复的资料可在「全部资料」中重新归类。`,
+    '删除文件夹',
+  ))) return
+  if (folderActionBlocked()) return
+  organizationBusy.value = true
+  try {
+    knowledgeOrganization.value = await trashKnowledgeFolder(folder.id, folder.total_count, subtree.size - 1)
+    if (subtree.has(activeFolder.value)) activeFolder.value = ''
+    if (selectedInFolder && selectedId.value === selected) clearEditor()
+    await refreshLists()
+    setFeedback(`已删除「${folder.name}」，${folder.total_count} 条资料已移入回收站。`, 'success')
+  } catch (cause) {
+    if (isWorkspaceError(cause, 'KNOWLEDGE_FOLDER_CONTENT_CHANGED')) {
+      await refreshLists()
+      setFeedback('文件夹内容已变化，列表已刷新。请重新确认删除。', 'error')
+    } else {
+      setFeedback('资料文件夹删除失败，请刷新后重试。', 'error')
     }
+  } finally {
+    organizationBusy.value = false
+  }
+}
+
+async function moveKnowledgeEntry(entryId: string, folderId: string): Promise<void> {
+  if (folderActionBlocked() || (knowledgeOrganization.value.assignments[entryId] ?? '') === folderId) return
+  organizationBusy.value = true
+  try {
+    knowledgeOrganization.value = await assignKnowledgeFolder(folderId || null, [entryId])
+    setFeedback(folderId ? '已移动资料。' : '已移出资料文件夹。', 'success')
+  } catch {
+    setFeedback('移动资料失败，请刷新后重试。', 'error')
   } finally {
     organizationBusy.value = false
   }
@@ -1562,17 +1617,68 @@ async function deleteFolder(folderId: string, name: string): Promise<void> {
 
 async function moveCurrentToFolder(event: Event): Promise<void> {
   const current = draft.value
-  const folderId = (event.target as HTMLSelectElement).value
-  if (!current?.id || current.kind !== 'note' || !folderId || organizationBusy.value) return
-  organizationBusy.value = true
-  try {
-    knowledgeOrganization.value = await assignKnowledgeFolder(folderId, [current.id])
-    feedback.value = { text: '已移动资料文件夹；标签和正文未改变。', tone: 'success' }
-  } catch {
-    feedback.value = { text: '移动资料失败，请刷新后重试。', tone: 'error' }
-  } finally {
-    organizationBusy.value = false
+  const select = event.target as HTMLSelectElement
+  if (!current?.id || current.kind !== 'note') return
+  await moveKnowledgeEntry(current.id, select.value)
+  select.value = knowledgeOrganization.value.assignments[current.id] ?? ''
+}
+
+function canDragEntry(entry: DisplayEntry): boolean {
+  return entryMenuAvailable(entry) && !folderActionBlocked() && orderedKnowledgeFolders.value.length > 0 && !compact.value
+}
+
+function startEntryDrag(event: PointerEvent, entry: DisplayEntry): void {
+  if (!event.isPrimary || event.button !== 0 || event.pointerType === 'touch'
+    || !canDragEntry(entry) || !(event.currentTarget instanceof HTMLElement)) return
+  entryPointer = { id: event.pointerId, entryId: entry.id, x: event.clientX, y: event.clientY, row: event.currentTarget }
+}
+
+function updateEntryDrag(event: PointerEvent): void {
+  const start = entryPointer
+  if (!start || event.pointerId !== start.id) return
+  if (!(event.buttons & 1)) {
+    cancelEntryDrag()
+    return
   }
+  if (!draggingEntry.value) {
+    if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 6) return
+    if (!start.row.isConnected || folderActionBlocked()) {
+      cancelEntryDrag()
+      return
+    }
+    start.row.setPointerCapture(event.pointerId)
+    draggingEntry.value = true
+  }
+  event.preventDefault()
+  const element = document.elementFromPoint(event.clientX, event.clientY)
+  const target = element?.closest<HTMLElement>('button[data-knowledge-folder]')?.dataset.knowledgeFolder ?? ''
+  dropFolderId.value = target === knowledgeOrganization.value.assignments[start.entryId] ? '' : target
+}
+
+function cancelEntryDrag(): void {
+  const start = entryPointer
+  entryPointer = null
+  if (start?.row.hasPointerCapture(start.id)) start.row.releasePointerCapture(start.id)
+  draggingEntry.value = false
+  dropFolderId.value = ''
+}
+
+function finishEntryDrag(event: PointerEvent): void {
+  if (!entryPointer || event.pointerId !== entryPointer.id) return
+  const { entryId } = entryPointer
+  const target = dropFolderId.value
+  if (draggingEntry.value) {
+    suppressDragClick = true
+    window.requestAnimationFrame(() => { suppressDragClick = false })
+  }
+  cancelEntryDrag()
+  if (target) void moveKnowledgeEntry(entryId, target)
+}
+
+function blockEntryDragClick(event: MouseEvent): void {
+  if (!suppressDragClick || event.detail === 0) return
+  event.preventDefault()
+  event.stopPropagation()
 }
 
 async function journalCopied(entry: Entry): Promise<void> {
@@ -2050,8 +2156,10 @@ async function selectEntry(entry: EntrySummary): Promise<void> {
   if (assistantOpen.value) closeAssistant()
   if (draft.value?.id === entry.id) {
     homeOpen.value = false
-    kindFilter.value = entry.kind
-    organizationView.value = 'active'
+    if (kindFilter.value !== entry.kind) {
+      kindFilter.value = entry.kind
+      organizationView.value = 'active'
+    }
     categoryFilter.value = ''
     memoryTypeFilter.value = ''
     searchText.value = ''
@@ -2182,7 +2290,7 @@ function handleWindowContextMenu(event: MouseEvent): void {
 
 async function changeEntryOrganization(
   entry: DisplayEntry,
-  action: 'favorite' | 'unfavorite' | 'archive' | 'unarchive',
+  action: 'favorite' | 'unfavorite',
 ): Promise<void> {
   if (
     !isReady.value
@@ -2197,13 +2305,7 @@ async function changeEntryOrganization(
   try {
     const next = await changeOrganization(action, [entry.id])
     await applyOrganization(next)
-    const message = action === 'favorite'
-      ? `已收藏「${title}」。`
-      : action === 'unfavorite'
-        ? `已取消收藏「${title}」。`
-        : action === 'archive'
-          ? `已归档「${title}」。`
-          : `已取消归档「${title}」。`
+    const message = action === 'favorite' ? `已收藏「${title}」。` : `已取消收藏「${title}」。`
     setFeedback(message, 'success')
   } catch {
     setFeedback('整理失败，文件可能已在别处变化。请刷新资料库后重试。', 'error')
@@ -2261,7 +2363,7 @@ function runEntryMenuAction(action: string): void {
   closeEntryContextMenu(true)
   if (action === 'open') {
     void selectEntry(target)
-  } else if (action === 'favorite' || action === 'unfavorite' || action === 'archive' || action === 'unarchive') {
+  } else if (action === 'favorite' || action === 'unfavorite') {
     void changeEntryOrganization(target, action)
   } else if (action === 'trash') {
     void trashEntryFromMenu(target)
@@ -2270,6 +2372,7 @@ function runEntryMenuAction(action: string): void {
 
 watch([view, activePage, homeOpen], () => {
   if (entryMenu.value) closeEntryContextMenu(false)
+  cancelEntryDrag()
 })
 
 function closeNavigation(): void {
@@ -2580,12 +2683,11 @@ async function saveDraft(options?: { silent?: boolean }): Promise<void> {
       saved.kind === 'note'
       && wasNew
       && activeFolder.value
-      && activeFolder.value !== knowledgeOrganization.value.inbox_id
     ) {
       try {
         knowledgeOrganization.value = await assignKnowledgeFolder(activeFolder.value, [saved.id])
       } catch {
-        folderWarning = '资料已保存，但未能放入所选文件夹；它仍在收集箱中。'
+        folderWarning = '资料已保存，可在「全部资料」中找到。放入所选文件夹失败。'
       }
     }
     await refreshLists()
@@ -2974,7 +3076,10 @@ function handleWindowKeydown(event: KeyboardEvent): void {
     return
   }
   if (event.key === 'Escape') {
-    if (assistantOpen.value) {
+    if (draggingEntry.value) {
+      event.preventDefault()
+      cancelEntryDrag()
+    } else if (assistantOpen.value) {
       event.preventDefault()
       closeAssistant()
     } else if (railOpen.value) {
@@ -3051,32 +3156,12 @@ async function handleImport(mode: ImportMode): Promise<void> {
       return
     }
 
-    let folderWarning = ''
-    const importedIds = results
-      .filter(result =>
-        result.id
-        && (result.status === 'imported' || result.status === 'duplicate'),
-      )
-      .map(result => result.id as string)
-    if (
-      importedIds.length
-      && activeFolder.value
-      && activeFolder.value !== knowledgeOrganization.value.inbox_id
-    ) {
-      try {
-        knowledgeOrganization.value = await assignKnowledgeFolder(activeFolder.value, importedIds)
-      } catch {
-        folderWarning = '资料已导入，但未能放入当前文件夹；仍保留在收集箱。'
-      }
-    }
     restoredImportIds.value = []
     await refreshLists()
     if (importDialogOpen.value) importResults.value = results
     else openImportDialog(results)
     const failed = results.filter((result) => result.status === 'failed').length
-    if (folderWarning) {
-      setFeedback(folderWarning, 'error')
-    } else if (failed > 0) {
+    if (failed > 0) {
       setFeedback(`导入完成：${results.length} 个文件，${failed} 个失败。`, 'error')
     } else {
       setFeedback(`导入完成：共处理 ${results.length} 个文件。`, 'success')
@@ -3111,13 +3196,6 @@ async function submitWebImport(): Promise<void> {
       webImportError.value = webImportErrorText[detail] ?? importErrorText[detail] ?? '网页导入失败，请重试。'
       return
     }
-    if (
-      result.id
-      && activeFolder.value
-      && activeFolder.value !== knowledgeOrganization.value.inbox_id
-    ) {
-      knowledgeOrganization.value = await assignKnowledgeFolder(activeFolder.value, [result.id])
-    }
     restoredImportIds.value = []
     await refreshLists()
     webImportDialog.value?.close()
@@ -3150,9 +3228,6 @@ async function saveClipboardImport(): Promise<void> {
     const entry = await createEntry({
       kind: 'note', title, body: clipboardBody.value, event_date: null, category: null, tags: [], private: false,
     })
-    if (activeFolder.value && activeFolder.value !== knowledgeOrganization.value.inbox_id) {
-      knowledgeOrganization.value = await assignKnowledgeFolder(activeFolder.value, [entry.id])
-    }
     clipboardDialog.value?.close()
     clipboardBody.value = ''
     clipboardTitle.value = ''
@@ -3331,7 +3406,6 @@ function resetLibraryState(): void {
   knowledgeOrganization.value = {
     folders: [],
     assignments: {},
-    inbox_id: '00000000-0000-4000-8000-000000000001',
   }
   organizationView.value = 'active'
   categoryFilter.value = ''
@@ -3670,6 +3744,10 @@ async function openAvailableUpdate(url: string): Promise<void> {
 onMounted(() => {
   window.addEventListener('keydown', handleWindowKeydown)
   window.addEventListener('contextmenu', handleWindowContextMenu, true)
+  window.addEventListener('pointermove', updateEntryDrag)
+  window.addEventListener('pointerup', finishEntryDrag)
+  window.addEventListener('pointercancel', cancelEntryDrag)
+  window.addEventListener('blur', cancelEntryDrag)
   document.addEventListener('visibilitychange', flushDraftWhenHidden)
   compactQuery.addEventListener('change', updateCompactMode)
   void pollStatus()
@@ -3684,6 +3762,11 @@ onBeforeUnmount(() => {
   disposed = true
   window.removeEventListener('keydown', handleWindowKeydown)
   window.removeEventListener('contextmenu', handleWindowContextMenu, true)
+  window.removeEventListener('pointermove', updateEntryDrag)
+  window.removeEventListener('pointerup', finishEntryDrag)
+  window.removeEventListener('pointercancel', cancelEntryDrag)
+  window.removeEventListener('blur', cancelEntryDrag)
+  cancelEntryDrag()
   document.removeEventListener('visibilitychange', flushDraftWhenHidden)
   compactQuery.removeEventListener('change', updateCompactMode)
   if (updateCheckTimer !== undefined) {
@@ -3713,7 +3796,6 @@ onBeforeUnmount(() => {
         journal: entryStats.journal,
         knowledge: entryStats.note,
         archivedJournal: entryStats.archivedJournal,
-        archivedNote: entryStats.archivedNote,
       }"
       :quick-items="quickEntryCommands"
       :disabled="preparingRecovery || libraryActionBusy || backupBusy || encryptLibraryBusy || importDialogOpen"
@@ -3749,7 +3831,9 @@ onBeforeUnmount(() => {
         'workspace--journal': !homeOpen && activePage === 'journal',
         'workspace--knowledge': !homeOpen && activePage === 'knowledge',
         'workspace--knowledge-empty': knowledgeEmpty,
+        'workspace--dragging-entry': draggingEntry,
       }"
+      @click.capture="blockEntryDragClick"
       :inert="!!workspacePage || railOpen || libraryActionBusy || backupBusy || encryptLibraryBusy || preparingRecovery || importDialogOpen"
     >
       <button
@@ -3766,19 +3850,19 @@ onBeforeUnmount(() => {
         :entries="knowledgeEntries"
         :organization="organization"
         :folders="orderedKnowledgeFolders"
-        :assignments="knowledgeOrganization.assignments"
-        :inbox-id="knowledgeOrganization.inbox_id"
         :active-folder="activeFolder"
         :organization-view="organizationView"
+        :drop-folder-id="dropFolderId"
         :ready="isReady"
-        :busy="libraryWriteBusy || fileTransferBusy"
+        :busy="folderActionBlocked()"
         :trash-count="trashedEntries.length"
         :sources="knowledgeSources"
         :active-source="activeKnowledgeSource"
         @folder="activeFolder = $event"
         @create-folder="createFolder"
-        @rename-folder="renameFolder"
+        @rename-folder="openFolderRename"
         @move-folder="moveFolder"
+        @dissolve-folder="dissolveFolder"
         @delete-folder="deleteFolder"
         @organization="organizationView = $event"
         @add-material="openAddMaterial"
@@ -3906,9 +3990,9 @@ onBeforeUnmount(() => {
 
         <div v-if="view === 'active' && (browsingFilters || homeOpen)" class="library-organization">
           <select v-if="activePage === 'knowledge'" v-model="organizationView" aria-label="整理状态">
-            <option value="active">未归档</option>
+            <option value="active">全部资料</option>
             <option value="favorite">收藏</option>
-            <option value="archived">已归档</option>
+            <option value="private">私密</option>
           </select>
           <select v-if="activePage === 'knowledge'" v-model="activeFolder" aria-label="资料文件夹">
             <option value="">全部资料文件夹</option>
@@ -4010,6 +4094,8 @@ onBeforeUnmount(() => {
               v-for="entry in group.entries"
               :key="entry.id"
               class="entry-row"
+              :class="{ 'entry-row--movable': canDragEntry(entry) }"
+              @pointerdown="startEntryDrag($event, entry)"
               @contextmenu="openEntryContextMenu($event, entry)"
             >
               <button
@@ -4029,6 +4115,7 @@ onBeforeUnmount(() => {
                     v-if="entry.material?.type === 'image' && entry.material.state !== 'missing'"
                     :src="materialContentUrl(entry.id)"
                     alt=""
+                    draggable="false"
                     loading="lazy"
                   />
                   <NavIcon v-else :name="entry.kind" />
@@ -4057,6 +4144,9 @@ onBeforeUnmount(() => {
                       <span v-if="searchText && entry.recall_reason && searchSemantic" class="entry-recall">{{ recallReasonLabels[entry.recall_reason] }}</span>
                       <span>{{ entry.event_date || formatLocalDate(entry.created_at) }}</span>
                     </span>
+                  <span v-if="entryFolderPath(entry.id)" class="entry-folder-path" :title="entryFolderPath(entry.id)">
+                    <NavIcon name="folder" />{{ entryFolderPath(entry.id) }}
+                  </span>
                     <span v-if="entry.snippet" class="entry-snippet">{{ entry.snippet }}</span>
                   </template>
                 </span>
@@ -4096,7 +4186,7 @@ onBeforeUnmount(() => {
           ref="home"
           v-if="homeOpen"
           :entries="recentEntries"
-          :archived="{ journal: entryStats.archivedJournal, note: entryStats.archivedNote }"
+          :archived-journals="entryStats.archivedJournal"
           :resume-entry="resumeEntry"
           :draft-today="journalDraftToday"
           :ready="isReady"
@@ -4192,15 +4282,16 @@ onBeforeUnmount(() => {
                 <select
                   v-if="draft.id"
                   id="entry-folder"
-                  :value="knowledgeOrganization.assignments[draft.id] || knowledgeOrganization.inbox_id"
+                  :value="knowledgeOrganization.assignments[draft.id] || ''"
                   :disabled="organizationBusy || !isReady"
                   @change="moveCurrentToFolder"
                 >
+                  <option value="">不放入文件夹</option>
                   <option v-for="folder in orderedKnowledgeFolders" :key="folder.id" :value="folder.id">
                     {{ '　'.repeat(folder.depth) }}{{ folder.name }}
                   </option>
                 </select>
-                <p v-else class="property-note">保存后放入当前选中的资料文件夹；未选择时进入收集箱。</p>
+                <p v-else class="property-note">{{ activeFolder ? '保存后放入当前选中的资料文件夹。' : '保存后可在「全部资料」中找到。' }}</p>
               </div>
               <div class="property-field">
                 <label for="entry-tags">标签</label>
@@ -4531,7 +4622,6 @@ onBeforeUnmount(() => {
       :entries="knowledgeEntries"
       :organization="organization"
       :folders="orderedKnowledgeFolders"
-      :inbox-id="knowledgeOrganization.inbox_id"
       :initial-id="selectedId"
       @close="organizationOpen = false"
       @changed="applyOrganization"
@@ -4563,7 +4653,6 @@ onBeforeUnmount(() => {
       v-if="journalCopyOpen && draft?.kind === 'journal' && draft.id"
       :journal="{ id: draft.id, title: draft.title, event_date: draft.eventDate || null }"
       :folders="orderedKnowledgeFolders"
-      :inbox-id="knowledgeOrganization.inbox_id"
       :ready="isReady"
       @close="journalCopyOpen = false"
       @copied="journalCopied"
@@ -4658,6 +4747,22 @@ onBeforeUnmount(() => {
         <div class="confirmation-dialog__actions">
           <button class="button" value="cancel" autofocus>取消</button>
           <button class="button button--primary" value="confirm">{{ confirmation.action }}</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog ref="renameFolderDialog" class="confirmation-dialog" aria-labelledby="folder-rename-title"
+      @cancel="organizationBusy && $event.preventDefault()">
+      <form @submit.prevent="renameFolder">
+        <header class="dialog__header"><h2 id="folder-rename-title">重命名资料文件夹</h2></header>
+        <div class="dialog__body property-field">
+          <label for="folder-rename-name">文件夹名称</label>
+          <input id="folder-rename-name" v-model="folderRenameValue" type="text" maxlength="100" required autofocus />
+          <p v-if="folderRenameError" role="alert">{{ folderRenameError }}</p>
+        </div>
+        <div class="confirmation-dialog__actions">
+          <button type="button" class="button" :disabled="organizationBusy" @click="renameFolderDialog?.close()">取消</button>
+          <button type="submit" class="button button--primary" :disabled="organizationBusy || !folderRenameValue.trim()">保存名称</button>
         </div>
       </form>
     </dialog>

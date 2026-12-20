@@ -223,7 +223,7 @@ class SearchRequest(BaseModel):
     date_to: str | None = None
     tag: str | None = Field(default=None, max_length=64)
     category: str | None = Field(default=None, max_length=100)
-    organization: Literal["active", "favorite", "archived"] | None = None
+    organization: Literal["active", "favorite", "archived", "private"] | None = None
     semantic: bool = False
     limit: int = Field(default=30, ge=1, le=50)
     offset: int = Field(default=0, ge=0, le=2_147_483_647)
@@ -300,10 +300,12 @@ def create_search_router(workspace: Workspace) -> APIRouter:
                 "WHERE c.entry_id = e.id AND c.category = :category))"
             )
             params["category"] = payload.category
-        if payload.organization in ("active", "favorite"):
+        if payload.organization in ("active", "favorite", "private"):
             filter_clauses.append("NOT EXISTS (SELECT 1 FROM entry_organization o WHERE o.entry_id = e.id AND o.archived = 1)")
         if payload.organization == "favorite":
             filter_clauses.append("EXISTS (SELECT 1 FROM entry_organization o WHERE o.entry_id = e.id AND o.favorite = 1)")
+        if payload.organization == "private":
+            filter_clauses.append("e.is_private = 1")
         if payload.organization == "archived":
             filter_clauses.append("EXISTS (SELECT 1 FROM entry_organization o WHERE o.entry_id = e.id AND o.archived = 1)")
         if payload.semantic and query_norm:

@@ -36,7 +36,7 @@ from privacy import (
 from search import rebuild_search_index, sync_search_entry
 from vault import Vault
 
-DATA_VERSION = 24
+DATA_VERSION = 25
 DATABASE_FILENAME = "zhiji.sqlite3"
 ORIGINALS_DIRNAME = "originals"
 STAGING_DIRNAME = "staging"
@@ -386,41 +386,13 @@ def _initialize_database(workspace: Workspace) -> None:
                 from timeline import create_timeline_schema
 
                 create_timeline_schema(connection)
-            if connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' "
-                "AND name='knowledge_folder_entries'"
-            ).fetchone():
-                # Imports written before the inbox placement fix can lack a folder
-                # row; repair them on open so folder counts match the entry list.
-                from knowledge_organization import repair_missing_placements
+            if version < 25:
+                from knowledge_organization import migrate_optional_folders
 
-                repair_missing_placements(connection)
+                migrate_optional_folders(connection)
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise WorkspaceError("E_DB_UNREADABLE")
             connection.execute(f"PRAGMA user_version = {DATA_VERSION}")
-    elif _needs_placement_repair(workspace):
-        # Libraries already at the current version never enter the migration
-        # branch, so repair unplaced knowledge entries here as well.
-        with write_transaction(workspace) as connection:
-            from knowledge_organization import repair_missing_placements
-
-            repair_missing_placements(connection)
-
-
-def _needs_placement_repair(workspace: Workspace) -> bool:
-    try:
-        with read_connection(workspace) as connection:
-            if connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' "
-                "AND name='knowledge_folder_entries'"
-            ).fetchone() is None:
-                return False
-            return connection.execute(
-                "SELECT 1 FROM entries e WHERE e.kind = 'note' AND NOT EXISTS ("
-                "SELECT 1 FROM knowledge_folder_entries a WHERE a.entry_id = e.id) LIMIT 1"
-            ).fetchone() is not None
-    except sqlite3.Error:
-        return False
 
 
 def _read_user_version(workspace: Workspace) -> int:
@@ -1095,11 +1067,17 @@ def insert_entry(
         )
     sync_search_entry(connection, entry_id)
     set_entry_privacy(connection, entry_id, level)
-    if payload.kind == "note":
-        from knowledge_organization import assign_entry_if_missing
-
-        assign_entry_if_missing(connection, entry_id)
     return _entry_with_privacy(connection, _regular_entry(connection, entry_id))
+
+
+def trash_active_entry(connection: sqlite3.Connection, entry_id: str, kind: str, now: str) -> None:
+    if kind != "memory":
+        _save_current_revision(connection, entry_id)
+    connection.execute(
+        "UPDATE entries SET deleted_at = ?, updated_at = ?, version = version + 1 WHERE id = ?",
+        (now, now, entry_id),
+    )
+    sync_search_entry(connection, entry_id)
 
 
 def create_entry_router(workspace: Workspace) -> APIRouter:
@@ -1200,15 +1178,7 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
                 )
             if version != payload.expected_version:
                 raise HTTPException(status_code=409, detail="VERSION_CONFLICT")
-            if kind != "memory":
-                _save_current_revision(connection, entry_id)
-            now = utc_now()
-            connection.execute(
-                "UPDATE entries SET deleted_at = ?, updated_at = ?, "
-                "version = version + 1 WHERE id = ?",
-                (now, now, entry_id),
-            )
-            sync_search_entry(connection, entry_id)
+            trash_active_entry(connection, entry_id, kind, utc_now())
             row = connection.execute(
                 f"SELECT {ENTRY_COLUMNS} FROM entries WHERE id = ?", (entry_id,)
             ).fetchone()
@@ -1248,14 +1218,7 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
                 if payload.action == "trash":
                     if deleted_at is not None:
                         raise HTTPException(409, "ENTRY_STATE_CONFLICT")
-                    if kind != "memory":
-                        _save_current_revision(connection, entry_id)
-                    now = utc_now()
-                    connection.execute(
-                        "UPDATE entries SET deleted_at = ?, updated_at = ?, "
-                        "version = version + 1 WHERE id = ?",
-                        (now, now, entry_id),
-                    )
+                    trash_active_entry(connection, entry_id, kind, utc_now())
                 elif payload.action == "restore":
                     if deleted_at is None:
                         raise HTTPException(409, "ENTRY_STATE_CONFLICT")
@@ -1265,6 +1228,7 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
                         "version = version + 1 WHERE id = ?",
                         (now, entry_id),
                     )
+                    sync_search_entry(connection, entry_id)
                 else:
                     if deleted_at is None:
                         raise HTTPException(409, "ENTRY_STATE_CONFLICT")
@@ -1272,8 +1236,6 @@ def create_entry_router(workspace: Workspace) -> APIRouter:
                         raise HTTPException(409, "ENTRY_HAS_DEPENDENTS")
                     purged_paths.extend(_entry_original_paths(connection, entry_id))
                     connection.execute("DELETE FROM entries WHERE id = ?", (entry_id,))
-                if payload.action != "purge":
-                    sync_search_entry(connection, entry_id)
             surviving = [
                 path for path in purged_paths
                 if not _original_path_in_use(connection, path)

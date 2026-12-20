@@ -26,13 +26,13 @@ from entries import (
     _replace_entry,
     insert_entry,
     read_connection,
+    trash_active_entry,
     utc_now,
     write_transaction,
 )
 from privacy import entry_privacy
 from search import sync_search_entry
 
-INBOX_ID = "00000000-0000-4000-8000-000000000001"
 FOLDER_MAX_LENGTH = 100
 MAX_FOLDER_DEPTH = 32
 
@@ -89,15 +89,6 @@ def _clean_name(value: str) -> str:
     return cleaned
 
 
-def _ensure_inbox(connection: sqlite3.Connection, now: str | None = None) -> None:
-    stamp = now or utc_now()
-    connection.execute(
-        "INSERT INTO knowledge_folders (id, name, parent_id, system_key, created_at, updated_at) "
-        "VALUES (?, '收集箱', NULL, 'inbox', ?, ?) ON CONFLICT(id) DO NOTHING",
-        (INBOX_ID, stamp, stamp),
-    )
-
-
 def _merge_category_tags(connection: sqlite3.Connection) -> None:
     """Convert legacy knowledge categories into tags without touching journals."""
 
@@ -135,51 +126,44 @@ def migrate_knowledge_organization(connection: sqlite3.Connection) -> None:
     """Create the v20 knowledge organization model and migrate v19 categories."""
 
     create_knowledge_organization_schema(connection)
-    stamp = utc_now()
-    _ensure_inbox(connection, stamp)
     _merge_category_tags(connection)
+
+
+def migrate_optional_folders(connection: sqlite3.Connection) -> None:
+    """Remove the legacy inbox and reopen archived knowledge entries."""
+
     connection.execute(
-        "INSERT INTO knowledge_folder_entries (entry_id, folder_id, updated_at) "
-        "SELECT id, ?, ? FROM entries e WHERE kind = 'note' "
-        "AND NOT EXISTS (SELECT 1 FROM knowledge_folder_entries f WHERE f.entry_id = e.id)",
-        (INBOX_ID, stamp),
+        "UPDATE entry_organization SET archived = 0 WHERE archived = 1 "
+        "AND entry_id IN (SELECT id FROM entries WHERE kind = 'note')"
     )
-
-
-def assign_entry_if_missing(connection: sqlite3.Connection, entry_id: str) -> None:
-    """Place a newly saved knowledge entry in the system inbox when unassigned."""
-
-    if connection.execute(
-        "SELECT 1 FROM knowledge_folder_entries WHERE entry_id = ?", (entry_id,)
-    ).fetchone():
-        return
-    if connection.execute(
-        "SELECT 1 FROM entries WHERE id = ? AND kind = 'note'", (entry_id,)
-    ).fetchone():
-        _ensure_inbox(connection)
-        connection.execute(
-            "INSERT INTO knowledge_folder_entries (entry_id, folder_id, updated_at) "
-            "VALUES (?, ?, ?)",
-            (entry_id, INBOX_ID, utc_now()),
-        )
-
-
-def repair_missing_placements(connection: sqlite3.Connection) -> None:
-    """Place every knowledge entry that has no folder row into the system inbox."""
-
-    pending = connection.execute(
-        "SELECT 1 FROM entries e WHERE e.kind = 'note' AND NOT EXISTS ("
-        "SELECT 1 FROM knowledge_folder_entries a WHERE a.entry_id = e.id) LIMIT 1"
+    inbox = connection.execute(
+        "SELECT id FROM knowledge_folders WHERE system_key = 'inbox'"
     ).fetchone()
-    if pending is None:
+    if inbox is None:
         return
-    _ensure_inbox(connection)
-    connection.execute(
-        "INSERT INTO knowledge_folder_entries (entry_id, folder_id, updated_at) "
-        "SELECT e.id, ?, ? FROM entries e WHERE e.kind = 'note' AND NOT EXISTS ("
-        "SELECT 1 FROM knowledge_folder_entries a WHERE a.entry_id = e.id)",
-        (INBOX_ID, utc_now()),
-    )
+
+    inbox_id = inbox["id"]
+    children = connection.execute(
+        "SELECT id, name FROM knowledge_folders WHERE parent_id = ? ORDER BY name, id",
+        (inbox_id,),
+    ).fetchall()
+    for child in children:
+        name = child["name"]
+        suffix_index = 2
+        while connection.execute(
+            "SELECT 1 FROM knowledge_folders WHERE (parent_id IS NULL OR parent_id = ?) "
+            "AND id <> ? AND name = ? COLLATE NOCASE",
+            (inbox_id, child["id"], name),
+        ).fetchone():
+            suffix = f" ({suffix_index})"
+            name = child["name"][:FOLDER_MAX_LENGTH - len(suffix)] + suffix
+            suffix_index += 1
+        connection.execute(
+            "UPDATE knowledge_folders SET parent_id = NULL, name = ? WHERE id = ?",
+            (name, child["id"]),
+        )
+    connection.execute("DELETE FROM knowledge_folder_entries WHERE folder_id = ?", (inbox_id,))
+    connection.execute("DELETE FROM knowledge_folders WHERE id = ?", (inbox_id,))
 
 
 def _folder(connection: sqlite3.Connection, folder_id: str) -> sqlite3.Row:
@@ -192,14 +176,11 @@ def _folder(connection: sqlite3.Connection, folder_id: str) -> sqlite3.Row:
 
 
 def knowledge_folder_snapshot(connection: sqlite3.Connection) -> dict[str, Any]:
-    _ensure_inbox(connection)
     rows = connection.execute(
         "SELECT f.*, "
         "(SELECT COUNT(*) FROM knowledge_folder_entries a "
         "JOIN entries e ON e.id = a.entry_id "
-        "LEFT JOIN entry_organization o ON o.entry_id = a.entry_id "
-        "WHERE a.folder_id = f.id AND e.deleted_at IS NULL "
-        "AND COALESCE(o.archived, 0) = 0) "
+        "WHERE a.folder_id = f.id AND e.deleted_at IS NULL) "
         "AS direct_count "
         "FROM knowledge_folders f ORDER BY f.name COLLATE NOCASE, f.id"
     ).fetchall()
@@ -240,20 +221,19 @@ def knowledge_folder_snapshot(connection: sqlite3.Connection) -> dict[str, Any]:
     return {
         "folders": folders,
         "assignments": assignments,
-        "inbox_id": INBOX_ID,
     }
 
 
-def _descendant_ids(connection: sqlite3.Connection, folder_id: str) -> set[str]:
+def _descendant_ids(connection: sqlite3.Connection, folder_id: str) -> list[str]:
     rows = connection.execute(
-        "WITH RECURSIVE descendants(id) AS ("
-        "SELECT id FROM knowledge_folders WHERE parent_id = ? "
-        "UNION ALL SELECT f.id FROM knowledge_folders f "
+        "WITH RECURSIVE descendants(id, depth) AS ("
+        "SELECT id, 1 FROM knowledge_folders WHERE parent_id = ? "
+        "UNION ALL SELECT f.id, d.depth + 1 FROM knowledge_folders f "
         "JOIN descendants d ON f.parent_id = d.id"
-        ") SELECT id FROM descendants",
+        ") SELECT id FROM descendants ORDER BY depth DESC",
         (folder_id,),
     ).fetchall()
-    return {str(row["id"]) for row in rows}
+    return [str(row["id"]) for row in rows]
 
 
 class FolderCreate(BaseModel):
@@ -284,6 +264,13 @@ class FolderAssignment(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     ids: list[UUID] = Field(min_length=1, max_length=100)
+
+
+class FolderTrash(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    entry_count: int = Field(ge=0)
+    subfolder_count: int = Field(ge=0)
 
 
 class JournalCopy(BaseModel):
@@ -509,10 +496,60 @@ def create_knowledge_organization_router(workspace: Workspace) -> APIRouter:
 
     @router.post("/folders/{folder_id}/assign")
     def assign_entries(folder_id: UUID, payload: FolderAssignment) -> dict[str, Any]:
+        return change_placement(payload, str(folder_id))
+
+    @router.post("/folders/{folder_id}/dissolve")
+    def dissolve_folder(folder_id: UUID) -> dict[str, Any]:
         target_id = str(folder_id)
-        ids = list(dict.fromkeys(str(value) for value in payload.ids))
+        with write_transaction(workspace) as connection:
+            folder = _folder(connection, target_id)
+            try:
+                connection.execute(
+                    "UPDATE knowledge_folders SET parent_id = ?, updated_at = ? WHERE parent_id = ?",
+                    (folder["parent_id"], utc_now(), target_id),
+                )
+            except sqlite3.IntegrityError as error:
+                raise HTTPException(409, "KNOWLEDGE_FOLDER_EXISTS") from error
+            connection.execute("DELETE FROM knowledge_folder_entries WHERE folder_id = ?", (target_id,))
+            connection.execute("DELETE FROM knowledge_folders WHERE id = ?", (target_id,))
+            return knowledge_folder_snapshot(connection)
+
+    @router.post("/folders/{folder_id}/trash")
+    def trash_folder(folder_id: UUID, payload: FolderTrash) -> dict[str, Any]:
+        target_id = str(folder_id)
         with write_transaction(workspace) as connection:
             _folder(connection, target_id)
+            descendants = _descendant_ids(connection, target_id)
+            subtree = [*descendants, target_id]
+            entries = connection.execute(
+                "WITH RECURSIVE tree(id) AS (SELECT ? UNION ALL SELECT f.id "
+                "FROM knowledge_folders f JOIN tree ON f.parent_id = tree.id) "
+                "SELECT e.id, e.kind FROM tree JOIN knowledge_folder_entries a ON a.folder_id = tree.id "
+                "JOIN entries e ON e.id = a.entry_id WHERE e.deleted_at IS NULL",
+                (target_id,),
+            ).fetchall()
+            if len(descendants) != payload.subfolder_count or len(entries) != payload.entry_count:
+                raise HTTPException(409, "KNOWLEDGE_FOLDER_CONTENT_CHANGED")
+            now = utc_now()
+            for entry in entries:
+                trash_active_entry(connection, entry["id"], entry["kind"], now)
+            connection.executemany(
+                "DELETE FROM knowledge_folder_entries WHERE folder_id = ?", ((id_,) for id_ in subtree),
+            )
+            connection.executemany(
+                "DELETE FROM knowledge_folders WHERE id = ?", ((id_,) for id_ in subtree),
+            )
+            return knowledge_folder_snapshot(connection)
+
+    @router.post("/folders/unassign")
+    def unassign_entries(payload: FolderAssignment) -> dict[str, Any]:
+        return change_placement(payload, None)
+
+    def change_placement(payload: FolderAssignment, target_id: str | None) -> dict[str, Any]:
+        ids = list(dict.fromkeys(str(value) for value in payload.ids))
+        with write_transaction(workspace) as connection:
+            if target_id:
+                _folder(connection, target_id)
             placeholders = ",".join("?" for _ in ids)
             rows = connection.execute(
                 f"SELECT id, kind, deleted_at FROM entries WHERE id IN ({placeholders})",
@@ -522,13 +559,18 @@ def create_knowledge_organization_router(workspace: Workspace) -> APIRouter:
                 row["kind"] != "note" or row["deleted_at"] is not None for row in rows
             ):
                 raise HTTPException(status_code=422, detail="KNOWLEDGE_SCOPE_INVALID")
-            now = utc_now()
-            connection.executemany(
-                "INSERT INTO knowledge_folder_entries (entry_id, folder_id, updated_at) "
-                "VALUES (?, ?, ?) ON CONFLICT(entry_id) DO UPDATE SET "
-                "folder_id = excluded.folder_id, updated_at = excluded.updated_at",
-                ((entry_id, target_id, now) for entry_id in ids),
-            )
+            if target_id is None:
+                connection.execute(
+                    f"DELETE FROM knowledge_folder_entries WHERE entry_id IN ({placeholders})", ids,
+                )
+            else:
+                now = utc_now()
+                connection.executemany(
+                    "INSERT INTO knowledge_folder_entries (entry_id, folder_id, updated_at) "
+                    "VALUES (?, ?, ?) ON CONFLICT(entry_id) DO UPDATE SET "
+                    "folder_id = excluded.folder_id, updated_at = excluded.updated_at",
+                    ((entry_id, target_id, now) for entry_id in ids),
+                )
             return knowledge_folder_snapshot(connection)
 
     @router.post("/copies", status_code=201)
@@ -538,8 +580,9 @@ def create_knowledge_organization_router(workspace: Workspace) -> APIRouter:
             source = _regular_entry(connection, source_id)
             if source["kind"] != "journal" or source["deleted_at"] is not None:
                 raise HTTPException(status_code=422, detail="JOURNAL_SCOPE_INVALID")
-            folder_id = str(payload.folder_id) if payload.folder_id else INBOX_ID
-            _folder(connection, folder_id)
+            folder_id = str(payload.folder_id) if payload.folder_id else None
+            if folder_id:
+                _folder(connection, folder_id)
             summary = (
                 _latest_summary(connection, source_id, int(source["version"]))
                 if payload.include_summary
@@ -578,11 +621,12 @@ def create_knowledge_organization_router(workspace: Workspace) -> APIRouter:
                 "VALUES (?, ?, ?, ?, ?)",
                 (target_id, source_id, int(source["version"]), now, now),
             )
-            connection.execute(
-                "UPDATE knowledge_folder_entries SET folder_id = ?, updated_at = ? "
-                "WHERE entry_id = ?",
-                (folder_id, now, target_id),
-            )
+            if folder_id:
+                connection.execute(
+                    "INSERT INTO knowledge_folder_entries (entry_id, folder_id, updated_at) "
+                    "VALUES (?, ?, ?)",
+                    (target_id, folder_id, now),
+                )
             _copy_attachment_rows(connection, source_id, target_id)
             from entries import _entry_source_references, _entry_with_privacy
 
