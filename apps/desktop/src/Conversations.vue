@@ -251,6 +251,8 @@ function describeChatError(
     QUESTION_SELECTION_INVALID: '所选引用无效，请重试。',
     CHAT_CITATION_INVALID: '回答引用了未发送的来源，已拒绝展示。',
     CHAT_INVALID_RESPONSE: '回答格式无法识别，已拒绝展示。',
+    CHAT_OUTPUT_TRUNCATED: '回答超出长度上限被截断，已拒绝展示；本次用量已结算，请缩小问题范围后重试。',
+    QUESTION_OUTPUT_TRUNCATED: '回答超出长度上限被截断，已拒绝展示；本次用量已结算，请缩小问题范围后重试。',
     QUESTION_SOURCE_CHANGED: '引用原文已更新，请重试。',
     QUESTION_SOURCE_PRIVATE: '资料库对话只能使用普通来源，已拦截私密原文。',
     QUESTION_SOURCE_UNAVAILABLE: '部分引用来源已不可用，请重试。',

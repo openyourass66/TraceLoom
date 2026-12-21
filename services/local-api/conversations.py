@@ -733,6 +733,8 @@ def install_chat(
                         connection, previous_sources, blocked_code="CHAT_THREAD_BLOCKED",
                     )
 
+                if getattr(result, "incomplete", False):
+                    _fail(409, "CHAT_OUTPUT_TRUNCATED")
                 if ticket.mode == "plain":
                     text = getattr(result, "text", None)
                     if not isinstance(text, str) or not text.strip():

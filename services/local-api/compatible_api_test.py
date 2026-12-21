@@ -116,6 +116,9 @@ class CompatibleTests(unittest.TestCase):
                                 send_guard=nullcontext, connection_factory=lambda *a, **kw: conn)
             payload = json.loads(conn.request_args[2])
             self.assertEqual(payload["response_format"], {"type": "json_object"})
+            self.assertEqual(payload["max_tokens"], 4096)
+            self.assertNotIn("reasoning_effort", payload)
+            self.assertFalse(result.incomplete)
             self.assertEqual(_parse_answer(result.text, [source]), answer)
         for invalid in ("说明：" + raw, raw + raw, "```json\n" + raw,
                         raw.replace('"insufficient":', '"insufficient": true, "insufficient":')):
@@ -158,6 +161,27 @@ class CompatibleTests(unittest.TestCase):
         turn = chat(ChatRequest(op="read", id=thread["id"]))["turns"][0]
         self.assertEqual(turn["answer"], "本周关注绘画。")
         self.assertEqual(turn["paragraphs"][0]["source_ids"], ids)
+
+        def truncated_reply(profile, question, context, sources, **kwargs):
+            data = {"choices": [{"message": {"content": '{"insufficient":false'}, "finish_reason": "length"}],
+                    "usage": USAGE}
+            conn = FakeConnection(FakeResponse(json_response(data)))
+            result = chat_reply(profile, question, context, sources,
+                                connection_factory=lambda *a, **kw: conn, **kwargs)
+            self.assertTrue(result.incomplete)
+            self.assertEqual(result.text, "")
+            return result
+
+        trunc_router = create_questions_router(workspace, ledger, load_cloud=lambda: self.profile,
+                                               chat_reply=truncated_reply)
+        trunc_chat = next(r.endpoint for r in trunc_router.routes if r.path == "/questions/chat")
+        trunc_ticket = trunc_chat(ChatRequest(op="preview", mode="library", kind="journal", history=False,
+                                              question="最近一周我在关注什么？", keywords="绘画"))
+        with self.assertRaises(HTTPException) as error:
+            trunc_chat(ChatRequest(op="generate", preview_id=trunc_ticket["preview_id"],
+                                   source_ids=[item["id"] for item in trunc_ticket["sources"]], stream=False))
+        self.assertEqual(error.exception.status_code, 409)
+        self.assertEqual(error.exception.detail, "CHAT_OUTPUT_TRUNCATED")
 
     def test_stream(self):
         events = [{"choices": [{"delta": {"reasoning_content": "private"}}]},

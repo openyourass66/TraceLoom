@@ -512,6 +512,8 @@ def create_questions_router(
         with workspace.lock:
             _check_sources(workspace, selected)
 
+        if getattr(result, "incomplete", False):
+            _fail(409, "QUESTION_OUTPUT_TRUNCATED")
         answer = _parse_answer(getattr(result, "text", None), selected)
         save_id: str | None = None
         if not answer["insufficient"]:

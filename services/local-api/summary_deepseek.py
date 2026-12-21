@@ -42,6 +42,9 @@ REQUEST_TIMEOUT_SECONDS = 25.0
 MAX_RESPONSE_BYTES = 256 * 1024
 MAX_INPUT_TOKENS = 1_048_576
 MAX_OUTPUT_TOKENS = 512
+# Q&A and chat may include model reasoning tokens alongside structured JSON
+# or multi-paragraph Chinese answers, so 512 tokens easily truncates them.
+QUESTION_MAX_OUTPUT_TOKENS = 4096
 # A review line covers up to five themes and twelve cited points, so the
 # insight request needs more headroom than a single summary.
 REVIEW_MAX_OUTPUT_TOKENS = 1200
@@ -292,6 +295,7 @@ class DeepSeekResult:
     estimated_microusd: int
     queries: tuple[str, ...] = ()
     sources: tuple[tuple[str, str], ...] = ()
+    incomplete: bool = False
 
 
 def _estimate_microusd(
@@ -689,7 +693,7 @@ def _question_payload(
             ensure_ascii=False,
             separators=(",", ":"),
         ),
-        "max_output_tokens": MAX_OUTPUT_TOKENS,
+        "max_output_tokens": QUESTION_MAX_OUTPUT_TOKENS,
         "reasoning": {"effort": "none"},
         "tool_choice": "none",
         "stream": False,
@@ -722,7 +726,7 @@ def _plain_chat_payload(
             ensure_ascii=False,
             separators=(",", ":"),
         ),
-        "max_output_tokens": MAX_OUTPUT_TOKENS,
+        "max_output_tokens": QUESTION_MAX_OUTPUT_TOKENS,
         "reasoning": {"effort": "none"},
         "stream": stream,
     }
@@ -773,7 +777,7 @@ def organize(
         "model": profile.model,
         "instructions": instructions,
         "input": json.dumps({"title": title, "excerpt": excerpt, "categories": categories}, ensure_ascii=False),
-        "max_output_tokens": MAX_OUTPUT_TOKENS,
+        "max_output_tokens": QUESTION_MAX_OUTPUT_TOKENS,
         "reasoning": {"effort": "none"},
         "tool_choice": "none",
         "stream": False,
@@ -896,7 +900,11 @@ def _chat_stream(response: Any, on_delta: Callable[[str], None]) -> dict[str, An
 
 
 def _stream_result(
-    response: Any, profile: DeepSeekProfile, on_delta: Callable[[str], None]
+    response: Any,
+    profile: DeepSeekProfile,
+    on_delta: Callable[[str], None],
+    *,
+    max_output: int = MAX_OUTPUT_TOKENS,
 ) -> DeepSeekResult:
     """Consume Responses SSE and settle usage from the final completed event.
 
@@ -980,7 +988,7 @@ def _stream_result(
     if completed.get("status") != "completed":
         raise _InvalidResponse()
     input_tokens, output_tokens, cached_input_tokens, microusd = _read_usage(
-        completed, profile
+        completed, profile, max_output
     )
     queries, web_sources = _web_evidence(completed)
     return DeepSeekResult(
@@ -1075,9 +1083,15 @@ def _send(
         if http_status != 200:
             raise DeepSeekUncertain()
 
+        declared = payload.get("max_output_tokens")
+        max_output = declared if isinstance(declared, int) and declared > 0 else MAX_OUTPUT_TOKENS
+        max_allowed = min(
+            max_output,
+            max(QUESTION_MAX_OUTPUT_TOKENS, PERIOD_MAX_OUTPUT_TOKENS, TIMELINE_MAX_OUTPUT_TOKENS),
+        )
         if on_delta is not None and payload.get("stream") is True:
             if not chat:
-                return _stream_result(response, profile, on_delta)
+                return _stream_result(response, profile, on_delta, max_output=max_allowed)
             parsed = _chat_stream(response, on_delta)
         else:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
@@ -1088,10 +1102,8 @@ def _send(
                 raise _InvalidResponse()
             if chat:
                 parsed = _chat_response(parsed)
-        declared = payload.get("max_output_tokens")
-        max_output = declared if isinstance(declared, int) and declared > 0 else MAX_OUTPUT_TOKENS
         input_tokens, output_tokens, cached_input_tokens, microusd = _read_usage(
-            parsed, profile, min(max_output, max(PERIOD_MAX_OUTPUT_TOKENS, TIMELINE_MAX_OUTPUT_TOKENS))
+            parsed, profile, max_allowed
         )
 
         response_status = parsed.get("status")
@@ -1111,6 +1123,7 @@ def _send(
             estimated_microusd=microusd,
             queries=queries,
             sources=web_sources,
+            incomplete=(response_status != "completed"),
         )
     except DeepSeekRejected:
         raise
