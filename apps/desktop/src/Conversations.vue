@@ -262,7 +262,7 @@ function describeChatError(
     SUMMARY_UNCERTAIN: '云端请求状态待核对，本次预留继续占用额度。',
     SUMMARY_CLOUD_UNCERTAIN: '云端请求状态待核对，本次预留继续占用额度。',
     SUMMARY_USAGE_UNAVAILABLE: '无法读取美元额度账本，请稍后重试。',
-    SUMMARY_CLOUD_CONFIG_UNAVAILABLE: '未检测到可用模型配置，请检查模型设置或 CC Switch。',
+    SUMMARY_CLOUD_CONFIG_UNAVAILABLE: '未配置可用模型，请前往「设置 → AI 与模型」配置。',
     SUMMARY_CLOUD_CONFIG_CHANGED: '模型配置已变更，请重新预览并确认。',
     SUMMARY_CLOUD_AUTH: '服务商鉴权失败，请检查模型配置与 API 密钥。',
     SUMMARY_CLOUD_UNAVAILABLE: '暂时无法连接所选服务商，请稍后重新预览。',
@@ -463,8 +463,10 @@ async function retryThread(): Promise<void> {
 }
 
 function previewBlocker(current: ChatPreview, currentMode: ChatMode): string {
+  if (!current.configured) return modelSettings.value?.profiles.length
+    ? '没有可用的问答模型，请在「设置 → AI 与模型」中检查问答助手的默认模型。'
+    : '尚未配置模型，请前往「设置 → AI 与模型」添加。'
   if (!current.usage) return '无法读取云端预算，暂不能发送。请稍后重试。'
-  if (!current.configured) return '未检测到可用模型配置，无法发送。请检查模型设置或 CC Switch。'
   const sources = current.sources.filter((source) => !source.private)
   if (currentMode === 'library' && !sources.length) {
     return SOURCE_BLOCK_MESSAGE

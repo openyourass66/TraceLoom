@@ -26,11 +26,11 @@ onMounted(async () => {
   <label v-if="settings?.profiles.length" class="model-picker">
     <span>本次模型</span>
     <select :value="modelValue" :disabled="disabled" @change="emit('update:modelValue', ($event.target as HTMLSelectElement).value)">
-      <option value="">任务默认模型</option>
-      <option value="cc-switch">CC Switch · DeepSeek</option>
+      <option value="">{{ settings.assignments[task] ? '任务默认模型' : '未配置默认模型' }}</option>
       <option v-for="profile in settings.profiles" :key="profile.id" :value="profile.id">{{ profile.name }}</option>
     </select>
   </label>
+  <span v-else-if="settings">尚未配置模型。</span>
   <button v-if="fallback" class="button" type="button" :disabled="disabled"
     @click="emit('update:modelValue', fallback.id)">
     切换到备用模型 · {{ fallback.name }}

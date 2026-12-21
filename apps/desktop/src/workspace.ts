@@ -38,15 +38,18 @@ export function saveModelProfile(data: Omit<ModelProfile, 'id' | 'revision'> & {
 }
 
 export function assignModel(task: ModelTask, id: string, fallback = false): Promise<void> {
-  return invoke('workspace_model_settings', { action: 'assign', data: { task, id, fallback } })
+  return invoke('workspace_model_settings', { action: 'assign', data: { task, id: id || null, fallback } })
 }
 
 export function deleteModel(id: string): Promise<void> {
   return invoke('workspace_model_settings', { action: 'delete', data: { id } })
 }
 
-export function testModel(id: string): Promise<{ available: boolean }> {
-  return invoke('workspace_model_settings', { action: 'test', data: { id } })
+export function inspectModel(action: 'models' | 'probe', data: {
+  id?: string, revision?: string, name: string, provider: ModelProvider,
+  model: string, endpoint: string, api_key?: string,
+}): Promise<{ models?: string[], available?: boolean }> {
+  return invoke('workspace_model_settings', { action, data })
 }
 
 export interface OrganizationContent {

@@ -813,6 +813,88 @@ def _stream_lines(response: Any) -> Iterator[bytes]:
         yield buffer[:-1] if buffer.endswith(b"\r") else buffer
 
 
+def _chat_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    body = {
+        "model": payload["model"],
+        "messages": [
+            {"role": "system", "content": payload["instructions"]},
+            {"role": "user", "content": payload["input"]},
+        ],
+        "max_tokens": payload["max_output_tokens"],
+        "stream": payload.get("stream", False),
+    }
+    # Responses uses text.format, Chat Completions uses response_format.
+    if payload.get("text") == {"format": {"type": "json_object"}}:
+        body["response_format"] = {"type": "json_object"}
+    if body["stream"]:
+        body["stream_options"] = {"include_usage": True}
+    return body
+
+
+def _chat_response(body: dict[str, Any]) -> dict[str, Any]:
+    """Map the chat wire format to the existing text and billing validators."""
+    choices = body.get("choices")
+    usage = body.get("usage")
+    if not isinstance(choices, list) or not choices or not isinstance(usage, dict):
+        raise _InvalidResponse()
+    choice = choices[0]
+    if not isinstance(choice, dict) or not isinstance(choice.get("message"), dict):
+        raise _InvalidResponse()
+    text = choice["message"].get("content")
+    if not isinstance(text, str) or not isinstance(choice.get("finish_reason"), str):
+        raise _InvalidResponse()
+    counts = {"input_tokens": usage.get("prompt_tokens"), "output_tokens": usage.get("completion_tokens")}
+    if usage.get("prompt_tokens_details") is not None:
+        counts["input_tokens_details"] = usage["prompt_tokens_details"]
+    return {
+        "status": "completed" if choice["finish_reason"] == "stop" else "incomplete",
+        "usage": counts,
+        "output": [{"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}]}],
+    }
+
+
+def _chat_stream(response: Any, on_delta: Callable[[str], None]) -> dict[str, Any]:
+    chunks: list[str] = []
+    size = 0
+    finish = usage = None
+    for line in _stream_lines(response):
+        if not line.startswith(b"data:"):
+            continue
+        data = line[5:].strip()
+        if data == b"[DONE]":
+            break
+        event = json.loads(data)
+        if not isinstance(event, dict) or "error" in event:
+            raise _InvalidResponse()
+        if event.get("usage") is not None:
+            usage = event["usage"]
+        choices = event.get("choices", [])
+        if not isinstance(choices, list):
+            raise _InvalidResponse()
+        if not choices:
+            continue
+        item = choices[0]
+        if not isinstance(item, dict) or not isinstance(item.get("delta"), dict):
+            raise _InvalidResponse()
+        delta = item["delta"].get("content")
+        if delta is not None:
+            if not isinstance(delta, str) or finish is not None:
+                raise _InvalidResponse()
+            size += len(delta)
+            if size > MAX_SUMMARY_CHARACTERS:
+                raise _InvalidResponse()
+            if delta:
+                chunks.append(delta)
+                on_delta(delta)
+        if item.get("finish_reason") is not None:
+            finish = item["finish_reason"]
+    if finish != "stop":
+        raise _InvalidResponse()
+    return _chat_response({"choices": [{"message": {"content": "".join(chunks)},
+                                       "finish_reason": finish}], "usage": usage})
+
+
 def _stream_result(
     response: Any, profile: DeepSeekProfile, on_delta: Callable[[str], None]
 ) -> DeepSeekResult:
@@ -947,8 +1029,9 @@ def _send(
         payload.pop("reasoning", None)
         payload["store"] = False
 
+    chat = profile.provider == "兼容 API" and profile.url.endswith("/chat/completions")
     body = json.dumps(
-        payload,
+        _chat_payload(payload) if chat else payload,
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -993,14 +1076,18 @@ def _send(
             raise DeepSeekUncertain()
 
         if on_delta is not None and payload.get("stream") is True:
-            return _stream_result(response, profile, on_delta)
-
-        raw = response.read(MAX_RESPONSE_BYTES + 1)
-        if not isinstance(raw, (bytes, bytearray)) or not 0 < len(raw) <= MAX_RESPONSE_BYTES:
-            raise _InvalidResponse()
-        parsed = json.loads(raw.decode("utf-8"))
-        if not isinstance(parsed, dict):
-            raise _InvalidResponse()
+            if not chat:
+                return _stream_result(response, profile, on_delta)
+            parsed = _chat_stream(response, on_delta)
+        else:
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+            if not isinstance(raw, (bytes, bytearray)) or not 0 < len(raw) <= MAX_RESPONSE_BYTES:
+                raise _InvalidResponse()
+            parsed = json.loads(raw.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise _InvalidResponse()
+            if chat:
+                parsed = _chat_response(parsed)
         declared = payload.get("max_output_tokens")
         max_output = declared if isinstance(declared, int) and declared > 0 else MAX_OUTPUT_TOKENS
         input_tokens, output_tokens, cached_input_tokens, microusd = _read_usage(

@@ -35,8 +35,6 @@ from pydantic import (
 )
 
 from cloud_workflow import (
-    SUMMARY_CLOUD_ENDPOINT,
-    SUMMARY_CLOUD_PROVIDER,
     open_cloud_ledger,
     run_cloud_request,
 )
@@ -55,14 +53,11 @@ from privacy import entry_privacy
 from question_search import find_question_sources
 from redaction import redact_source, redact_text
 from summary_deepseek import (
-    DEEPSEEK_MODEL,
-    RESERVATION_MICROUSD,
     DeepSeekConfigError,
     DeepSeekProfile,
     DeepSeekResult,
     SendGuard,
     answer_question,
-    load_deepseek,
 )
 from summary_usage import SummaryUsageStore, SummaryUsageUnavailable
 
@@ -346,6 +341,14 @@ def _parse_answer(
 ) -> dict[str, Any]:
     if not isinstance(text, str) or not text.strip():
         _fail(409, "QUESTION_INVALID_RESPONSE")
+    # Permit a single fenced object, never extract JSON from surrounding prose.
+    text = text.strip().removeprefix("\ufeff").strip()
+    if text.startswith("```"):
+        opening, _, rest = text.partition("\n")
+        content, _, closing = rest.rpartition("\n")
+        if opening.strip().lower() not in ("```", "```json") or closing.strip() != "```":
+            _fail(409, "QUESTION_INVALID_RESPONSE")
+        text = content
     try:
         document = json.loads(
             text,
@@ -411,7 +414,7 @@ def create_questions_router(
     workspace: Workspace,
     usage_dir: Path | None = None,
     *,
-    load_cloud: Any = load_deepseek,
+    load_cloud: Any = None,
     model_settings: ModelSettings | None = None,
     generate_cloud: Any = answer_question,
     chat_reply: Any | None = None,
@@ -464,10 +467,10 @@ def create_questions_router(
             "sources": [
                 redact_source(source, payload.redact) for source in sources
             ],
-            "provider": profile.provider if profile else SUMMARY_CLOUD_PROVIDER,
-            "model": profile.model if profile else DEEPSEEK_MODEL,
-            "endpoint": profile.url if profile else SUMMARY_CLOUD_ENDPOINT,
-            "estimated_points": profile.reservation if profile else RESERVATION_MICROUSD,
+            "provider": profile.provider if profile else "",
+            "model": profile.model if profile else "",
+            "endpoint": profile.url if profile else "",
+            "estimated_points": profile.reservation if profile else 0,
             "usage": usage_snapshot,
             "configured": profile is not None,
         }

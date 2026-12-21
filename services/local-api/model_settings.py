@@ -22,13 +22,12 @@ from pydantic import (
 from entries import Workspace
 from summary_deepseek import (
     DEEPSEEK_URL, LOCAL_ENDPOINT_PATH, LOCAL_PROVIDER, DeepSeekConfigError, DeepSeekProfile,
-    load_deepseek,
+    _chat_payload, _output_text,
 )
 from windows_credentials import CredentialUnavailable, WindowsCredentials
 
 Task = Literal["question", "analysis", "timeline"]
 Provider = Literal["GPT", "DeepSeek", "兼容 API", "本地模型"]
-CC_SWITCH = "cc-switch"
 FALLBACK_PREFIX = "fallback:"
 FALLBACK_TASKS = frozenset({"question", "analysis", "timeline"})
 GPT_URL = "https://api.openai.com/v1/responses"
@@ -52,6 +51,18 @@ class ProfileFields(BaseModel):
     output_price: StrictInt = Field(default=0, ge=0, le=1_000_000)
     input_limit: StrictInt = Field(default=128000, ge=2048, le=10_000_000)
 
+    @model_validator(mode="before")
+    @classmethod
+    def complete_endpoint(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("provider") == "兼容 API" and isinstance(data.get("endpoint"), str):
+            url = data["endpoint"].strip().rstrip("/")
+            if url and not url.endswith(("/responses", "/chat/completions")):
+                if not urlsplit(url).path:
+                    url += "/v1"
+                url += "/chat/completions"
+            return {**data, "endpoint": url}
+        return data
+
     @field_validator("endpoint")
     @classmethod
     def validate_endpoint(cls, endpoint: str) -> str:
@@ -73,7 +84,7 @@ class ProfileFields(BaseModel):
             valid = (
                 bool(url.hostname)
                 and port != 0
-                and re.fullmatch(r"/(?:[a-zA-Z0-9_.-]+/)*responses", url.path) is not None
+                and re.fullmatch(r"/(?:[a-zA-Z0-9_.-]+/)*(?:responses|chat/completions)", url.path) is not None
                 and not set(url.path.split("/")) & {".", ".."}
             )
         else:
@@ -119,7 +130,7 @@ class ProfileId(BaseModel):
 class Assignment(BaseModel):
     model_config = ConfigDict(extra="forbid")
     task: Task
-    id: uuid.UUID | Literal["cc-switch"]
+    id: uuid.UUID | None
     fallback: StrictBool = False
 
     @model_validator(mode="after")
@@ -230,7 +241,7 @@ class ModelSettings:
     def assign(self, request: Assignment) -> None:
         task = f"{FALLBACK_PREFIX}{request.task}" if request.fallback else request.task
         with self._transaction(write=True) as connection:
-            if request.id == CC_SWITCH:
+            if request.id is None:
                 connection.execute("DELETE FROM assignments WHERE task = ?", (task,))
             else:
                 identifier = str(request.id)
@@ -253,45 +264,64 @@ class ModelSettings:
                     (task, identifier),
                 )
 
-    def load(self, task: Task, selection: str | None = None, legacy=load_deepseek) -> DeepSeekProfile:
+    def load(self, task: Task, selection: str | None = None) -> DeepSeekProfile:
         try:
-            if selection != CC_SWITCH:
-                with self._transaction() as connection:
-                    if selection is None:
-                        chosen = connection.execute("SELECT profile_id FROM assignments WHERE task = ?", (task,)).fetchone()
-                        selection = chosen[0] if chosen else None
-                    if selection is not None:
-                        row = connection.execute("SELECT * FROM profiles WHERE id = ?", (selection,)).fetchone()
-                        if row is None:
-                            raise DeepSeekConfigError()
-                        metadata = ProfileFields.model_validate_json(row["metadata"])
-                        local = metadata.provider == LOCAL_PROVIDER
-                        token = "" if local else self.credentials.read(row["credential"])
-                        if not local and not token:
-                            raise DeepSeekConfigError()
-                        fingerprint = hashlib.sha256(f"{row['revision']}\0{token}".encode()).hexdigest()
-                        return DeepSeekProfile(
-                            token=token, model=metadata.model, fingerprint=fingerprint, url=metadata.endpoint,
-                            provider=metadata.provider, input_price=metadata.input_price, cached_price=metadata.input_price,
-                            output_price=metadata.output_price, input_limit=metadata.input_limit, managed=True,
-                            revision=row["revision"],
-                        )
-            return legacy()
+            with self._transaction() as connection:
+                if selection is None:
+                    chosen = connection.execute("SELECT profile_id FROM assignments WHERE task = ?", (task,)).fetchone()
+                    selection = chosen[0] if chosen else None
+                if selection is not None:
+                    row = connection.execute("SELECT * FROM profiles WHERE id = ?", (selection,)).fetchone()
+                    if row is None:
+                        raise DeepSeekConfigError()
+                    metadata = ProfileFields.model_validate_json(row["metadata"])
+                    local = metadata.provider == LOCAL_PROVIDER
+                    token = "" if local else self.credentials.read(row["credential"])
+                    if not local and not token:
+                        raise DeepSeekConfigError()
+                    fingerprint = hashlib.sha256(f"{row['revision']}\0{token}".encode()).hexdigest()
+                    return DeepSeekProfile(
+                        token=token, model=metadata.model, fingerprint=fingerprint, url=metadata.endpoint,
+                        provider=metadata.provider, input_price=metadata.input_price, cached_price=metadata.input_price,
+                        output_price=metadata.output_price, input_limit=metadata.input_limit, managed=True,
+                        revision=row["revision"],
+                    )
+            raise DeepSeekConfigError()
         except (CredentialUnavailable, sqlite3.Error, OSError, ValidationError):
             raise DeepSeekConfigError() from None
 
 
-def select_profile(settings: ModelSettings | None, task: Task, selection: str | None, legacy) -> DeepSeekProfile:
+def select_profile(settings: ModelSettings | None, task: Task, selection: str | None, loader=None) -> DeepSeekProfile:
     if settings is not None:
-        return settings.load(task, selection, legacy)
-    if selection not in (None, CC_SWITCH):
-        raise DeepSeekConfigError()
-    return legacy()
+        return settings.load(task, selection)
+    if selection is None and loader is not None:
+        return loader()
+    raise DeepSeekConfigError()
 
 
-def test_connection(profile: DeepSeekProfile, connection_factory=None) -> dict[str, Any]:
+def probe_profile(settings: ModelSettings, draft: SaveProfile) -> DeepSeekProfile:
+    token = draft.api_key.get_secret_value() if draft.api_key else ""
+    if draft.provider == LOCAL_PROVIDER:
+        token = ""
+    elif not token:
+        if draft.id is None:
+            raise HTTPException(422, "MODEL_KEY_REQUIRED")
+        saved = settings.load("question", str(draft.id))
+        if saved.url != draft.endpoint or saved.provider != draft.provider:
+            raise HTTPException(422, "MODEL_KEY_REQUIRED")
+        if saved.revision != draft.revision:
+            raise HTTPException(409, "MODEL_SETTINGS_CHANGED")
+        token = saved.token
+    elif not re.fullmatch(r"[!-~]{1,2560}", token):
+        raise HTTPException(422, "MODEL_KEY_INVALID")
+    return DeepSeekProfile(token=token, model=draft.model, url=draft.endpoint,
+                           provider=draft.provider, managed=True, fingerprint="probe")
+
+
+def test_connection(profile: DeepSeekProfile, connection_factory=None, *, action="test") -> dict[str, Any]:
     endpoint = urlsplit(profile.url)
-    path = endpoint.path.removesuffix("/responses") + "/models"
+    chat = endpoint.path.endswith("/chat/completions")
+    path = endpoint.path.removesuffix("/chat/completions" if chat else "/responses") + "/models"
     local = profile.provider == LOCAL_PROVIDER
     headers = {"Accept": "application/json"}
     if not local:
@@ -303,22 +333,47 @@ def test_connection(profile: DeepSeekProfile, connection_factory=None) -> dict[s
     try:
         connection = connection_factory(endpoint.hostname, port=endpoint.port, timeout=10)
         try:
-            connection.request("GET", path, headers=headers)
+            if action == "probe":
+                payload = {"model": profile.model, "instructions": "Reply only OK.", "input": "ping",
+                           "max_output_tokens": 64, "stream": False}
+                body = _chat_payload(payload) if chat else {**payload, "store": False}
+                headers["Content-Type"] = "application/json"
+                connection.request("POST", endpoint.path, body=json.dumps(body).encode(), headers=headers)
+            else:
+                connection.request("GET", path, headers=headers)
             response = connection.getresponse()
             if response.status in (401, 403):
                 raise HTTPException(409, "MODEL_TEST_AUTH")
+            if response.status == 429:
+                raise HTTPException(409, "MODEL_TEST_LIMIT")
+            if response.status in (400, 404, 422) and action == "probe":
+                raise HTTPException(409, "MODEL_TEST_MODEL")
             if response.status != 200:
                 raise HTTPException(409, "MODEL_TEST_REJECTED")
             raw = response.read(1_048_577)
             if len(raw) > 1_048_576:
                 raise ValueError("response too large")
-            models = json.loads(raw)["data"]
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("invalid response")
+            if action == "probe":
+                text = data["choices"][0]["message"]["content"] if chat else _output_text(data)
+                if not isinstance(text, str) or not text.strip():
+                    raise ValueError("missing model output")
+                return {"available": True}
+            models = data["data"]
             if not isinstance(models, list):
                 raise ValueError("invalid models response")
+            if action == "models":
+                ids = sorted({item["id"] for item in models if isinstance(item, dict)
+                              and isinstance(item.get("id"), str) and re.fullmatch(r"[!-~]{1,200}", item["id"])})
+                return {"models": ids}
             return {"available": any(isinstance(item, dict) and item.get("id") == profile.model for item in models)}
         finally:
             connection.close()
-    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, IndexError, RecursionError):
+        raise HTTPException(409, "MODEL_TEST_FORMAT") from None
+    except (OSError, http.client.HTTPException):
         raise HTTPException(409, "MODEL_TEST_UNAVAILABLE") from None
 
 
@@ -336,19 +391,21 @@ def create_model_settings_router(workspace: Workspace, settings: ModelSettings) 
     async def change_profiles(action: str, request: Request) -> Any:
         from starlette.concurrency import run_in_threadpool
 
-        if action not in ("save", "delete", "assign", "test"):
+        if action not in ("save", "delete", "assign", "test", "models", "probe"):
             raise HTTPException(404, "MODEL_ACTION_INVALID")
         try:
             raw = await request.body()
             if len(raw) > 16_384:
                 raise ValueError
-            model = {"save": SaveProfile, "delete": ProfileId, "assign": Assignment, "test": ProfileId}[action]
+            model = {"save": SaveProfile, "models": SaveProfile, "probe": SaveProfile, "delete": ProfileId, "assign": Assignment, "test": ProfileId}[action]
             payload = model.model_validate_json(raw)
         except (ValueError, ValidationError):
             raise HTTPException(422, "MODEL_SETTINGS_INVALID") from None
 
         def apply():
             try:
+                if action in ("models", "probe"):
+                    return test_connection(probe_profile(settings, payload), action=action)
                 if action == "test":
                     return test_connection(settings.load("summary", str(payload.id)))
                 with workspace.lock:

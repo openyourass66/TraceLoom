@@ -37,13 +37,11 @@ from model_settings import ModelSettings, select_profile
 from privacy import entry_privacy
 from redaction import redact_text
 from summary_deepseek import (
-    DEEPSEEK_MODEL,
     RESERVATION_MICROUSD,
     DeepSeekConfigError,
     DeepSeekProfile,
     DeepSeekResult,
     SendGuard,
-    load_deepseek,
     timeline_extract,
 )
 from summary_usage import SummaryUsageStore, SummaryUsageUnavailable
@@ -677,7 +675,7 @@ class TimelineAnalysis:
 
     def _extract(self, start: date, end: date) -> None:
         try:
-            profile = select_profile(self.settings, "timeline", None, load_deepseek)
+            profile = select_profile(self.settings, "timeline", None)
         except DeepSeekConfigError:
             self._record("profile", "SUMMARY_CLOUD_CONFIG_UNAVAILABLE")
             return
@@ -742,7 +740,7 @@ def create_timeline_router(
     workspace: Workspace,
     usage_dir: Path | None = None,
     *,
-    load_cloud: Any = load_deepseek,
+    load_cloud: Any = None,
     model_settings: ModelSettings | None = None,
     generate_cloud: Any = timeline_extract,
     job: TimelineAnalysis | None = None,
@@ -792,7 +790,7 @@ def create_timeline_router(
             ],
             "estimated_microusd": _estimate_microusd(profile, characters),
             "provider": profile.provider if profile else None,
-            "model": profile.model if profile else DEEPSEEK_MODEL,
+            "model": profile.model if profile else "",
             "configured": profile is not None,
             "usage": _usage(store),
         }

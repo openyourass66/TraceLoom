@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import {
-  assignModel, deleteModel, getModelSettings, isWorkspaceError, saveModelProfile, testModel,
+  assignModel, deleteModel, getModelSettings, inspectModel, isWorkspaceError, saveModelProfile,
   type ModelProfile, type ModelProvider, type ModelTask,
 } from './workspace'
+
+import ModelFields from './ModelFields.vue'
 
 const props = withDefaults(defineProps<{
   embedded?: boolean
@@ -25,53 +27,80 @@ const requests = [
   { task: 'analysis', title: '每周回顾' },
   { task: 'timeline', title: '事件时间线' },
 ] as const
-const form = ref({
-  name: '',
-  provider: 'GPT' as ModelProvider,
-  model: '',
-  endpoint: '',
-  key: '',
+const form = ref({ model: '', endpoint: '', key: '' })
+const models = ref<string[]>([])
+const local = computed(() => /^http:\/\/127\.0\.0\.1:\d+(?:\/|$)/.test(form.value.endpoint.trim()))
+const endpoint = computed(() => {
+  const url = form.value.endpoint.trim().replace(/\/+$/, '')
+  if (!url || /\/(responses|chat\/completions)$/.test(url)) return url
+  const base = /^https?:\/\/[^/]+$/.test(url) ? url + '/v1' : url
+  return base + (local.value ? '/responses' : '/chat/completions')
 })
-const endpoints: Record<string, string> = {
-  GPT: 'https://api.openai.com/v1/responses',
-  DeepSeek: 'https://api.deepseek.com/responses',
-  '本地模型': 'http://127.0.0.1:11434/v1/responses',
+const provider = computed<ModelProvider>(() => {
+  if (local.value) return '本地模型'
+  if (selected.value?.endpoint === endpoint.value) return selected.value.provider
+  if (endpoint.value === 'https://api.openai.com/v1/responses') return 'GPT'
+  if (endpoint.value === 'https://api.deepseek.com/responses') return 'DeepSeek'
+  return '兼容 API'
+})
+const reuseKey = computed(() => !!selected.value && selected.value.endpoint === endpoint.value)
+
+watch([endpoint, () => form.value.key], () => {
+  models.value = []
+  error.value = message.value = ''
+}, { flush: 'sync' })
+
+watch(() => form.value.model, () => {
+  if (editing.value) error.value = message.value = ''
+}, { flush: 'sync' })
+
+function validateEndpoint(): boolean {
+  if (local.value && /^http:\/\/127\.0\.0\.1:\d+\/v1\/responses$/.test(endpoint.value)) return true
+  try {
+    const url = new URL(endpoint.value)
+    if (url.protocol === 'https:' && !url.username && !url.password &&
+        !/[?#\\]/.test(endpoint.value) && endpoint.value.length <= 400 &&
+        !/\/\.{1,2}\//.test(endpoint.value) && /^\/(?:[\w.-]+\/)*(responses|chat\/completions)$/.test(url.pathname)) return true
+  } catch { /* Show the same hint for incomplete addresses. */ }
+  error.value = '请检查 API 地址，云端地址应以 https:// 开头。'
+  return false
 }
-const local = computed(() => String(form.value.provider) === '本地模型')
-const changeEndpoint = computed(() => local.value || String(form.value.provider) === '兼容 API')
+
+function inspect(action: 'models' | 'probe') {
+  void perform(async () => {
+    if (!validateEndpoint()) return
+    const value = form.value
+    if (action === 'models') models.value = []
+    if (action === 'probe' && !value.model.trim()) {
+      error.value = '请先输入模型名称，或从模型列表选择。'
+      return
+    }
+    const address = endpoint.value
+    const key = local.value ? '' : value.key.trim()
+    const model = value.model
+    const result = await inspectModel(action, {
+      id: selected.value?.id, revision: selected.value?.revision, name: '连接测试',
+      provider: provider.value, model: action === 'models' ? 'list' : model,
+      endpoint: address, api_key: key || undefined,
+    })
+    if (address !== endpoint.value || key !== (local.value ? '' : form.value.key.trim()) || model !== form.value.model) return
+    if (action === 'models') {
+      models.value = result.models ?? []
+      message.value = models.value.length ? '' : '未返回可用模型，请手动填写模型名称。'
+    } else {
+      message.value = '连接成功，模型已响应。'
+    }
+  })
+}
 
 function configure(profile?: ModelProfile): void {
+  models.value = []
   selected.value = profile ?? null
   editing.value = true
   deleting.value = false
   error.value = ''
   message.value = ''
-  form.value = profile
-    ? {
-        name: profile.name,
-        provider: profile.provider,
-        model: profile.model,
-        endpoint: profile.endpoint,
-        key: '',
-      }
-    : {
-        name: '',
-        provider: 'GPT',
-        model: '',
-        endpoint: endpoints.GPT,
-        key: '',
-      }
-}
-
-function providerChanged(): void {
-  const provider = String(form.value.provider)
-  if (provider === '兼容 API') {
-    form.value.endpoint = ''
-  } else {
-    form.value.endpoint = endpoints[provider] ?? ''
-  }
-  if (provider === 'DeepSeek' && !form.value.model) form.value.model = 'deepseek-chat'
-  form.value.key = ''
+  form.value = { model: profile?.model ?? '', endpoint: profile?.endpoint ?? '', key: '' }
 }
 
 function describe(cause: unknown): string {
@@ -82,7 +111,10 @@ function describe(cause: unknown): string {
     MODEL_SETTINGS_CHANGED: '配置已变更，请重新打开后再编辑。',
     MODEL_SETTINGS_INVALID: '请检查模型名称与接口地址（云端需 HTTPS，本地需 http://127.0.0.1:端口/v1/responses）。',
     MODEL_TEST_AUTH: '服务商拒绝了凭据，请检查 API 密钥和访问权限。',
-    MODEL_TEST_REJECTED: '服务商拒绝读取模型列表。',
+    MODEL_TEST_REJECTED: '服务商拒绝请求，请检查接口路径、权限或是否支持模型列表。',
+    MODEL_TEST_LIMIT: '请求过于频繁或配额不足，请检查账户额度后重试。',
+    MODEL_TEST_MODEL: '服务商拒绝模型请求，请核对模型名称和接口地址。',
+    MODEL_TEST_FORMAT: '模型未返回有效内容，请检查接口地址。',
     MODEL_TEST_UNAVAILABLE: '无法连接服务商，请检查接口地址和网络。',
   })) {
     if (isWorkspaceError(cause, code)) return label
@@ -113,32 +145,38 @@ async function reload(): Promise<void> {
 
 function save(): void {
   const value = form.value
-  const localProfile = String(value.provider) === '本地模型'
   void perform(async () => {
+    if (!validateEndpoint()) return
+    if (!/^[!-~]+$/.test(value.model.trim())) {
+      error.value = '模型名称请填写服务商提供的模型 ID，不能包含空格或中文。'
+      return
+    }
     const saved = await saveModelProfile({
       id: selected.value?.id,
       revision: selected.value?.revision,
-      name: value.name,
-      provider: value.provider,
+      name: selected.value?.model === value.model.trim() ? selected.value.name : value.model.trim().slice(0, 80),
+      provider: provider.value,
       model: value.model,
-      endpoint: value.endpoint,
-      input_price: 0,
-      output_price: 0,
+      endpoint: endpoint.value,
+      input_price: local.value ? 0 : selected.value?.input_price ?? 0,
+      output_price: local.value ? 0 : selected.value?.output_price ?? 0,
       input_limit: selected.value?.input_limit ?? 128000,
-      api_key: localProfile ? undefined : (value.key || undefined),
+      api_key: local.value ? undefined : (value.key.trim() || undefined),
     })
     form.value.key = ''
     selected.value = saved
     editing.value = false
     await reload()
-    message.value = '模型配置已保存。'
+    message.value = requests.some(item => assignments.value[item.task] === saved.id)
+      ? '模型配置已保存。'
+      : '模型已保存。请在下方「默认模型」中选择使用它的功能。'
   })
 }
 
 function changeAssignment(task: ModelTask, event: Event): void {
   const select = event.target as HTMLSelectElement
   const id = select.value
-  select.value = assignments.value[task] || 'cc-switch'
+  select.value = assignments.value[task] || ''
   void perform(async () => {
     await assignModel(task, id, false)
     await reload()
@@ -148,10 +186,9 @@ function changeAssignment(task: ModelTask, event: Event): void {
 
 function check(profile: ModelProfile): void {
   void perform(async () => {
-    const result = await testModel(profile.id)
-    message.value = result.available
-      ? '连接成功，模型可用。'
-      : '接口连通，但服务商模型列表中未包含所填模型名。'
+    await inspectModel('probe', { id: profile.id, revision: profile.revision, name: profile.name,
+      provider: profile.provider, model: profile.model, endpoint: profile.endpoint })
+    message.value = '连接成功，模型已响应。'
   })
 }
 
@@ -181,19 +218,19 @@ onMounted(() => {
 
 <template>
   <div v-if="embedded" class="models-body models-body--embedded">
-    <p v-if="error" class="settings-alert" role="alert">{{ error }}</p>
-    <p v-if="message" class="settings-notice" role="status">{{ message }}</p>
+    <p v-if="error && !editing" class="settings-alert" role="alert">{{ error }}</p>
+    <p v-if="message && !editing" class="settings-notice" role="status">{{ message }}</p>
 
     <template v-if="!editing">
       <section class="models-card" aria-labelledby="model-profiles-title">
         <div class="models-card__head">
           <div>
             <h3 id="model-profiles-title">模型服务</h3>
-            <small class="models-sub">支持 OpenAI、DeepSeek、兼容 Responses API 及本机模型。</small>
+            <small class="models-sub">支持 OpenAI、DeepSeek、本机模型，以及兼容 Chat Completions 或 Responses 的服务。</small>
           </div>
           <button type="button" class="button button--primary" :disabled="busy" @click="configure()">添加模型</button>
         </div>
-        <p v-if="!profiles.length" class="models-empty">尚未添加自定义模型，当前默认使用系统内置配置。</p>
+        <p v-if="!profiles.length" class="models-empty">尚未配置模型。</p>
         <ul v-else class="model-profiles">
           <li v-for="profile in profiles" :key="profile.id" class="model-row">
             <div class="model-row__meta">
@@ -208,7 +245,7 @@ onMounted(() => {
         </ul>
       </section>
 
-      <section class="models-card" aria-labelledby="model-defaults-title">
+      <section v-if="profiles.length" class="models-card" aria-labelledby="model-defaults-title">
         <div class="models-card__head">
           <div>
             <h3 id="model-defaults-title">默认模型</h3>
@@ -218,8 +255,8 @@ onMounted(() => {
         <div class="models-select-list">
           <label v-for="item in requests" :key="item.task" class="model-select-row">
             <span>{{ item.title }}</span>
-            <select :value="assignments[item.task] || 'cc-switch'" :disabled="busy" @change="changeAssignment(item.task, $event)">
-              <option value="cc-switch">系统默认</option>
+            <select :value="assignments[item.task] || ''" :disabled="busy" @change="changeAssignment(item.task, $event)">
+              <option value="">未配置</option>
               <option v-for="profile in profiles" :key="profile.id" :value="profile.id">{{ profile.name }}</option>
             </select>
           </label>
@@ -231,50 +268,13 @@ onMounted(() => {
       <div class="models-card__head">
         <h3>{{ selected ? '编辑模型配置' : '添加模型配置' }}</h3>
       </div>
-      <label>
-        <span>显示名称</span>
-        <input v-model="form.name" required maxlength="80" placeholder="例如：主力 GPT、本地 Ollama" />
-      </label>
-      <label>
-        <span>服务商</span>
-        <select v-model="form.provider" @change="providerChanged">
-          <option>GPT</option>
-          <option>DeepSeek</option>
-          <option>兼容 API</option>
-          <option>本地模型</option>
-        </select>
-      </label>
-      <label>
-        <span>模型名称</span>
-        <input v-model="form.model" required maxlength="200" spellcheck="false" placeholder="例如：gpt-4.1、deepseek-chat" />
-      </label>
-      <label>
-        <span>API 地址</span>
-        <input
-          v-model="form.endpoint"
-          type="url"
-          required
-          maxlength="400"
-          :readonly="!changeEndpoint"
-          spellcheck="false"
-          placeholder="https://example.com/v1/responses"
-        />
-        <small v-if="local" class="models-sub">本机直连地址需为 http://127.0.0.1:端口/v1/responses，不会访问云端。</small>
-      </label>
-      <label v-if="!local">
-        <span>API 密钥</span>
-        <input
-          v-model="form.key"
-          type="password"
-          autocomplete="new-password"
-          :required="!selected"
-          maxlength="2560"
-          :placeholder="selected ? '留空以沿用已保存的密钥' : '输入服务商提供的 API Key'"
-        />
-      </label>
-      <p v-if="local" class="models-sub">本地模型无需 API 密钥，所有请求仅在本机完成。</p>
-      <p v-else class="models-sub">API 密钥仅加密保存在 Windows 凭据管理器，不会写入资料库文件。</p>
+      <ModelFields v-model="form" :models="models" :local="local" :reuse-key="reuseKey" :busy="busy"
+        @fetch="inspect('models')" @manual="models = []" />
+      <p v-if="error" class="settings-alert" role="alert">{{ error }}</p>
+      <p v-if="message" class="settings-notice" role="status">{{ message }}</p>
       <div class="model-form-actions">
+        <button type="button" class="button" :disabled="busy || !form.endpoint.trim() || !form.model.trim() || !(local || reuseKey || form.key.trim())"
+          title="发送固定短消息，可能产生少量费用" @click="inspect('probe')">测试连接</button>
         <button type="submit" class="button button--primary" :disabled="busy || deleting">保存</button>
         <button type="button" class="button" :disabled="busy" @click="form.key = ''; editing = false">取消</button>
         <button
@@ -308,15 +308,15 @@ onMounted(() => {
         <button type="button" class="button" :disabled="busy" @click="close">关闭</button>
       </header>
       <div class="dialog__body models-body">
-        <p v-if="error" class="settings-alert" role="alert">{{ error }}</p>
-        <p v-if="message" class="settings-notice" role="status">{{ message }}</p>
+        <p v-if="error && !editing" class="settings-alert" role="alert">{{ error }}</p>
+        <p v-if="message && !editing" class="settings-notice" role="status">{{ message }}</p>
         <template v-if="!editing">
           <section aria-labelledby="dialog-model-profiles-title">
             <div class="model-row">
               <h3 id="dialog-model-profiles-title">模型服务</h3>
               <button type="button" class="button button--primary" :disabled="busy" @click="configure()">添加模型</button>
             </div>
-            <p v-if="!profiles.length" class="models-empty">尚未添加自定义模型，当前默认使用系统内置配置。</p>
+            <p v-if="!profiles.length" class="models-empty">尚未配置模型。</p>
             <ul v-else class="model-profiles">
               <li v-for="profile in profiles" :key="profile.id" class="model-row">
                 <div class="model-row__meta">
@@ -330,13 +330,13 @@ onMounted(() => {
               </li>
             </ul>
           </section>
-          <section aria-labelledby="dialog-model-defaults-title">
+          <section v-if="profiles.length" aria-labelledby="dialog-model-defaults-title">
             <h3 id="dialog-model-defaults-title">默认模型</h3>
             <div class="models-select-list">
               <label v-for="item in requests" :key="item.task" class="model-select-row">
                 <span>{{ item.title }}</span>
-                <select :value="assignments[item.task] || 'cc-switch'" :disabled="busy" @change="changeAssignment(item.task, $event)">
-                  <option value="cc-switch">系统默认</option>
+                <select :value="assignments[item.task] || ''" :disabled="busy" @change="changeAssignment(item.task, $event)">
+                  <option value="">未配置</option>
                   <option v-for="profile in profiles" :key="profile.id" :value="profile.id">{{ profile.name }}</option>
                 </select>
               </label>
@@ -344,36 +344,13 @@ onMounted(() => {
           </section>
         </template>
         <form v-else class="model-fields" @submit.prevent="save">
-          <label><span>显示名称</span><input v-model="form.name" required maxlength="80" /></label>
-          <label>
-            <span>服务商</span>
-            <select v-model="form.provider" @change="providerChanged">
-              <option>GPT</option>
-              <option>DeepSeek</option>
-              <option>兼容 API</option>
-              <option>本地模型</option>
-            </select>
-          </label>
-          <label><span>模型名称</span><input v-model="form.model" required maxlength="200" spellcheck="false" /></label>
-          <label>
-            <span>API 地址</span>
-            <input v-model="form.endpoint" type="url" required maxlength="400" :readonly="!changeEndpoint" spellcheck="false" />
-            <small v-if="local" class="models-sub">本机直连地址需为 http://127.0.0.1:端口/v1/responses。</small>
-          </label>
-          <label v-if="!local">
-            <span>API 密钥</span>
-            <input
-              v-model="form.key"
-              type="password"
-              autocomplete="new-password"
-              :required="!selected"
-              maxlength="2560"
-              :placeholder="selected ? '留空以沿用已保存的密钥' : ''"
-            />
-          </label>
-          <p v-if="local" class="models-sub">本地模型无需 API 密钥。</p>
-          <p v-else class="models-sub">密钥保存在 Windows 凭据管理器。</p>
+          <ModelFields v-model="form" :models="models" :local="local" :reuse-key="reuseKey" :busy="busy"
+            @fetch="inspect('models')" @manual="models = []" />
+          <p v-if="error" class="settings-alert" role="alert">{{ error }}</p>
+          <p v-if="message" class="settings-notice" role="status">{{ message }}</p>
           <div class="model-form-actions">
+            <button type="button" class="button" :disabled="busy || !form.endpoint.trim() || !form.model.trim() || !(local || reuseKey || form.key.trim())"
+              title="发送固定短消息，可能产生少量费用" @click="inspect('probe')">测试连接</button>
             <button type="submit" class="button button--primary" :disabled="busy || deleting">保存</button>
             <button type="button" class="button" :disabled="busy" @click="form.key = ''; editing = false">取消</button>
             <button v-if="selected && !deleting" type="button" class="button" :disabled="busy" @click="deleting = true">删除配置</button>
@@ -422,6 +399,7 @@ onMounted(() => {
   color: var(--text);
 }
 .models-sub {
+  overflow-wrap: anywhere;
   display: block;
   margin: 3px 0 0;
   color: var(--muted);
@@ -507,31 +485,8 @@ onMounted(() => {
 
 .model-fields {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
-}
-.model-fields label {
-  display: grid;
-  gap: 5px;
-}
-.model-fields label > span {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text);
-}
-.model-fields input,
-.model-fields select {
-  width: 100%;
-  min-width: 0;
-  padding: 8px 11px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface);
-  color: var(--text);
-  font-size: 13px;
-}
-.model-fields input[readonly] {
-  opacity: 0.72;
-  cursor: default;
 }
 .model-form-actions {
   display: flex;

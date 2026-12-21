@@ -39,8 +39,6 @@ from pydantic import (
 )
 
 from cloud_workflow import (
-    SUMMARY_CLOUD_ENDPOINT,
-    SUMMARY_CLOUD_PROVIDER,
     run_cloud_request,
 )
 from entries import (
@@ -67,7 +65,6 @@ from questions import (
 from redaction import redact_source, redact_text
 from summary_deepseek import (
     DEEPSEEK_MODEL,
-    RESERVATION_MICROUSD,
     DeepSeekResult,
     SendGuard,
     chat_reply,
@@ -625,10 +622,10 @@ def install_chat(
         return {
             "preview_id": preview_id,
             "question": redact_text(question, redact),
-            "model": profile.model if profile is not None else DEEPSEEK_MODEL,
-            "provider": profile.provider if profile is not None else SUMMARY_CLOUD_PROVIDER,
-            "endpoint": profile.url if profile is not None else SUMMARY_CLOUD_ENDPOINT,
-            "estimated_points": profile.reservation if profile is not None else RESERVATION_MICROUSD,
+            "model": profile.model if profile is not None else "",
+            "provider": profile.provider if profile is not None else "",
+            "endpoint": profile.url if profile is not None else "",
+            "estimated_points": profile.reservation if profile is not None else 0,
             "usage": usage,
             "configured": configured,
             "sources": [

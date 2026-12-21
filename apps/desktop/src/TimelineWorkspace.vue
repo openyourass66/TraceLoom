@@ -83,7 +83,7 @@ function formatAmount(value: number): string {
 
 function reason(cause: unknown): string {
   if (isWorkspaceError(cause, 'SUMMARY_BUDGET_EXCEEDED')) return '可用额度不足，请在「设置 → 模型与预算」调整预算后重试。'
-  if (isWorkspaceError(cause, 'SUMMARY_CLOUD_CONFIG_UNAVAILABLE')) return '还没有配置可用的模型，请先在「设置 → 模型与预算」完成配置。'
+  if (isWorkspaceError(cause, 'SUMMARY_CLOUD_CONFIG_UNAVAILABLE')) return '尚未配置模型，请前往「设置 → AI 与模型」配置。'
   if (isWorkspaceError(cause, 'TIMELINE_INVALID_RESPONSE')) return '模型返回的时间线内容无法解析，请稍后重试。'
   if (isWorkspaceError(cause, 'TIMELINE_SOURCES_CHANGED')) return '所选时间段内的日记刚刚有变化，请重新预览。'
   if (isWorkspaceError(cause, 'TIMELINE_NO_ENTRIES')) return '这段时间没有可整理的普通日记。'
@@ -274,11 +274,11 @@ onMounted(() => {
         已跳过 <strong>{{ preview.private_count }}</strong> 篇私密日记；
         参考当前 <strong>{{ preview.existing_timeline_count }}</strong> 条已有时间线。
       </p>
-      <p class="timeline-preview-meta">
+      <p v-if="preview.configured" class="timeline-preview-meta">
         模型：{{ preview.model }} · 预估费用约 {{ formatAmount(preview.estimated_microusd) }}
       </p>
       <p v-if="!preview.configured" class="timeline-alert timeline-alert--error">
-        还没有配置可用的模型，请先在「设置 → 模型与预算」完成配置。
+        尚未配置模型，请前往「设置 → AI 与模型」配置。
       </p>
       <p v-else-if="preview.entry_count === 0" class="timeline-alert timeline-alert--info">
         这段时间没有可整理的普通日记。

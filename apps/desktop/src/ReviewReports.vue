@@ -82,7 +82,7 @@ function formatCreated(value: string): string {
 
 function reason(cause: unknown): string {
   if (isWorkspaceError(cause, 'SUMMARY_BUDGET_EXCEEDED')) return '可用额度不足，请在「设置 → 模型与预算」调整预算后重试。'
-  if (isWorkspaceError(cause, 'SUMMARY_CLOUD_CONFIG_UNAVAILABLE')) return '还没有配置可用的模型，请先在「设置 → 模型与预算」完成配置。'
+  if (isWorkspaceError(cause, 'SUMMARY_CLOUD_CONFIG_UNAVAILABLE')) return '尚未配置模型，请前往「设置 → AI 与模型」配置。'
   if (isWorkspaceError(cause, 'SUMMARY_CLOUD_AUTH')) return '模型密钥或鉴权失败，请在「设置 → 模型与预算」检查配置。'
   if (isWorkspaceError(cause, 'SUMMARY_CLOUD_UNAVAILABLE')) return '无法连接到模型服务，请检查网络或接口地址后重试。'
   if (isWorkspaceError(cause, 'SUMMARY_CLOUD_REJECTED')) return '模型服务拒绝了本次请求，请检查模型名称与接口配置后重试。'
@@ -352,7 +352,7 @@ defineExpose({ openReview, refresh: load })
               将发送 <strong>{{ preview.entry_count }}</strong> 篇日记（约 {{ preview.characters }} 字）。
               <template v-if="preview.private_count">另有 {{ preview.private_count }} 篇私密日记不会发送。</template>
               <template v-if="preview.entry_count === 0">这段时间没有可分析的普通日记。</template>
-              <template v-else-if="!preview.configured">尚未配置模型，请先在「设置 → 模型与预算」完成配置。</template>
+              <template v-else-if="!preview.configured">尚未配置模型，请前往「设置 → AI 与模型」配置。</template>
             </p>
             <div class="analysis-actions">
               <button type="button" class="ghost-button" :disabled="analyzing" @click="previewOpen = false">取消</button>

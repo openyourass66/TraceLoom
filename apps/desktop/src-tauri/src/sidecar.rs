@@ -647,6 +647,8 @@ impl Sidecar {
             ("delete", true) => (Method::POST, "/model-settings/delete"),
             ("assign", true) => (Method::POST, "/model-settings/assign"),
             ("test", true) => (Method::POST, "/model-settings/test"),
+            ("models", true) => (Method::POST, "/model-settings/models"),
+            ("probe", true) => (Method::POST, "/model-settings/probe"),
             _ => return Err(VALIDATION_FAILED.to_string()),
         };
         self.session()?.request_long(method, route, data)

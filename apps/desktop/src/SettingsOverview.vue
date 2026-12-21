@@ -52,11 +52,9 @@ async function runUpdateCheck(): Promise<void> {
 
 const modelName = (task: string): string => {
   const id = settings.value?.assignments?.[task as keyof ModelSettings['assignments']]
-  // Without an explicit assignment the backend falls back to the CC Switch
-  // configuration, so "not configured here" does not mean "unavailable".
-  if (!id) return '跟随 CC Switch 兼容配置'
+  if (!id) return '未配置'
   const profile = settings.value?.profiles.find(item => item.id === id)
-  return profile ? `${profile.name} · ${profile.model}` : '跟随 CC Switch 兼容配置'
+  return profile ? `${profile.name} · ${profile.model}` : '未配置'
 }
 
 const money = (value: number | null | undefined): string => {
