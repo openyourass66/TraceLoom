@@ -788,6 +788,8 @@ fn material_protocol_response(
 }
 
 fn main() {
+    // The updater enables reqwest/rustls-no-provider for the sidecar client too.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     #[cfg(debug_assertions)]
     if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
         if let Ok(exe) = std::env::current_exe() {
