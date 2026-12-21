@@ -1,7 +1,7 @@
-# Internal documentation and agent instructions stay out of the public source branch.
+# Internal documentation, release notes, and agent instructions stay out of the public source branch.
 /docs/
 /AGENTS.md
-/*.md
+*.md
 !/README.md
 
 # Local agent and temporary test state.
