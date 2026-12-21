@@ -787,16 +787,6 @@ fn material_protocol_response(
     }
 }
 
-#[tauri::command(rename_all = "snake_case")]
-async fn app_check_update() -> Result<update::UpdateCheckResult, String> {
-    run_blocking(update::check_latest_release).await
-}
-
-#[tauri::command(rename_all = "snake_case")]
-async fn app_open_update_url(url: String) -> Result<(), String> {
-    run_blocking(move || update::open_release_url(&url)).await
-}
-
 fn main() {
     #[cfg(debug_assertions)]
     if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
@@ -810,6 +800,8 @@ fn main() {
     }
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(update::Pending::default())
         .plugin(tauri_plugin_dialog::init())
         .register_asynchronous_uri_scheme_protocol("material", |context, request, responder| {
             let app = context.app_handle().clone();
@@ -948,8 +940,10 @@ fn main() {
             workspace_period_analysis,
             workspace_questions,
             workspace_rebuild_search,
-            app_check_update,
-            app_open_update_url
+            update::check_update,
+            update::download_update,
+            update::cancel_update,
+            update::install_update
         ])
         .build(tauri::generate_context!())
         .expect("unable to build the Zhiji desktop application");

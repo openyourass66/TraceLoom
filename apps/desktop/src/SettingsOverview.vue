@@ -15,7 +15,6 @@ import {
   checkAppUpdate,
   describeUpdateError,
   getAutoCheckUpdate,
-  openUpdateUrl,
   setAutoCheckUpdate,
   type UpdateCheckResult,
 } from './update'
@@ -43,20 +42,13 @@ async function runUpdateCheck(): Promise<void> {
   updateError.value = ''
   try {
     updateResult.value = await checkAppUpdate()
-  } catch (cause) {
-    updateError.value = describeUpdateError(cause)
+  } catch {
+    updateError.value = describeUpdateError()
   } finally {
     updateChecking.value = false
   }
 }
 
-async function downloadUpdate(url: string): Promise<void> {
-  try {
-    await openUpdateUrl(url)
-  } catch (cause) {
-    updateError.value = describeUpdateError(cause)
-  }
-}
 
 const modelName = (task: string): string => {
   const id = settings.value?.assignments?.[task as keyof ModelSettings['assignments']]
@@ -168,18 +160,9 @@ onMounted(async () => {
           <button type="button" class="button" :disabled="updateChecking" @click="runUpdateCheck">
             {{ updateChecking ? '检查中…' : '检查更新' }}
           </button>
-          <button
-            v-if="updateResult?.has_update"
-            type="button"
-            class="button button--primary"
-            @click="downloadUpdate(updateResult.download_url || updateResult.release_url)"
-          >
-            前往下载
-          </button>
         </div>
       </div>
       <p v-if="updateError" class="settings-overview__error" role="alert">{{ updateError }}</p>
-      <pre v-if="updateResult?.has_update && updateResult.notes" class="settings-update__notes">{{ updateResult.notes }}</pre>
     </div>
   </section>
 </template>
@@ -231,18 +214,6 @@ onMounted(async () => {
   gap: 6px;
   font-size: 12px;
   color: var(--muted);
-}
-.settings-update__notes {
-  margin: 10px 0 0;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--panel);
-  color: var(--text);
-  font: 12px/1.6 var(--sans, inherit);
-  white-space: pre-wrap;
-  max-height: 160px;
-  overflow: auto;
 }
 .settings-overview__grid div { min-width: 0; }
 .settings-overview dt { color: var(--faint); font-size: 11px; letter-spacing: .06em; }

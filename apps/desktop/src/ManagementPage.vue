@@ -8,7 +8,6 @@ import {
   checkAppUpdate,
   describeUpdateError,
   getAutoCheckUpdate,
-  openUpdateUrl,
   setAutoCheckUpdate,
   type UpdateCheckResult,
 } from './update'
@@ -147,20 +146,13 @@ async function runUpdateCheck(): Promise<void> {
   updateError.value = ''
   try {
     updateResult.value = await checkAppUpdate()
-  } catch (cause) {
-    updateError.value = describeUpdateError(cause)
+  } catch {
+    updateError.value = describeUpdateError()
   } finally {
     updateChecking.value = false
   }
 }
 
-async function downloadUpdate(url: string): Promise<void> {
-  try {
-    await openUpdateUrl(url)
-  } catch (cause) {
-    updateError.value = describeUpdateError(cause)
-  }
-}
 
 const panels: Record<'settings' | 'import', ReadonlyArray<PanelDef>> = {
   settings: [
@@ -437,14 +429,6 @@ onBeforeUnmount(() => {
                   <button type="button" class="button" :disabled="updateChecking" @click="runUpdateCheck">
                     {{ updateChecking ? '检查中…' : '检查更新' }}
                   </button>
-                  <button
-                    v-if="updateResult?.has_update"
-                    type="button"
-                    class="button button--primary"
-                    @click="downloadUpdate(updateResult.download_url || updateResult.release_url)"
-                  >
-                    前往下载
-                  </button>
                 </div>
               </div>
               <label class="settings-row settings-row--toggle">
@@ -458,7 +442,6 @@ onBeforeUnmount(() => {
                 </span>
               </label>
               <p v-if="updateError" class="settings-warn" role="alert">{{ updateError }}</p>
-              <pre v-if="updateResult?.has_update && updateResult.notes" class="settings-update-notes">{{ updateResult.notes }}</pre>
             </section>
           </template>
 
@@ -789,18 +772,6 @@ onBeforeUnmount(() => {
   color: var(--accent) !important;
 }
 
-.settings-update-notes {
-  margin: 0;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface);
-  color: var(--text);
-  font: 12px/1.6 var(--sans, inherit);
-  white-space: pre-wrap;
-  max-height: 160px;
-  overflow: auto;
-}
 
 .palette-grid {
   display: grid;

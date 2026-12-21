@@ -1,12 +1,14 @@
 [package]
 name = "zhiji"
-version = "0.7.2"
+version = "0.7.3"
 edition = "2021"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+tauri-plugin-updater = "2.14"
+tokio = { version = "1", features = ["macros", "sync"] }
 base64 = "0.23.1"
 getrandom = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["blocking"] }
